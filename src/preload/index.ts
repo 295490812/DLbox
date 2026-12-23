@@ -22,6 +22,10 @@ const api: DlsiteClientApi = {
   syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
   fetchStoreFeed: (site, mode, query) => ipcRenderer.invoke('store:feed', site, mode, query),
   fetchCienFeed: (mode, query) => ipcRenderer.invoke('cien:feed', mode, query),
+  getUserProfile: () => ipcRenderer.invoke('account:profile'),
+  fetchUpgradeNotifications: () => ipcRenderer.invoke('account:upgrades'),
+  fetchWishlist: () => ipcRenderer.invoke('account:wishlist'),
+  fetchCart: () => ipcRenderer.invoke('account:cart'),
   addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
 

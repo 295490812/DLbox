@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   Download,
+  ExternalLink,
   FolderOpen,
   Gamepad2,
   Globe,
@@ -13,9 +15,12 @@ import {
   RefreshCw,
   Save,
   Settings as SettingsIcon,
+  ShoppingCart,
   Square,
+  Star,
   Store,
   Trash2,
+  User,
   X
 } from 'lucide-react';
 import type {
@@ -23,14 +28,17 @@ import type {
   DownloadProgressEvent,
   LoginStatus,
   SaveVaultInfo,
+  UpgradeNotification,
+  UserProfile,
   WorkRecord,
   WorkType
 } from '../shared/types';
 import CienView from './CienView';
+import CollectionView from './CollectionView';
 import LoginGate from './LoginGate';
 import StoreView from './StoreView';
 
-type TabKey = 'store' | 'cien' | 'library' | 'downloads' | 'settings';
+type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'settings';
 
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
@@ -86,6 +94,14 @@ function MainApp() {
   const [progressMap, setProgressMap] = useState<Record<string, DownloadProgressEvent>>({});
   const [vaultInfo, setVaultInfo] = useState<SaveVaultInfo | null>(null);
   const [toast, setToast] = useState<string>('');
+  const [userProfile, setUserProfile] = useState<UserProfile>({
+    loggedIn: false,
+    displayName: '未登录',
+    avatarUrl: ''
+  });
+  const [upgrades, setUpgrades] = useState<UpgradeNotification[]>([]);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [loadingUpgrades, setLoadingUpgrades] = useState(false);
 
   // Library filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -115,15 +131,23 @@ function MainApp() {
 
   useEffect(() => {
     (async () => {
-      const [s, list, login] = await Promise.all([
+      const [s, list, login, profile] = await Promise.all([
         window.dlsiteApi.getSettings(),
         window.dlsiteApi.listWorks(),
-        window.dlsiteApi.getLoginStatus()
+        window.dlsiteApi.getLoginStatus(),
+        window.dlsiteApi.getUserProfile()
       ]);
       setSettings(s);
       setWorks(list);
       setLoginStatus(login);
+      setUserProfile(profile);
       if (list.length > 0) setSelectedWorkId(list[0].workId);
+      if (login.loggedIn) {
+        window.dlsiteApi
+          .fetchUpgradeNotifications()
+          .then(setUpgrades)
+          .catch(() => {});
+      }
       if (initialHash === '#main-loggedin' && login.loggedIn) {
         showToast('正在后台同步已购库...');
         window.dlsiteApi
@@ -184,12 +208,15 @@ function MainApp() {
     });
   }, [works, typeFilter, onlyInstalled, searchQuery]);
 
-  const activeDownloadsCount = useMemo(
-    () =>
-      Object.values(progressMap).filter((p) => p.stage === 'downloading' || p.stage === 'extracting').length +
-      works.filter((w) => w.hasUpdate).length,
-    [progressMap, works]
-  );
+  const refreshUpgrades = async () => {
+    setLoadingUpgrades(true);
+    try {
+      const list = await window.dlsiteApi.fetchUpgradeNotifications();
+      setUpgrades(list);
+    } finally {
+      setLoadingUpgrades(false);
+    }
+  };
 
   const handleSyncOwned = async () => {
     setBusy(true);
@@ -309,21 +336,31 @@ function MainApp() {
       {/* Unified Frameless Steam-style Top Bar */}
       <header className="topbar frameless-topbar">
         <div className="topbar-left no-drag">
-          <button
-            className="topbar-account-btn"
-            onClick={() => window.dlsiteApi.logout()}
-            title={loginStatus.loggedIn ? '退出登录 / 切换账号' : '登录 DLsite 账号'}
-          >
-            {loginStatus.loggedIn ? (
-              <>
-                <LogOut size={14} /> 退出登录
-              </>
-            ) : (
-              <>
-                <LogIn size={14} /> 登录
-              </>
-            )}
-          </button>
+          <div className="topbar-left-utils">
+            <button
+              className="topbar-account-btn"
+              onClick={() => window.dlsiteApi.logout()}
+              title={loginStatus.loggedIn ? '退出登录 / 切换账号' : '登录 DLsite 账号'}
+            >
+              {loginStatus.loggedIn ? (
+                <>
+                  <LogOut size={13} /> 退出登录
+                </>
+              ) : (
+                <>
+                  <LogIn size={13} /> 登录
+                </>
+              )}
+            </button>
+
+            <button
+              className={`topbar-account-btn ${activeTab === 'settings' ? 'active' : ''}`}
+              onClick={() => setActiveTab('settings')}
+              title="设置"
+            >
+              <SettingsIcon size={13} /> 设置
+            </button>
+          </div>
 
           <nav className="nav-tabs">
             <button
@@ -345,27 +382,109 @@ function MainApp() {
               <Gamepad2 size={15} /> 库
               <span className="nav-badge">{works.length}</span>
             </button>
+            <button
+              className={`nav-tab ${activeTab === 'wishlist' ? 'active' : ''}`}
+              onClick={() => setActiveTab('wishlist')}
+            >
+              <Star size={15} /> 收藏
+            </button>
+            <button
+              className={`nav-tab ${activeTab === 'cart' ? 'active' : ''}`}
+              onClick={() => setActiveTab('cart')}
+            >
+              <ShoppingCart size={15} /> 购物车
+            </button>
           </nav>
         </div>
 
         <div className="topbar-right no-drag">
-          <button
-            className={`topbar-icon-btn ${activeTab === 'downloads' ? 'active' : ''}`}
-            onClick={() => setActiveTab('downloads')}
-            title="下载与更新"
-          >
-            <Download size={15} />
-            {activeDownloadsCount > 0 && <span className="nav-badge">{activeDownloadsCount}</span>}
-          </button>
+          {/* Version Update Notification Bell */}
+          <div className="bell-wrap">
+            <button
+              className={`topbar-icon-btn ${bellOpen ? 'active' : ''}`}
+              onClick={() => {
+                const next = !bellOpen;
+                setBellOpen(next);
+                if (next) void refreshUpgrades();
+              }}
+              title="版本更新通知"
+            >
+              <Bell size={16} />
+              {upgrades.length > 0 && <span className="bell-badge">{upgrades.length}</span>}
+            </button>
 
-          <button
-            className={`topbar-icon-btn ${activeTab === 'settings' ? 'active' : ''}`}
-            onClick={() => setActiveTab('settings')}
-            title="设置"
-          >
-            <SettingsIcon size={15} />
-            <span>设置</span>
-          </button>
+            {bellOpen && (
+              <div className="bell-popover">
+                <div className="bell-popover-head">
+                  <span>版本更新通知</span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      disabled={loadingUpgrades}
+                      onClick={refreshUpgrades}
+                    >
+                      <RefreshCw size={12} className={loadingUpgrades ? 'spin' : ''} />
+                    </button>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        window.dlsiteApi.openExternal('https://www.dlsite.com/home/mypage/upgrade')
+                      }
+                      title="打开官方更新页"
+                    >
+                      <ExternalLink size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bell-popover-list">
+                  {loadingUpgrades && upgrades.length === 0 ? (
+                    <div className="bell-empty">正在获取更新通知...</div>
+                  ) : upgrades.length === 0 ? (
+                    <div className="bell-empty">暂无版本更新通知</div>
+                  ) : (
+                    upgrades.map((u) => (
+                      <div
+                        key={u.workId}
+                        className="bell-item"
+                        onClick={() => {
+                          setBellOpen(false);
+                          setSelectedWorkId(u.workId);
+                          setActiveTab('library');
+                        }}
+                      >
+                        {u.coverUrl ? (
+                          <img className="bell-item-thumb" src={u.coverUrl} alt={u.title} />
+                        ) : (
+                          <div className="bell-item-thumb" />
+                        )}
+                        <div className="bell-item-info">
+                          <div className="bell-item-title">{u.title}</div>
+                          <div className="bell-item-meta">
+                            <span>{u.workId}</span>
+                            {u.updatedAt && <span>· {u.updatedAt.slice(0, 10)}</span>}
+                            {u.isInstalled && <span style={{ color: '#e5a93c' }}>· 已安装</span>}
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* User Avatar & Name */}
+          <div className="user-profile-chip" title={userProfile.displayName}>
+            {userProfile.avatarUrl ? (
+              <img className="user-avatar" src={userProfile.avatarUrl} alt={userProfile.displayName} />
+            ) : (
+              <span className="user-avatar-fallback">
+                <User size={13} />
+              </span>
+            )}
+            <span className="user-name">{userProfile.displayName}</span>
+          </div>
 
           <div className="win-controls">
             <button
@@ -744,57 +863,26 @@ function MainApp() {
           </section>
         )}
 
-        {/* DOWNLOADS TAB */}
-        {activeTab === 'downloads' && (
-          <section className="page-container">
-            <div className="card">
-              <h3 className="card-title">
-                <Download size={16} /> 下载与解压任务
-              </h3>
-              {Object.values(progressMap).length === 0 ? (
-                <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-                  当前没有进行中或最近的下载任务。
-                </div>
-              ) : (
-                Object.values(progressMap).map((item) => (
-                  <div key={item.workId} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div className="kv-row">
-                      <strong>{item.workId}</strong>
-                      <span>{item.message}</span>
-                    </div>
-                    <div className="progress-bar-bg">
-                      <div className="progress-bar-fill" style={{ width: `${item.percent}%` }} />
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
+        {/* 4. WISHLIST TAB */}
+        {activeTab === 'wishlist' && (
+          <CollectionView
+            kind="wishlist"
+            onOpenLibraryWork={(id) => {
+              setSelectedWorkId(id);
+              setActiveTab('library');
+            }}
+          />
+        )}
 
-            <div className="card">
-              <h3 className="card-title">
-                <RefreshCw size={16} /> 可用更新
-              </h3>
-              {works.filter((w) => w.hasUpdate).length === 0 ? (
-                <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>暂无待更新作品。</div>
-              ) : (
-                works
-                  .filter((w) => w.hasUpdate)
-                  .map((w) => (
-                    <div key={w.workId} className="kv-row">
-                      <span>
-                        {w.title} ({w.workId})
-                      </span>
-                      <button
-                        className="btn btn-warn btn-sm"
-                        onClick={() => handleInstallOrUpdate(w, false)}
-                      >
-                        立即更新
-                      </button>
-                    </div>
-                  ))
-              )}
-            </div>
-          </section>
+        {/* 5. CART TAB */}
+        {activeTab === 'cart' && (
+          <CollectionView
+            kind="cart"
+            onOpenLibraryWork={(id) => {
+              setSelectedWorkId(id);
+              setActiveTab('library');
+            }}
+          />
         )}
 
         {/* SETTINGS TAB */}

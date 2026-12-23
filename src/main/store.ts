@@ -1,4 +1,4 @@
-import { net, session } from 'electron';
+import { session } from 'electron';
 import type { StoreFeedMode, StoreSite, StoreWorkItem } from '../shared/types';
 import { getWork } from './db';
 import { mapDlsiteTypeToWorkType } from './dlsite';
@@ -23,6 +23,18 @@ interface ProductJsonItem {
 const workCache = new Map<string, { item: StoreWorkItem; fetchedAt: number }>();
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
+export async function ensureAdultCookie(): Promise<void> {
+  await session.defaultSession.cookies
+    .set({
+      url: 'https://www.dlsite.com',
+      name: 'adultchecked',
+      value: '1',
+      domain: '.dlsite.com',
+      path: '/'
+    })
+    .catch(() => {});
+}
+
 function buildFeedUrl(site: StoreSite, mode: StoreFeedMode, query?: string): string {
   const base = `https://www.dlsite.com/${site}`;
   if (mode === 'search' && query?.trim()) {
@@ -37,113 +49,83 @@ function buildFeedUrl(site: StoreSite, mode: StoreFeedMode, query?: string): str
   return `${base}/ranking/day`;
 }
 
-async function fetchSingleProduct(site: StoreSite, workId: string): Promise<StoreWorkItem | null> {
-  const cacheKey = `${site}:${workId}`;
+export async function fetchSingleProduct(
+  site: StoreSite,
+  workId: string
+): Promise<StoreWorkItem | null> {
+  const id = workId.toUpperCase();
+  const cacheKey = `${site}:${id}`;
   const cached = workCache.get(cacheKey);
-  const existing = getWork(workId);
+  const existing = getWork(id);
   const isOwned = Boolean(existing?.isOwned || existing?.status === 'installed');
 
   if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
     return { ...cached.item, isOwned };
   }
 
-  const apiUrl = `https://www.dlsite.com/${site}/api/=/product.json?workno=${workId}`;
-  try {
-    const apiRes = await net.fetch(apiUrl, {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
-      }
-    });
-    if (!apiRes.ok) return null;
-    const json = (await apiRes.json()) as ProductJsonItem[];
-    if (!Array.isArray(json) || json.length === 0) return null;
-    const p = json[0];
-    if (!p?.work_name) return null;
+  const sitesToTry: StoreSite[] = site === 'maniax' ? ['maniax', 'home'] : ['home', 'maniax'];
 
-    let coverUrl = p.image_main?.url || '';
-    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
-    const price = Number(p.price || 0);
-    const officialPrice = Number(p.official_price || price);
-    const discountRate =
-      officialPrice > price && officialPrice > 0
-        ? Math.round(((officialPrice - price) / officialPrice) * 100)
-        : 0;
+  for (const s of sitesToTry) {
+    const apiUrl = `https://www.dlsite.com/${s}/api/=/product.json?workno=${id}`;
+    try {
+      const apiRes = await session.defaultSession.fetch(apiUrl, {
+        credentials: 'include',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+        }
+      });
+      if (!apiRes.ok) continue;
+      const json = (await apiRes.json()) as ProductJsonItem[];
+      if (!Array.isArray(json) || json.length === 0) continue;
+      const p = json[0];
+      if (!p?.work_name) continue;
 
-    const item: StoreWorkItem = {
-      workId,
-      title: p.work_name,
-      circleName: p.maker_name || '',
-      workType: mapDlsiteTypeToWorkType(p.work_type || ''),
-      dlsiteTypeCode: p.work_type || '',
-      coverUrl,
-      productUrl: `https://www.dlsite.com/${site}/work/=/product_id/${workId}.html`,
-      price,
-      officialPrice,
-      discountRate,
-      tags: Array.isArray(p.genres)
-        ? p.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
-        : [],
-      summary: (p.intro_s || '').replace(/<[^>]+>/g, '').trim(),
-      remoteUpdatedAt: p.update_date || p.regist_date || '',
-      isOwned
-    };
+      let coverUrl = p.image_main?.url || '';
+      if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+      const price = Number(p.price || 0);
+      const officialPrice = Number(p.official_price || price);
+      const discountRate =
+        officialPrice > price && officialPrice > 0
+          ? Math.round(((officialPrice - price) / officialPrice) * 100)
+          : 0;
 
-    workCache.set(cacheKey, { item, fetchedAt: Date.now() });
-    return item;
-  } catch {
-    return null;
+      const item: StoreWorkItem = {
+        workId: id,
+        title: p.work_name,
+        circleName: p.maker_name || '',
+        workType: mapDlsiteTypeToWorkType(p.work_type || ''),
+        dlsiteTypeCode: p.work_type || '',
+        coverUrl,
+        productUrl: `https://www.dlsite.com/${s}/work/=/product_id/${id}.html`,
+        price,
+        officialPrice,
+        discountRate,
+        tags: Array.isArray(p.genres)
+          ? p.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
+          : [],
+        summary: (p.intro_s || '').replace(/<[^>]+>/g, '').trim(),
+        remoteUpdatedAt: p.update_date || p.regist_date || '',
+        isOwned
+      };
+
+      workCache.set(cacheKey, { item, fetchedAt: Date.now() });
+      return item;
+    } catch {
+      // Try fallback site
+    }
   }
+
+  return null;
 }
 
-export async function fetchStoreFeed(
-  site: StoreSite,
-  mode: StoreFeedMode,
-  query?: string
+export async function hydrateWorkIds(
+  workIds: string[],
+  site: StoreSite = 'maniax',
+  concurrency = 6
 ): Promise<StoreWorkItem[]> {
-  if (site === 'maniax') {
-    await session.defaultSession.cookies
-      .set({
-        url: 'https://www.dlsite.com',
-        name: 'adultchecked',
-        value: '1',
-        domain: '.dlsite.com',
-        path: '/'
-      })
-      .catch(() => {});
-  }
-
-  const url = buildFeedUrl(site, mode, query);
-  const res = await net.fetch(url, {
-    headers: {
-      'User-Agent': BROWSER_UA,
-      'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
-    }
-  });
-  if (!res.ok) {
-    throw new Error(`商店加载失败 (HTTP ${res.status})`);
-  }
-
-  const html = await res.text();
-  const idMatches = html.matchAll(/product_id\/([RVB]J\d{6,8})\.html/gi);
-  const workIds: string[] = [];
-  const seen = new Set<string>();
-  for (const m of idMatches) {
-    const id = m[1].toUpperCase();
-    if (!seen.has(id)) {
-      seen.add(id);
-      workIds.push(id);
-    }
-    if (workIds.length >= 24) break;
-  }
-
-  if (workIds.length === 0) {
-    return [];
-  }
-
-  // Fetch single product.json concurrently (concurrency = 6) because DLsite product.json only accepts 1 workno per request
+  if (workIds.length === 0) return [];
   const itemMap = new Map<string, StoreWorkItem>();
-  const concurrency = 6;
   let cursor = 0;
 
   const worker = async () => {
@@ -158,6 +140,67 @@ export async function fetchStoreFeed(
   };
 
   await Promise.all(Array.from({ length: Math.min(concurrency, workIds.length) }, () => worker()));
-
   return workIds.map((id) => itemMap.get(id)).filter((x): x is StoreWorkItem => Boolean(x));
+}
+
+export function extractProductIdsFromHtml(html: string, limit = 24): string[] {
+  const workIds: string[] = [];
+  const seen = new Set<string>();
+
+  const patterns = [
+    /product_id\/([RVB]J\d{6,8})\.html/gi,
+    /data-product_id=["']([RVB]J\d{6,8})["']/gi,
+    /data-workno=["']([RVB]J\d{6,8})["']/gi
+  ];
+
+  for (const re of patterns) {
+    for (const m of html.matchAll(re)) {
+      const id = m[1].toUpperCase();
+      if (!seen.has(id)) {
+        seen.add(id);
+        workIds.push(id);
+      }
+      if (workIds.length >= limit) return workIds;
+    }
+  }
+
+  return workIds;
+}
+
+export async function fetchStoreFeed(
+  site: StoreSite,
+  mode: StoreFeedMode,
+  query?: string
+): Promise<StoreWorkItem[]> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+
+  const url = buildFeedUrl(site, mode, query);
+  const res = await session.defaultSession.fetch(url, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+    }
+  });
+  if (!res.ok) {
+    throw new Error(`商店加载失败 (HTTP ${res.status})`);
+  }
+
+  const html = await res.text();
+  const workIds = extractProductIdsFromHtml(html, 24);
+
+  if (workIds.length === 0) {
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    const pageTitle = titleMatch ? titleMatch[1].trim() : '无标题';
+    throw new Error(`页面未解析到作品编号 (URL: ${res.url || url}, 标题: ${pageTitle})`);
+  }
+
+  const items = await hydrateWorkIds(workIds, site, 6);
+  if (items.length === 0) {
+    throw new Error(`已发现 ${workIds.length} 部作品，但拉取详情接口失败，请检查本地代理连接`);
+  }
+
+  return items;
 }

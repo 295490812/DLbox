@@ -141,6 +141,22 @@ export interface CienFeedResult {
   message: string;
 }
 
+export interface UserProfile {
+  loggedIn: boolean;
+  displayName: string;
+  avatarUrl: string;
+}
+
+export interface UpgradeNotification {
+  workId: string;
+  title: string;
+  circleName: string;
+  coverUrl: string;
+  productUrl: string;
+  updatedAt: string;
+  isInstalled: boolean;
+}
+
 export interface DlsiteClientApi {
   // Settings
   getSettings: () => Promise<AppSettings>;
@@ -162,9 +178,13 @@ export interface DlsiteClientApi {
   closeCurrentWindow: () => Promise<void>;
   syncOwnedLibrary: () => Promise<{ added: number; updated: number; total: number; message: string }>;
 
-  // Native Store & Ci-en
+  // Native Store & Ci-en & Account views
   fetchStoreFeed: (site: StoreSite, mode: StoreFeedMode, query?: string) => Promise<StoreWorkItem[]>;
   fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
+  getUserProfile: () => Promise<UserProfile>;
+  fetchUpgradeNotifications: () => Promise<UpgradeNotification[]>;
+  fetchWishlist: () => Promise<StoreWorkItem[]>;
+  fetchCart: () => Promise<StoreWorkItem[]>;
   addWorkById: (workId: string) => Promise<WorkRecord>;
   scanLocalLibrary: (folderPath?: string) => Promise<{ imported: number; updated: number; message: string }>;
 
