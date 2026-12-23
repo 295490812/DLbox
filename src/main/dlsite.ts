@@ -1,5 +1,5 @@
 import { net, session } from 'electron';
-import type { LoginStatus, UpdateCheckResult, WorkRecord, WorkType } from '../shared/types';
+import type { LoginResult, LoginStatus, UpdateCheckResult, WorkRecord, WorkType } from '../shared/types';
 import { getWork, listWorks, upsertWork } from './db';
 
 const WORK_ID_REGEX = /\b([RVB]J\d{6,8})\b/i;
@@ -86,6 +86,99 @@ export async function logoutDlsite(): Promise<{ ok: boolean }> {
     await session.defaultSession.cookies.remove(url, c.name).catch(() => {});
   }
   return { ok: true };
+}
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+export async function loginWithPassword(loginId: string, password: string): Promise<LoginResult> {
+  const id = loginId.trim();
+  if (!id || !password) {
+    return { ok: false, message: '请输入登录 ID 和密码' };
+  }
+
+  try {
+    // 1. GET login page to initialize Laravel session cookies and extract CSRF _token
+    const getRes = await net.fetch('https://login.dlsite.com/login', {
+      method: 'GET',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+      }
+    });
+    const loginHtml = await getRes.text();
+    const tokenMatch =
+      loginHtml.match(/name="_token"\s+value="([^"]+)"/i) ||
+      loginHtml.match(/name="csrf-token"\s+content="([^"]+)"/i);
+
+    if (!tokenMatch?.[1]) {
+      return {
+        ok: false,
+        message: '无法获取登录令牌（请确认本地代理已开启且能正常访问 DLsite）'
+      };
+    }
+
+    const token = tokenMatch[1];
+    const formBody = new URLSearchParams({
+      _token: token,
+      login_id: id,
+      password
+    });
+
+    // 2. POST credentials directly via Electron's defaultSession (cookies persist automatically)
+    const postRes = await net.fetch('https://login.dlsite.com/login', {
+      method: 'POST',
+      redirect: 'follow',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+        Origin: 'https://login.dlsite.com',
+        Referer: 'https://login.dlsite.com/login'
+      },
+      body: formBody.toString()
+    });
+
+    const finalUrl = postRes.url || '';
+    const postHtml = await postRes.text();
+
+    // 3. Verify authoritative login session
+    const status = await getLoginStatus();
+    if (status.loggedIn) {
+      return { ok: true, message: '登录成功' };
+    }
+
+    // Check if DLsite redirected to 2FA / device verification / CAPTCHA
+    if (
+      finalUrl.includes('verify') ||
+      finalUrl.includes('challenge') ||
+      finalUrl.includes('two-factor') ||
+      /recaptcha|turnstile|認証コード|確認コード|二段階/i.test(postHtml)
+    ) {
+      return {
+        ok: false,
+        needsVerification: true,
+        verificationUrl: finalUrl || 'https://login.dlsite.com/login',
+        message: 'DLsite 需要完成安全验证，正在打开验证窗口...'
+      };
+    }
+
+    // Try extracting inline error text from DLsite's error block
+    const errMatch = postHtml.match(/class="[^"]*(?:error|alert)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|p|li|span)>/i);
+    const cleanedErr = errMatch
+      ? errMatch[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+      : '';
+
+    return {
+      ok: false,
+      message: cleanedErr || '登录失败：请检查登录 ID 或密码是否正确'
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `网络请求失败（请检查代理 127.0.0.1:7890 是否已开启）：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
 }
 
 interface DlsiteProductApiItem {

@@ -916,3 +916,276 @@ body,
   width: 100%;
   background: #ffffff;
 }
+
+/* Native Steam-style Dark Login UI (Zero Webview Shell) */
+.native-login-window {
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(circle at top left, #242933 0%, #191b20 65%);
+  color: #eef4fa;
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  border: 1px solid #2b313d;
+}
+
+.native-login-topbar {
+  height: 56px;
+  padding: 0 14px 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  -webkit-app-region: drag;
+  flex-shrink: 0;
+}
+
+.native-login-logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: #f3f7fb;
+}
+
+.native-login-mark {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #2fb8ff, #1a9fff);
+  box-shadow: 0 0 12px rgba(47, 184, 255, 0.7);
+}
+
+.native-login-close {
+  -webkit-app-region: no-drag;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #9ba5b0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.native-login-close:hover {
+  background: #d94141;
+  color: #ffffff;
+}
+
+.native-login-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 36px;
+  padding: 10px 32px 26px 32px;
+  min-height: 0;
+}
+
+.native-login-left {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.native-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.native-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #39a7ff;
+  letter-spacing: 0.3px;
+}
+
+.native-input {
+  width: 100%;
+  height: 42px;
+  background: #32353c;
+  border: 1px solid #3c4049;
+  border-radius: 3px;
+  color: #ffffff;
+  font-size: 14px;
+  padding: 0 12px;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.native-input:focus {
+  border-color: #39a7ff;
+  background: #393d46;
+}
+
+.native-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.native-password-input {
+  padding-right: 40px;
+}
+
+.native-eye-btn {
+  position: absolute;
+  right: 8px;
+  background: transparent;
+  border: none;
+  color: #9ba5b0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+}
+
+.native-eye-btn:hover {
+  color: #ffffff;
+}
+
+.native-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #c2cad4;
+  cursor: pointer;
+  width: fit-content;
+}
+
+.native-submit-btn {
+  margin-top: 4px;
+  height: 44px;
+  border: none;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #06bfff 0%, #2d73ff 100%);
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: filter 0.15s;
+}
+
+.native-submit-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.native-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.native-login-error {
+  font-size: 12px;
+  color: #ff7b7b;
+  background: rgba(217, 65, 65, 0.14);
+  border: 1px solid rgba(217, 65, 65, 0.35);
+  border-radius: 4px;
+  padding: 8px 10px;
+  line-height: 1.4;
+}
+
+.native-login-links {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.native-link-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: #9ba5b0;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.native-link-btn:hover {
+  color: #ffffff;
+}
+
+.native-link-btn.accent {
+  color: #66c0f4;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.native-link-btn.accent:hover {
+  color: #99d8ff;
+}
+
+.native-login-right {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.native-oauth-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: #39a7ff;
+}
+
+.native-oauth-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.native-oauth-btn {
+  height: 38px;
+  background: #272b33;
+  border: 1px solid #353a45;
+  border-radius: 4px;
+  color: #e4ebf2;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 0 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.native-oauth-btn:hover:not(:disabled) {
+  background: #323742;
+  border-color: #4c5566;
+}
+
+.native-oauth-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.native-oauth-badge {
+  width: 22px;
+  text-align: center;
+  font-weight: 800;
+  font-size: 14px;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}

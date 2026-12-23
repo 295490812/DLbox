@@ -1,114 +1,187 @@
-import React, { useEffect, useRef } from 'react';
-import { WifiOff, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { Eye, EyeOff, Loader2, X } from 'lucide-react';
+import type { OAuthProvider } from '../shared/types';
 
-const DLSITE_LOGIN_URL = 'https://login.dlsite.com/login';
-
-// Strip DLsite's outer header/footer/margins so only the clean login card fills the compact window
-const CLEAN_DLSITE_LOGIN_CSS = `
-  header, footer, .l-header, .l-footer, .globalHeader, .footer, #header, #footer,
-  .p-header, .p-footer, .c-header, .c-footer, .breadcrumbs, .lang-switch {
-    display: none !important;
-  }
-  html, body {
-    margin: 0 !important;
-    padding: 0 !important;
-    background: #ffffff !important;
-    overflow-x: hidden !important;
-  }
-  main, .l-main, .container, .wrapper, #container, #wrapper {
-    margin: 0 auto !important;
-    padding: 0 !important;
-    max-width: 100% !important;
-    width: 100% !important;
-  }
-`;
+const OAUTH_PROVIDERS: { id: OAuthProvider; label: string; badge: string; accent: string }[] = [
+  { id: 'google', label: '用 Google 登录', badge: 'G', accent: '#ea4335' },
+  { id: 'twitter', label: '用 X 登录', badge: 'X', accent: '#eef4fa' },
+  { id: 'amazon', label: '用 Amazon 登录', badge: 'a', accent: '#ff9900' },
+  { id: 'line-v2', label: '用 LINE 登录', badge: 'L', accent: '#06c755' },
+  { id: 'yahoo', label: '用 Yahoo! JAPAN ID 登录', badge: 'Y!', accent: '#ff0033' },
+  { id: 'facebook', label: '用 Facebook 登录', badge: 'f', accent: '#1877f2' },
+  { id: 'mixi', label: '用 mixi 登录', badge: 'm', accent: '#d1ad5a' }
+];
 
 export default function LoginGate() {
-  const webviewRef = useRef<any>(null);
-  const enteredRef = useRef(false);
+  const [loginId, setLoginId] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const checkAndEnter = async () => {
-    if (enteredRef.current) return;
-    const status = await window.dlsiteApi.getLoginStatus();
-    if (status.loggedIn && !enteredRef.current) {
-      enteredRef.current = true;
-      await window.dlsiteApi.enterMainApp(true);
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginId.trim() || !password) {
+      setErrorMsg('请输入登录 ID 和密码');
+      return;
+    }
+    setErrorMsg('');
+    setSubmitting(true);
+    try {
+      const res = await window.dlsiteApi.loginWithPassword(loginId.trim(), password);
+      if (!res.ok) {
+        setErrorMsg(res.message);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  useEffect(() => {
-    const el = webviewRef.current;
-    if (!el) return;
-
-    const injectCleanCss = () => {
-      try {
-        const url: string = el.getURL?.() || '';
-        if (url.includes('login.dlsite.com')) {
-          el.insertCSS?.(CLEAN_DLSITE_LOGIN_CSS).catch?.(() => {});
-        }
-      } catch {
-        // Ignore
+  const handleOAuth = async (provider: OAuthProvider) => {
+    setErrorMsg('');
+    setSubmitting(true);
+    try {
+      const res = await window.dlsiteApi.loginWithProvider(provider);
+      if (!res.ok && res.message) {
+        setErrorMsg(res.message);
       }
-    };
-
-    const handleNavigation = (e: any) => {
-      const url: string = e?.url || '';
-      if (url && !url.includes('login.dlsite.com') && url.includes('dlsite.com')) {
-        checkAndEnter();
-      }
-    };
-
-    const handleDidFinishLoad = () => {
-      injectCleanCss();
-      try {
-        const url: string = el.getURL?.() || '';
-        if (url && !url.includes('login.dlsite.com') && url.includes('dlsite.com')) {
-          checkAndEnter();
-        }
-      } catch {
-        // Ignore
-      }
-    };
-
-    el.addEventListener('dom-ready', injectCleanCss);
-    el.addEventListener('did-navigate', handleNavigation);
-    el.addEventListener('did-navigate-in-page', handleNavigation);
-    el.addEventListener('did-finish-load', handleDidFinishLoad);
-
-    return () => {
-      el.removeEventListener('dom-ready', injectCleanCss);
-      el.removeEventListener('did-navigate', handleNavigation);
-      el.removeEventListener('did-navigate-in-page', handleNavigation);
-      el.removeEventListener('did-finish-load', handleDidFinishLoad);
-    };
-  }, []);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
-    <div className="login-compact-shell">
-      <div className="login-drag-bar">
-        <div className="login-drag-title">
-          <span className="brand-dot" />
-          <span>DLsite 登录</span>
+    <div className="native-login-window">
+      {/* Minimal frameless drag header */}
+      <div className="native-login-topbar">
+        <div className="native-login-logo">
+          <span className="native-login-mark" />
+          <span>DLsite</span>
         </div>
-        <div className="login-drag-actions">
-          <button
-            className="login-mini-btn"
-            onClick={() => window.dlsiteApi.enterMainApp(false)}
-            title="不登录直接管理本地游戏库"
-          >
-            <WifiOff size={13} /> 离线进入
-          </button>
-          <button
-            className="login-mini-close"
-            onClick={() => window.dlsiteApi.closeCurrentWindow()}
-            title="关闭"
-          >
-            <X size={15} />
-          </button>
-        </div>
+        <button
+          className="native-login-close"
+          onClick={() => window.dlsiteApi.closeCurrentWindow()}
+          title="关闭"
+        >
+          <X size={16} />
+        </button>
       </div>
 
-      <webview ref={webviewRef} className="login-compact-webview" src={DLSITE_LOGIN_URL} />
+      {/* Main Steam-style two-column native login form */}
+      <div className="native-login-grid">
+        <form className="native-login-left" onSubmit={handleSubmit}>
+          <div className="native-field">
+            <label className="native-label" htmlFor="dlsite-login-id">
+              登录 ID
+            </label>
+            <input
+              id="dlsite-login-id"
+              className="native-input"
+              type="text"
+              autoFocus
+              autoComplete="username"
+              value={loginId}
+              onChange={(e) => setLoginId(e.target.value)}
+              disabled={submitting}
+            />
+          </div>
+
+          <div className="native-field">
+            <label className="native-label" htmlFor="dlsite-password">
+              密码
+            </label>
+            <div className="native-password-wrap">
+              <input
+                id="dlsite-password"
+                className="native-input native-password-input"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={submitting}
+              />
+              <button
+                type="button"
+                className="native-eye-btn"
+                onClick={() => setShowPassword((v) => !v)}
+                tabIndex={-1}
+                title={showPassword ? '隐藏密码' : '显示密码'}
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+          </div>
+
+          <label className="native-remember">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              disabled={submitting}
+            />
+            <span>记住我</span>
+          </label>
+
+          <button type="submit" className="native-submit-btn" disabled={submitting}>
+            {submitting ? (
+              <>
+                <Loader2 size={16} className="spin" /> 正在登录...
+              </>
+            ) : (
+              '登录'
+            )}
+          </button>
+
+          {errorMsg && <div className="native-login-error">{errorMsg}</div>}
+
+          <div className="native-login-links">
+            <button
+              type="button"
+              className="native-link-btn"
+              onClick={() => window.dlsiteApi.openExternal('https://login.dlsite.com/password/forgot')}
+            >
+              忘记登录 ID 或密码？
+            </button>
+            <button
+              type="button"
+              className="native-link-btn"
+              onClick={() => window.dlsiteApi.openExternal('https://login.dlsite.com/register')}
+            >
+              注册账号
+            </button>
+            <button
+              type="button"
+              className="native-link-btn accent"
+              onClick={() => window.dlsiteApi.enterMainApp(false)}
+            >
+              离线进入
+            </button>
+          </div>
+        </form>
+
+        <div className="native-login-right">
+          <div className="native-oauth-heading">通过其他服务登录</div>
+          <div className="native-oauth-list">
+            {OAUTH_PROVIDERS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="native-oauth-btn"
+                disabled={submitting}
+                onClick={() => handleOAuth(p.id)}
+              >
+                <span className="native-oauth-badge" style={{ color: p.accent }}>
+                  {p.badge}
+                </span>
+                <span>{p.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

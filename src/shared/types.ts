@@ -86,6 +86,22 @@ export interface UpdateCheckResult {
   error?: string;
 }
 
+export type OAuthProvider =
+  | 'google'
+  | 'twitter'
+  | 'amazon'
+  | 'line-v2'
+  | 'yahoo'
+  | 'facebook'
+  | 'mixi';
+
+export interface LoginResult {
+  ok: boolean;
+  needsVerification?: boolean;
+  verificationUrl?: string;
+  message: string;
+}
+
 export interface DlsiteClientApi {
   // Settings
   getSettings: () => Promise<AppSettings>;
@@ -94,9 +110,12 @@ export interface DlsiteClientApi {
   pickFile: (title: string, filters?: { name: string; extensions: string[] }[]) => Promise<string | null>;
   pickFolder: (title: string) => Promise<string | null>;
   openPath: (targetPath: string) => Promise<string>;
+  openExternal: (url: string) => Promise<void>;
 
   // Auth & DLsite sync
   getLoginStatus: () => Promise<LoginStatus>;
+  loginWithPassword: (loginId: string, password: string) => Promise<LoginResult>;
+  loginWithProvider: (provider: OAuthProvider) => Promise<LoginResult>;
   logout: () => Promise<{ ok: boolean }>;
   enterMainApp: (loggedIn: boolean) => Promise<void>;
   closeCurrentWindow: () => Promise<void>;

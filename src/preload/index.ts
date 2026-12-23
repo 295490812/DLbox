@@ -8,8 +8,12 @@ const api: DlsiteClientApi = {
   pickFile: (title, filters) => ipcRenderer.invoke('dialog:pickFile', title, filters),
   pickFolder: (title) => ipcRenderer.invoke('dialog:pickFolder', title),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
 
   getLoginStatus: () => ipcRenderer.invoke('dlsite:loginStatus'),
+  loginWithPassword: (loginId, password) =>
+    ipcRenderer.invoke('dlsite:loginWithPassword', loginId, password),
+  loginWithProvider: (provider) => ipcRenderer.invoke('dlsite:loginWithProvider', provider),
   logout: () => ipcRenderer.invoke('dlsite:logout'),
   enterMainApp: (loggedIn) => ipcRenderer.invoke('window:enterMain', loggedIn),
   closeCurrentWindow: () => ipcRenderer.invoke('window:closeCurrent'),

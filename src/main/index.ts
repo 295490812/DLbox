@@ -1,12 +1,13 @@
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, net, session, shell } from 'electron';
-import type { AppSettings, WorkRecord } from '../shared/types';
+import type { AppSettings, LoginResult, OAuthProvider, WorkRecord } from '../shared/types';
 import { getSettings, getWork, initDatabase, listWorks, saveSettings, upsertWork } from './db';
 import {
   checkAllInstalledUpdates,
   checkWorkUpdate,
   fetchWorkMetadata,
   getLoginStatus,
+  loginWithPassword,
   logoutDlsite,
   syncOwnedLibrary
 } from './dlsite';
@@ -54,18 +55,18 @@ async function createLoginWindow(): Promise<void> {
   }
 
   loginWindow = new BrowserWindow({
-    width: 780,
-    height: 540,
+    width: 740,
+    height: 490,
     resizable: false,
     frame: false,
     center: true,
-    backgroundColor: '#171a21',
+    backgroundColor: '#1b1d22',
     title: 'DLsite 登录',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      webviewTag: true
+      webviewTag: false
     }
   });
 
@@ -73,6 +74,69 @@ async function createLoginWindow(): Promise<void> {
 
   loginWindow.on('closed', () => {
     loginWindow = null;
+  });
+}
+
+function openAuthPopupWindow(targetUrl: string, title: string): Promise<LoginResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: LoginResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const authWin = new BrowserWindow({
+      width: 520,
+      height: 680,
+      parent: loginWindow || undefined,
+      modal: true,
+      autoHideMenuBar: true,
+      center: true,
+      title,
+      backgroundColor: '#1b1d22',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    const checkLoggedIn = async (url: string) => {
+      if (settled) return;
+      if (url && !url.includes('login.dlsite.com') && url.includes('dlsite.com')) {
+        const status = await getLoginStatus();
+        if (status.loggedIn) {
+          if (!authWin.isDestroyed()) authWin.close();
+          await createMainWindow('main-loggedin');
+          if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
+          finish({ ok: true, message: '登录成功' });
+        }
+      }
+    };
+
+    authWin.webContents.on('did-navigate', (_e, url) => {
+      void checkLoggedIn(url);
+    });
+    authWin.webContents.on('did-redirect-navigation', (_e, url) => {
+      void checkLoggedIn(url);
+    });
+    authWin.webContents.on('did-finish-load', () => {
+      void checkLoggedIn(authWin.webContents.getURL());
+    });
+
+    authWin.on('closed', async () => {
+      if (settled) return;
+      const status = await getLoginStatus();
+      if (status.loggedIn) {
+        await createMainWindow('main-loggedin');
+        if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
+        finish({ ok: true, message: '登录成功' });
+      } else {
+        finish({ ok: false, message: '已取消授权登录' });
+      }
+    });
+
+    void authWin.loadURL(targetUrl);
   });
 }
 
@@ -150,8 +214,34 @@ function registerIpcHandlers(): void {
     return shell.openPath(targetPath);
   });
 
+  ipcMain.handle('shell:openExternal', async (_e, url: string) => {
+    await shell.openExternal(url);
+  });
+
   // Auth & Window transitions
   ipcMain.handle('dlsite:loginStatus', () => getLoginStatus());
+
+  ipcMain.handle('dlsite:loginWithPassword', async (_e, loginId: string, password: string): Promise<LoginResult> => {
+    const res = await loginWithPassword(loginId, password);
+    if (res.ok) {
+      await createMainWindow('main-loggedin');
+      if (loginWindow && !loginWindow.isDestroyed()) {
+        loginWindow.close();
+      }
+      return res;
+    }
+
+    if (res.needsVerification && res.verificationUrl) {
+      return openAuthPopupWindow(res.verificationUrl, '安全验证');
+    }
+
+    return res;
+  });
+
+  ipcMain.handle('dlsite:loginWithProvider', async (_e, provider: OAuthProvider): Promise<LoginResult> => {
+    const url = `https://login.dlsite.com/login/${provider}`;
+    return openAuthPopupWindow(url, '第三方账号授权');
+  });
 
   ipcMain.handle('dlsite:logout', async () => {
     await logoutDlsite();
