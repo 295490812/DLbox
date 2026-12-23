@@ -1,0 +1,46 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type { DlsiteClientApi, DownloadProgressEvent, WorkRecord } from '../shared/types';
+
+const api: DlsiteClientApi = {
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  saveSettings: (partial) => ipcRenderer.invoke('settings:save', partial),
+  testProxyConnection: () => ipcRenderer.invoke('settings:testProxy'),
+  pickFile: (title, filters) => ipcRenderer.invoke('dialog:pickFile', title, filters),
+  pickFolder: (title) => ipcRenderer.invoke('dialog:pickFolder', title),
+  openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
+
+  getLoginStatus: () => ipcRenderer.invoke('dlsite:loginStatus'),
+  syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
+  addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
+  scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
+
+  listWorks: () => ipcRenderer.invoke('library:list'),
+  updateWorkConfig: (workId, patch) => ipcRenderer.invoke('library:updateConfig', workId, patch),
+  removeWorkFromLibrary: (workId, deleteFiles, deleteSaves) =>
+    ipcRenderer.invoke('library:remove', workId, deleteFiles, deleteSaves),
+
+  installOrUpdateWork: (workId, customArchivePath) =>
+    ipcRenderer.invoke('work:installOrUpdate', workId, customArchivePath),
+  checkUpdate: (workId) => ipcRenderer.invoke('work:checkUpdate', workId),
+  checkAllUpdates: () => ipcRenderer.invoke('work:checkAllUpdates'),
+  uninstallWork: (workId, deleteSaves) => ipcRenderer.invoke('work:uninstall', workId, deleteSaves),
+
+  launchWork: (workId) => ipcRenderer.invoke('work:launch', workId),
+  getSaveVaultInfo: (workId) => ipcRenderer.invoke('saves:info', workId),
+  syncSavesToVault: (workId) => ipcRenderer.invoke('saves:backup', workId),
+  restoreSavesFromVault: (workId) => ipcRenderer.invoke('saves:restore', workId),
+
+  onDownloadProgress: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, event: DownloadProgressEvent) => cb(event);
+    ipcRenderer.on('download:progress', listener);
+    return () => ipcRenderer.removeListener('download:progress', listener);
+  },
+
+  onWorkUpdated: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, work: WorkRecord) => cb(work);
+    ipcRenderer.on('work:updated', listener);
+    return () => ipcRenderer.removeListener('work:updated', listener);
+  }
+};
+
+contextBridge.exposeInMainWorld('dlsiteApi', api);

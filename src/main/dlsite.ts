@@ -1,0 +1,260 @@
+import { net, session } from 'electron';
+import type { LoginStatus, UpdateCheckResult, WorkRecord, WorkType } from '../shared/types';
+import { getWork, listWorks, upsertWork } from './db';
+
+const WORK_ID_REGEX = /\b([RVB]J\d{6,8})\b/i;
+
+export function extractWorkId(input: string): string | null {
+  const m = input.toUpperCase().match(WORK_ID_REGEX);
+  return m ? m[1] : null;
+}
+
+export function mapDlsiteTypeToWorkType(code: string): WorkType {
+  const upper = (code || '').toUpperCase();
+  if (['ACN', 'ADV', 'DNV', 'PZL', 'QIZ', 'RPG', 'SLN', 'STG', 'TBL', 'TYP', 'ETC'].includes(upper)) {
+    return 'game';
+  }
+  if (['SOU', 'MUS', 'MOV'].includes(upper)) {
+    return 'voice';
+  }
+  if (['MNG', 'SCM', 'NRE'].includes(upper)) {
+    return 'comic';
+  }
+  if (['ICG'].includes(upper)) {
+    return 'cg';
+  }
+  return 'other';
+}
+
+export async function getLoginStatus(): Promise<LoginStatus> {
+  const cookies = await session.defaultSession.cookies.get({ domain: 'dlsite.com' });
+  const hasAuthCookie = cookies.some((c) =>
+    ['__DLsite_SID', 'DLsite_SID', 'login_checked', 'uniqid'].includes(c.name)
+  );
+  return {
+    loggedIn: hasAuthCookie,
+    cookieCount: cookies.length,
+    message: hasAuthCookie
+      ? '已检测到 DLsite 登录会话'
+      : '未登录，请在「商店」页登录你的 DLsite 账号'
+  };
+}
+
+interface DlsiteProductApiItem {
+  workno?: string;
+  work_name?: string;
+  maker_name?: string;
+  work_type?: string;
+  image_main?: { url?: string };
+  genres?: { name?: string }[];
+  update_date?: string;
+  regist_date?: string;
+  site_id?: string;
+}
+
+export async function fetchWorkMetadata(rawId: string): Promise<Partial<WorkRecord> & { workId: string }> {
+  const workId = extractWorkId(rawId);
+  if (!workId) {
+    throw new Error(`无效的作品编号：${rawId}（示例：RJ01234567）`);
+  }
+
+  const endpoints = [
+    `https://www.dlsite.com/maniax/api/=/product.json?workno=${workId}`,
+    `https://www.dlsite.com/home/api/=/product.json?workno=${workId}`,
+    `https://www.dlsite.com/pro/api/=/product.json?workno=${workId}`,
+    `https://www.dlsite.com/books/api/=/product.json?workno=${workId}`
+  ];
+
+  let item: DlsiteProductApiItem | null = null;
+  let matchedBase = 'maniax';
+
+  for (const url of endpoints) {
+    try {
+      const res = await net.fetch(url, {
+        headers: {
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+        }
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as DlsiteProductApiItem[];
+      if (Array.isArray(json) && json.length > 0 && json[0]?.work_name) {
+        item = json[0];
+        if (url.includes('/home/')) matchedBase = 'home';
+        else if (url.includes('/pro/')) matchedBase = 'pro';
+        else if (url.includes('/books/')) matchedBase = 'books';
+        break;
+      }
+    } catch {
+      // Try next endpoint
+    }
+  }
+
+  if (!item) {
+    return {
+      workId,
+      title: workId,
+      productUrl: `https://www.dlsite.com/maniax/work/=/product_id/${workId}.html`
+    };
+  }
+
+  let coverUrl = item.image_main?.url || '';
+  if (coverUrl.startsWith('//')) {
+    coverUrl = `https:${coverUrl}`;
+  }
+
+  const tags = Array.isArray(item.genres)
+    ? item.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
+    : [];
+
+  const remoteUpdatedAt = item.update_date || item.regist_date || '';
+  const typeCode = item.work_type || '';
+
+  return {
+    workId,
+    title: item.work_name || workId,
+    circleName: item.maker_name || '',
+    dlsiteTypeCode: typeCode,
+    workType: mapDlsiteTypeToWorkType(typeCode),
+    coverUrl,
+    productUrl: `https://www.dlsite.com/${matchedBase}/work/=/product_id/${workId}.html`,
+    tags,
+    remoteVersion: remoteUpdatedAt,
+    remoteUpdatedAt
+  };
+}
+
+/**
+ * Syncs owned works from DLsite using the logged-in Electron session cookies.
+ */
+export async function syncOwnedLibrary(): Promise<{ added: number; updated: number; total: number; message: string }> {
+  const login = await getLoginStatus();
+  if (!login.loggedIn) {
+    return {
+      added: 0,
+      updated: 0,
+      total: 0,
+      message: '尚未登录 DLsite，请先在「商店」页面登录账号后再同步已购库'
+    };
+  }
+
+  const candidateUrls = [
+    'https://www.dlsite.com/maniax/load/bought/product',
+    'https://www.dlsite.com/home/load/bought/product',
+    'https://www.dlsite.com/maniax/mypage/userbuy'
+  ];
+
+  const foundIds = new Set<string>();
+
+  for (const url of candidateUrls) {
+    try {
+      const res = await net.fetch(url, {
+        headers: {
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+          'X-Requested-With': 'XMLHttpRequest'
+        }
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      const matches = text.matchAll(/\b([RVB]J\d{6,8})\b/gi);
+      for (const m of matches) {
+        foundIds.add(m[1].toUpperCase());
+      }
+    } catch {
+      // Ignore individual endpoint failures
+    }
+  }
+
+  if (foundIds.size === 0) {
+    return {
+      added: 0,
+      updated: 0,
+      total: 0,
+      message: '未从当前登录态获取到已购作品（可先在商店页点开「我的已购」页面确认登录状态）'
+    };
+  }
+
+  let added = 0;
+  let updated = 0;
+
+  for (const id of foundIds) {
+    const existing = getWork(id);
+    const meta = await fetchWorkMetadata(id);
+    const hasUpdate =
+      Boolean(existing?.status === 'installed') &&
+      Boolean(meta.remoteUpdatedAt) &&
+      Boolean(existing?.installedVersion) &&
+      meta.remoteUpdatedAt !== existing?.installedVersion;
+
+    upsertWork({
+      ...meta,
+      workId: id,
+      isOwned: true,
+      hasUpdate
+    });
+
+    if (existing) updated += 1;
+    else added += 1;
+  }
+
+  return {
+    added,
+    updated,
+    total: foundIds.size,
+    message: `同步完成：共发现 ${foundIds.size} 部已购作品（新增 ${added}，更新 ${updated}）`
+  };
+}
+
+export async function checkWorkUpdate(workId: string): Promise<UpdateCheckResult> {
+  const work = getWork(workId);
+  if (!work) {
+    return {
+      workId,
+      hasUpdate: false,
+      remoteUpdatedAt: '',
+      installedVersion: '',
+      error: '作品不存在'
+    };
+  }
+
+  try {
+    const meta = await fetchWorkMetadata(workId);
+    const remoteUpdatedAt = meta.remoteUpdatedAt || '';
+    const hasUpdate =
+      work.status === 'installed' &&
+      Boolean(remoteUpdatedAt) &&
+      Boolean(work.installedVersion) &&
+      remoteUpdatedAt !== work.installedVersion;
+
+    upsertWork({
+      ...meta,
+      workId: work.workId,
+      hasUpdate
+    });
+
+    return {
+      workId: work.workId,
+      hasUpdate,
+      remoteUpdatedAt,
+      installedVersion: work.installedVersion
+    };
+  } catch (err) {
+    return {
+      workId: work.workId,
+      hasUpdate: false,
+      remoteUpdatedAt: work.remoteUpdatedAt,
+      installedVersion: work.installedVersion,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
+export async function checkAllInstalledUpdates(): Promise<UpdateCheckResult[]> {
+  const installed = listWorks().filter((w) => w.status === 'installed');
+  const results: UpdateCheckResult[] = [];
+  for (const w of installed) {
+    results.push(await checkWorkUpdate(w.workId));
+  }
+  return results;
+}

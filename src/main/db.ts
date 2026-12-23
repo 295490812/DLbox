@@ -1,0 +1,296 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { app } from 'electron';
+import initSqlJs, { Database } from 'sql.js';
+import type { AppSettings, WorkRecord } from '../shared/types';
+
+let db: Database | null = null;
+let dbFilePath = '';
+
+function getDefaultSettings(): AppSettings {
+  const baseDataDir = path.join(app.getPath('userData'), 'DLsiteClientData');
+  return {
+    proxyEnabled: true,
+    proxyUrl: 'http://127.0.0.1:7890',
+    gamesDir: path.join(baseDataDir, 'Games'),
+    savesDir: path.join(baseDataDir, 'Saves'),
+    localeEmulatorPath: '',
+    sevenZipPath: ''
+  };
+}
+
+export async function initDatabase(): Promise<void> {
+  const userData = app.getPath('userData');
+  fs.mkdirSync(userData, { recursive: true });
+  dbFilePath = path.join(userData, 'dlsite-client.sqlite');
+
+  const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+  const SQL = await initSqlJs({
+    locateFile: () => wasmPath
+  });
+
+  if (fs.existsSync(dbFilePath)) {
+    const fileBuffer = fs.readFileSync(dbFilePath);
+    db = new SQL.Database(fileBuffer);
+  } else {
+    db = new SQL.Database();
+  }
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS works (
+      work_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      circle_name TEXT DEFAULT '',
+      work_type TEXT DEFAULT 'game',
+      dlsite_type_code TEXT DEFAULT '',
+      cover_url TEXT DEFAULT '',
+      product_url TEXT DEFAULT '',
+      tags_json TEXT DEFAULT '[]',
+      remote_version TEXT DEFAULT '',
+      remote_updated_at TEXT DEFAULT '',
+      installed_version TEXT DEFAULT '',
+      installed_at TEXT DEFAULT '',
+      install_dir TEXT DEFAULT '',
+      exe_path TEXT DEFAULT '',
+      use_locale_emulator INTEGER DEFAULT 1,
+      save_engine TEXT DEFAULT 'unknown',
+      save_source_path TEXT DEFAULT '',
+      save_last_synced_at TEXT DEFAULT '',
+      play_time_sec INTEGER DEFAULT 0,
+      last_played_at TEXT DEFAULT '',
+      status TEXT DEFAULT 'not_installed',
+      has_update INTEGER DEFAULT 0,
+      is_owned INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const defaults = getDefaultSettings();
+  const current = getSettings();
+  fs.mkdirSync(current.gamesDir, { recursive: true });
+  fs.mkdirSync(current.savesDir, { recursive: true });
+
+  // Ensure default keys exist
+  for (const [k, v] of Object.entries(defaults)) {
+    const existing = queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', [k]);
+    if (!existing) {
+      db.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [k, JSON.stringify(v)]);
+    }
+  }
+
+  persistDb();
+}
+
+function requireDb(): Database {
+  if (!db) throw new Error('Database has not been initialized');
+  return db;
+}
+
+export function persistDb(): void {
+  if (!db || !dbFilePath) return;
+  const data = db.export();
+  fs.writeFileSync(dbFilePath, Buffer.from(data));
+}
+
+function queryAll<T = Record<string, unknown>>(sql: string, params: (string | number | null)[] = []): T[] {
+  const stmt = requireDb().prepare(sql);
+  stmt.bind(params);
+  const rows: T[] = [];
+  while (stmt.step()) {
+    rows.push(stmt.getAsObject() as T);
+  }
+  stmt.free();
+  return rows;
+}
+
+function queryOne<T = Record<string, unknown>>(sql: string, params: (string | number | null)[] = []): T | null {
+  const rows = queryAll<T>(sql, params);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export function getSettings(): AppSettings {
+  const defaults = getDefaultSettings();
+  const rows = queryAll<{ key: string; value: string }>('SELECT key, value FROM settings');
+  const map: Record<string, unknown> = { ...defaults };
+  for (const row of rows) {
+    try {
+      map[row.key] = JSON.parse(row.value);
+    } catch {
+      map[row.key] = row.value;
+    }
+  }
+  return map as unknown as AppSettings;
+}
+
+export function saveSettings(partial: Partial<AppSettings>): AppSettings {
+  const database = requireDb();
+  for (const [k, v] of Object.entries(partial)) {
+    if (v !== undefined) {
+      database.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [k, JSON.stringify(v)]);
+    }
+  }
+  const merged = getSettings();
+  fs.mkdirSync(merged.gamesDir, { recursive: true });
+  fs.mkdirSync(merged.savesDir, { recursive: true });
+  persistDb();
+  return merged;
+}
+
+interface RawWorkRow {
+  work_id: string;
+  title: string;
+  circle_name: string;
+  work_type: string;
+  dlsite_type_code: string;
+  cover_url: string;
+  product_url: string;
+  tags_json: string;
+  remote_version: string;
+  remote_updated_at: string;
+  installed_version: string;
+  installed_at: string;
+  install_dir: string;
+  exe_path: string;
+  use_locale_emulator: number;
+  save_engine: string;
+  save_source_path: string;
+  save_last_synced_at: string;
+  play_time_sec: number;
+  last_played_at: string;
+  status: string;
+  has_update: number;
+  is_owned: number;
+  created_at: string;
+}
+
+function mapRowToWork(row: RawWorkRow): WorkRecord {
+  let tags: string[] = [];
+  try {
+    tags = JSON.parse(row.tags_json || '[]');
+  } catch {
+    tags = [];
+  }
+  return {
+    workId: row.work_id,
+    title: row.title,
+    circleName: row.circle_name || '',
+    workType: (row.work_type as WorkRecord['workType']) || 'game',
+    dlsiteTypeCode: row.dlsite_type_code || '',
+    coverUrl: row.cover_url || '',
+    productUrl: row.product_url || '',
+    tags,
+    remoteVersion: row.remote_version || '',
+    remoteUpdatedAt: row.remote_updated_at || '',
+    installedVersion: row.installed_version || '',
+    installedAt: row.installed_at || '',
+    installDir: row.install_dir || '',
+    exePath: row.exe_path || '',
+    useLocaleEmulator: Boolean(row.use_locale_emulator),
+    saveEngine: (row.save_engine as WorkRecord['saveEngine']) || 'unknown',
+    saveSourcePath: row.save_source_path || '',
+    saveLastSyncedAt: row.save_last_synced_at || '',
+    playTimeSec: Number(row.play_time_sec || 0),
+    lastPlayedAt: row.last_played_at || '',
+    status: (row.status as WorkRecord['status']) || 'not_installed',
+    hasUpdate: Boolean(row.has_update),
+    isOwned: Boolean(row.is_owned),
+    createdAt: row.created_at
+  };
+}
+
+export function listWorks(): WorkRecord[] {
+  const rows = queryAll<RawWorkRow>(
+    `SELECT * FROM works ORDER BY
+      CASE status WHEN 'installed' THEN 0 WHEN 'downloading' THEN 1 WHEN 'extracting' THEN 1 ELSE 2 END,
+      last_played_at DESC,
+      created_at DESC`
+  );
+  return rows.map(mapRowToWork);
+}
+
+export function getWork(workId: string): WorkRecord | null {
+  const row = queryOne<RawWorkRow>('SELECT * FROM works WHERE work_id = ?', [workId.toUpperCase()]);
+  return row ? mapRowToWork(row) : null;
+}
+
+export function upsertWork(input: Partial<WorkRecord> & { workId: string }): WorkRecord {
+  const id = input.workId.toUpperCase();
+  const existing = getWork(id);
+  const now = new Date().toISOString();
+
+  const merged: WorkRecord = {
+    workId: id,
+    title: input.title ?? existing?.title ?? id,
+    circleName: input.circleName ?? existing?.circleName ?? '',
+    workType: input.workType ?? existing?.workType ?? 'game',
+    dlsiteTypeCode: input.dlsiteTypeCode ?? existing?.dlsiteTypeCode ?? '',
+    coverUrl: input.coverUrl ?? existing?.coverUrl ?? '',
+    productUrl: input.productUrl ?? existing?.productUrl ?? `https://www.dlsite.com/maniax/work/=/product_id/${id}.html`,
+    tags: input.tags ?? existing?.tags ?? [],
+    remoteVersion: input.remoteVersion ?? existing?.remoteVersion ?? '',
+    remoteUpdatedAt: input.remoteUpdatedAt ?? existing?.remoteUpdatedAt ?? '',
+    installedVersion: input.installedVersion ?? existing?.installedVersion ?? '',
+    installedAt: input.installedAt ?? existing?.installedAt ?? '',
+    installDir: input.installDir ?? existing?.installDir ?? '',
+    exePath: input.exePath ?? existing?.exePath ?? '',
+    useLocaleEmulator: input.useLocaleEmulator ?? existing?.useLocaleEmulator ?? true,
+    saveEngine: input.saveEngine ?? existing?.saveEngine ?? 'unknown',
+    saveSourcePath: input.saveSourcePath ?? existing?.saveSourcePath ?? '',
+    saveLastSyncedAt: input.saveLastSyncedAt ?? existing?.saveLastSyncedAt ?? '',
+    playTimeSec: input.playTimeSec ?? existing?.playTimeSec ?? 0,
+    lastPlayedAt: input.lastPlayedAt ?? existing?.lastPlayedAt ?? '',
+    status: input.status ?? existing?.status ?? 'not_installed',
+    hasUpdate: input.hasUpdate ?? existing?.hasUpdate ?? false,
+    isOwned: input.isOwned ?? existing?.isOwned ?? false,
+    createdAt: existing?.createdAt ?? now
+  };
+
+  requireDb().run(
+    `INSERT OR REPLACE INTO works (
+      work_id, title, circle_name, work_type, dlsite_type_code,
+      cover_url, product_url, tags_json, remote_version, remote_updated_at,
+      installed_version, installed_at, install_dir, exe_path, use_locale_emulator,
+      save_engine, save_source_path, save_last_synced_at, play_time_sec, last_played_at,
+      status, has_update, is_owned, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      merged.workId,
+      merged.title,
+      merged.circleName,
+      merged.workType,
+      merged.dlsiteTypeCode,
+      merged.coverUrl,
+      merged.productUrl,
+      JSON.stringify(merged.tags),
+      merged.remoteVersion,
+      merged.remoteUpdatedAt,
+      merged.installedVersion,
+      merged.installedAt,
+      merged.installDir,
+      merged.exePath,
+      merged.useLocaleEmulator ? 1 : 0,
+      merged.saveEngine,
+      merged.saveSourcePath,
+      merged.saveLastSyncedAt,
+      merged.playTimeSec,
+      merged.lastPlayedAt,
+      merged.status,
+      merged.hasUpdate ? 1 : 0,
+      merged.isOwned ? 1 : 0,
+      merged.createdAt
+    ]
+  );
+
+  persistDb();
+  return merged;
+}
+
+export function deleteWorkRow(workId: string): void {
+  requireDb().run('DELETE FROM works WHERE work_id = ?', [workId.toUpperCase()]);
+  persistDb();
+}
