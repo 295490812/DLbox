@@ -1,7 +1,16 @@
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, net, session, shell } from 'electron';
-import type { AppSettings, LoginResult, OAuthProvider, WorkRecord } from '../shared/types';
+import type {
+  AppSettings,
+  CienFeedMode,
+  LoginResult,
+  OAuthProvider,
+  StoreFeedMode,
+  StoreSite,
+  WorkRecord
+} from '../shared/types';
 import { getSettings, getWork, initDatabase, listWorks, saveSettings, upsertWork } from './db';
+import { fetchCienFeed } from './cien';
 import {
   checkAllInstalledUpdates,
   checkWorkUpdate,
@@ -11,6 +20,7 @@ import {
   logoutDlsite,
   syncOwnedLibrary
 } from './dlsite';
+import { fetchStoreFeed } from './store';
 import {
   installOrUpdateWork,
   removeWorkCompletely,
@@ -152,6 +162,7 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
     minWidth: 1080,
     minHeight: 700,
     center: true,
+    frame: false,
     backgroundColor: '#171a21',
     title: 'DLsite Client',
     autoHideMenuBar: true,
@@ -159,7 +170,7 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      webviewTag: true
+      webviewTag: false
     }
   });
 
@@ -259,12 +270,27 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('window:minimize', (e) => {
+    BrowserWindow.fromWebContents(e.sender)?.minimize();
+  });
+
+  ipcMain.handle('window:toggleMaximize', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (!win) return;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+  });
+
   ipcMain.handle('window:closeCurrent', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     win?.close();
   });
 
   ipcMain.handle('dlsite:syncOwned', () => syncOwnedLibrary());
+  ipcMain.handle('store:feed', (_e, site: StoreSite, mode: StoreFeedMode, query?: string) =>
+    fetchStoreFeed(site, mode, query)
+  );
+  ipcMain.handle('cien:feed', (_e, mode: CienFeedMode, query?: string) => fetchCienFeed(mode, query));
 
   ipcMain.handle('dlsite:addById', async (_e, workId: string) => {
     const meta = await fetchWorkMetadata(workId);

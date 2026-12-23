@@ -16,8 +16,12 @@ const api: DlsiteClientApi = {
   loginWithProvider: (provider) => ipcRenderer.invoke('dlsite:loginWithProvider', provider),
   logout: () => ipcRenderer.invoke('dlsite:logout'),
   enterMainApp: (loggedIn) => ipcRenderer.invoke('window:enterMain', loggedIn),
+  minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeCurrentWindow: () => ipcRenderer.invoke('window:closeCurrent'),
   syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
+  fetchStoreFeed: (site, mode, query) => ipcRenderer.invoke('store:feed', site, mode, query),
+  fetchCienFeed: (mode, query) => ipcRenderer.invoke('cien:feed', mode, query),
   addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
 

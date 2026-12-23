@@ -102,6 +102,45 @@ export interface LoginResult {
   message: string;
 }
 
+export type StoreSite = 'maniax' | 'home';
+export type StoreFeedMode = 'ranking' | 'new' | 'sale' | 'search';
+
+export interface StoreWorkItem {
+  workId: string;
+  title: string;
+  circleName: string;
+  workType: WorkType;
+  dlsiteTypeCode: string;
+  coverUrl: string;
+  productUrl: string;
+  price: number;
+  officialPrice: number;
+  discountRate: number;
+  tags: string[];
+  summary: string;
+  remoteUpdatedAt: string;
+  isOwned: boolean;
+}
+
+export type CienFeedMode = 'following' | 'ranking' | 'search';
+
+export interface CienItem {
+  id: string;
+  kind: 'article' | 'creator';
+  title: string;
+  creatorName: string;
+  coverUrl: string;
+  url: string;
+  publishedAt: string;
+  excerpt: string;
+}
+
+export interface CienFeedResult {
+  connected: boolean;
+  items: CienItem[];
+  message: string;
+}
+
 export interface DlsiteClientApi {
   // Settings
   getSettings: () => Promise<AppSettings>;
@@ -118,8 +157,14 @@ export interface DlsiteClientApi {
   loginWithProvider: (provider: OAuthProvider) => Promise<LoginResult>;
   logout: () => Promise<{ ok: boolean }>;
   enterMainApp: (loggedIn: boolean) => Promise<void>;
+  minimizeWindow: () => Promise<void>;
+  toggleMaximizeWindow: () => Promise<void>;
   closeCurrentWindow: () => Promise<void>;
   syncOwnedLibrary: () => Promise<{ added: number; updated: number; total: number; message: string }>;
+
+  // Native Store & Ci-en
+  fetchStoreFeed: (site: StoreSite, mode: StoreFeedMode, query?: string) => Promise<StoreWorkItem[]>;
+  fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
   addWorkById: (workId: string) => Promise<WorkRecord>;
   scanLocalLibrary: (folderPath?: string) => Promise<{ imported: number; updated: number; message: string }>;
 

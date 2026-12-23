@@ -1,22 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowLeft,
-  ArrowRight,
   Download,
   FolderOpen,
   Gamepad2,
   Globe,
   HardDrive,
+  Heart,
+  LogIn,
   LogOut,
+  Minus,
   Play,
-  Plus,
   RefreshCw,
-  RotateCw,
   Save,
   Settings as SettingsIcon,
-  ShieldCheck,
+  Square,
   Store,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -26,9 +26,11 @@ import type {
   WorkRecord,
   WorkType
 } from '../shared/types';
+import CienView from './CienView';
 import LoginGate from './LoginGate';
+import StoreView from './StoreView';
 
-type TabKey = 'store' | 'library' | 'downloads' | 'settings';
+type TabKey = 'store' | 'cien' | 'library' | 'downloads' | 'settings';
 
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
@@ -67,7 +69,6 @@ export default function App() {
   if (window.location.hash === '#login') {
     return <LoginGate />;
   }
-
   return <MainApp />;
 }
 
@@ -80,7 +81,7 @@ function MainApp() {
   const [loginStatus, setLoginStatus] = useState<LoginStatus>({
     loggedIn: false,
     cookieCount: 0,
-    message: '检测中...'
+    message: ''
   });
   const [progressMap, setProgressMap] = useState<Record<string, DownloadProgressEvent>>({});
   const [vaultInfo, setVaultInfo] = useState<SaveVaultInfo | null>(null);
@@ -92,11 +93,6 @@ function MainApp() {
   const [onlyInstalled, setOnlyInstalled] = useState(false);
   const [addIdInput, setAddIdInput] = useState('');
   const [busy, setBusy] = useState(false);
-
-  // Store webview state
-  const webviewRef = useRef<any>(null);
-  const [storeUrl, setStoreUrl] = useState('https://www.dlsite.com/maniax/');
-  const [storeInput, setStoreInput] = useState('https://www.dlsite.com/maniax/');
 
   // Uninstall confirmation modal
   const [uninstallTarget, setUninstallTarget] = useState<WorkRecord | null>(null);
@@ -117,11 +113,6 @@ function MainApp() {
     }
   };
 
-  const refreshLogin = async () => {
-    const status = await window.dlsiteApi.getLoginStatus();
-    setLoginStatus(status);
-  };
-
   useEffect(() => {
     (async () => {
       const [s, list, login] = await Promise.all([
@@ -134,7 +125,7 @@ function MainApp() {
       setLoginStatus(login);
       if (list.length > 0) setSelectedWorkId(list[0].workId);
       if (initialHash === '#main-loggedin' && login.loggedIn) {
-        showToast('已登录 DLsite，正在后台同步已购库...');
+        showToast('正在后台同步已购库...');
         window.dlsiteApi
           .syncOwnedLibrary()
           .then(async (res) => {
@@ -163,25 +154,6 @@ function MainApp() {
       offWork();
     };
   }, []);
-
-  // Track webview URL changes & login cookies
-  useEffect(() => {
-    const el = webviewRef.current;
-    if (!el) return;
-    const onNav = (e: any) => {
-      if (e?.url) {
-        setStoreUrl(e.url);
-        setStoreInput(e.url);
-      }
-      refreshLogin();
-    };
-    el.addEventListener('did-navigate', onNav);
-    el.addEventListener('did-navigate-in-page', onNav);
-    return () => {
-      el.removeEventListener('did-navigate', onNav);
-      el.removeEventListener('did-navigate-in-page', onNav);
-    };
-  }, [activeTab]);
 
   const selectedWork = useMemo(
     () => works.find((w) => w.workId === selectedWorkId) || null,
@@ -213,21 +185,17 @@ function MainApp() {
   }, [works, typeFilter, onlyInstalled, searchQuery]);
 
   const activeDownloadsCount = useMemo(
-    () => Object.values(progressMap).filter((p) => p.stage === 'downloading' || p.stage === 'extracting').length,
-    [progressMap]
+    () =>
+      Object.values(progressMap).filter((p) => p.stage === 'downloading' || p.stage === 'extracting').length +
+      works.filter((w) => w.hasUpdate).length,
+    [progressMap, works]
   );
-
-  const detectedStoreWorkId = useMemo(() => {
-    const m = storeUrl.toUpperCase().match(/\b([RVB]J\d{6,8})\b/);
-    return m ? m[1] : null;
-  }, [storeUrl]);
 
   const handleSyncOwned = async () => {
     setBusy(true);
     try {
       const res = await window.dlsiteApi.syncOwnedLibrary();
       await refreshLibrary();
-      await refreshLogin();
       showToast(res.message);
     } finally {
       setBusy(false);
@@ -243,7 +211,6 @@ function MainApp() {
       await refreshLibrary();
       setSelectedWorkId(added.workId);
       setAddIdInput('');
-      setActiveTab('library');
       showToast(`已加入库：${added.title}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -337,158 +304,112 @@ function MainApp() {
     showToast('设置已保存并生效');
   };
 
-  const handleLogout = async () => {
-    await window.dlsiteApi.logout();
-  };
-
   return (
     <div className="app-shell">
-      {/* Top Bar */}
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand">
-            <span className="brand-dot" />
-            <span>DLsite Client</span>
-          </div>
+      {/* Unified Frameless Steam-style Top Bar */}
+      <header className="topbar frameless-topbar">
+        <div className="topbar-left no-drag">
+          <button
+            className="topbar-account-btn"
+            onClick={() => window.dlsiteApi.logout()}
+            title={loginStatus.loggedIn ? '退出登录 / 切换账号' : '登录 DLsite 账号'}
+          >
+            {loginStatus.loggedIn ? (
+              <>
+                <LogOut size={14} /> 退出登录
+              </>
+            ) : (
+              <>
+                <LogIn size={14} /> 登录
+              </>
+            )}
+          </button>
+
           <nav className="nav-tabs">
             <button
               className={`nav-tab ${activeTab === 'store' ? 'active' : ''}`}
               onClick={() => setActiveTab('store')}
             >
-              <Store size={16} /> 商店
+              <Store size={15} /> 商店
+            </button>
+            <button
+              className={`nav-tab ${activeTab === 'cien' ? 'active' : ''}`}
+              onClick={() => setActiveTab('cien')}
+            >
+              <Heart size={15} /> Ci-en
             </button>
             <button
               className={`nav-tab ${activeTab === 'library' ? 'active' : ''}`}
               onClick={() => setActiveTab('library')}
             >
-              <Gamepad2 size={16} /> 库
+              <Gamepad2 size={15} /> 库
               <span className="nav-badge">{works.length}</span>
-            </button>
-            <button
-              className={`nav-tab ${activeTab === 'downloads' ? 'active' : ''}`}
-              onClick={() => setActiveTab('downloads')}
-            >
-              <Download size={16} /> 下载与更新
-              {activeDownloadsCount > 0 && <span className="nav-badge">{activeDownloadsCount}</span>}
-            </button>
-            <button
-              className={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
-              onClick={() => setActiveTab('settings')}
-            >
-              <SettingsIcon size={16} /> 设置
             </button>
           </nav>
         </div>
 
-        <div className="topbar-right">
-          {loginStatus.loggedIn ? (
-            <>
-              <span className="status-pill ok">
-                <ShieldCheck size={14} /> DLsite 已登录
-              </span>
-              <button
-                className="btn btn-secondary btn-sm"
-                onClick={handleLogout}
-                title="退出登录 / 切换账号"
-              >
-                <LogOut size={13} /> 退出登录
-              </button>
-            </>
-          ) : (
+        <div className="topbar-right no-drag">
+          <button
+            className={`topbar-icon-btn ${activeTab === 'downloads' ? 'active' : ''}`}
+            onClick={() => setActiveTab('downloads')}
+            title="下载与更新"
+          >
+            <Download size={15} />
+            {activeDownloadsCount > 0 && <span className="nav-badge">{activeDownloadsCount}</span>}
+          </button>
+
+          <button
+            className={`topbar-icon-btn ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => setActiveTab('settings')}
+            title="设置"
+          >
+            <SettingsIcon size={15} />
+            <span>设置</span>
+          </button>
+
+          <div className="win-controls">
             <button
-              className="btn btn-primary btn-sm"
-              onClick={handleLogout}
+              className="win-ctrl-btn"
+              onClick={() => window.dlsiteApi.minimizeWindow()}
+              title="最小化"
             >
-              登录 DLsite
+              <Minus size={14} />
             </button>
-          )}
-          {settings?.proxyEnabled && (
-            <span className="status-pill">
-              <Globe size={14} /> 代理 {settings.proxyUrl.replace(/^https?:\/\//, '')}
-            </span>
-          )}
+            <button
+              className="win-ctrl-btn"
+              onClick={() => window.dlsiteApi.toggleMaximizeWindow()}
+              title="最大化 / 还原"
+            >
+              <Square size={12} />
+            </button>
+            <button
+              className="win-ctrl-btn close"
+              onClick={() => window.dlsiteApi.closeCurrentWindow()}
+              title="关闭"
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
       </header>
 
       <main className="main-area">
-        {/* STORE TAB */}
-        <section className="store-wrap" style={{ display: activeTab === 'store' ? 'flex' : 'none' }}>
-          <div className="store-toolbar">
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => webviewRef.current?.goBack()}
-              title="后退"
-            >
-              <ArrowLeft size={14} />
-            </button>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => webviewRef.current?.goForward()}
-              title="前进"
-            >
-              <ArrowRight size={14} />
-            </button>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => webviewRef.current?.reload()}
-              title="刷新"
-            >
-              <RotateCw size={14} />
-            </button>
-
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => webviewRef.current?.loadURL('https://www.dlsite.com/maniax/')}
-            >
-              同人(Maniax)
-            </button>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => webviewRef.current?.loadURL('https://www.dlsite.com/home/')}
-            >
-              全年龄(Home)
-            </button>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => webviewRef.current?.loadURL('https://www.dlsite.com/maniax/mypage/userbuy')}
-            >
-              我的已购
-            </button>
-
-            <input
-              className="store-url-input"
-              value={storeInput}
-              onChange={(e) => setStoreInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && storeInput.trim()) {
-                  webviewRef.current?.loadURL(storeInput.trim());
-                }
-              }}
-            />
-
-            {detectedStoreWorkId && (
-              <button
-                className="btn btn-primary btn-sm"
-                disabled={busy}
-                onClick={() => handleAddById(detectedStoreWorkId)}
-              >
-                <Plus size={14} /> 加入库 ({detectedStoreWorkId})
-              </button>
-            )}
-
-            <button className="btn btn-secondary btn-sm" disabled={busy} onClick={handleSyncOwned}>
-              <RefreshCw size={14} /> 同步已购库
-            </button>
-          </div>
-
-          <webview
-            ref={webviewRef}
-            className="store-webview"
-            src="https://www.dlsite.com/maniax/"
+        {/* 1. NATIVE STORE TAB */}
+        {activeTab === 'store' && (
+          <StoreView
+            onAddWork={handleAddById}
+            onOpenLibraryWork={(id) => {
+              setSelectedWorkId(id);
+              setActiveTab('library');
+            }}
+            onNotify={showToast}
           />
-        </section>
+        )}
 
-        {/* LIBRARY TAB */}
+        {/* 2. NATIVE CI-EN TAB */}
+        {activeTab === 'cien' && <CienView />}
+
+        {/* 3. LIBRARY TAB */}
         {activeTab === 'library' && (
           <section className="library-wrap">
             <aside className="library-sidebar">
@@ -561,7 +482,7 @@ function MainApp() {
                   <div className="empty-state" style={{ padding: 20 }}>
                     <div style={{ fontSize: 13 }}>库里还没有作品</div>
                     <div style={{ fontSize: 12 }}>
-                      可以在「商店」登录后点同步已购，或者输入 RJ 号 / 在设置中扫描本地目录
+                      可点上方「同步已购」、输入 RJ 号，或在设置中扫描本地目录
                     </div>
                   </div>
                 ) : (
@@ -715,7 +636,6 @@ function MainApp() {
 
                   {/* Detail Cards */}
                   <div className="detail-body">
-                    {/* Launch & Locale Emulator Card */}
                     <div className="card">
                       <h3 className="card-title">
                         <Gamepad2 size={16} /> 启动与日区转区设置
@@ -754,7 +674,6 @@ function MainApp() {
                       </div>
                     </div>
 
-                    {/* Independent Save Vault Card */}
                     <div className="card">
                       <h3 className="card-title">
                         <Save size={16} /> 统一独立存档仓库
@@ -856,9 +775,7 @@ function MainApp() {
                 <RefreshCw size={16} /> 可用更新
               </h3>
               {works.filter((w) => w.hasUpdate).length === 0 ? (
-                <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-                  暂无待更新作品。
-                </div>
+                <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>暂无待更新作品。</div>
               ) : (
                 works
                   .filter((w) => w.hasUpdate)
