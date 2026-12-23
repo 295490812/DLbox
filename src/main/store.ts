@@ -1,10 +1,22 @@
 import { session } from 'electron';
-import type { StoreFeedMode, StoreSite, StoreWorkItem } from '../shared/types';
-import { getWork } from './db';
+import type { AppLocale, StoreFeedMode, StoreSite, StoreWorkItem } from '../shared/types';
+import { getSettings, getWork } from './db';
 import { mapDlsiteTypeToWorkType } from './dlsite';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+export function getAcceptLanguageHeader(locale?: AppLocale): string {
+  const loc = locale || getSettings().locale || 'zh-cn';
+  if (loc === 'zh-tw') return 'zh-TW,zh;q=0.9,ja;q=0.8';
+  if (loc === 'ja-jp') return 'ja-JP,ja;q=0.9,en;q=0.8';
+  if (loc === 'en-us') return 'en-US,en;q=0.9,ja;q=0.8';
+  return 'zh-CN,zh;q=0.9,ja;q=0.8';
+}
+
+export function clearStoreCache(): void {
+  workCache.clear();
+}
 
 interface ProductJsonItem {
   workno?: string;
@@ -72,7 +84,7 @@ export async function fetchSingleProduct(
         credentials: 'include',
         headers: {
           'User-Agent': BROWSER_UA,
-          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+          'Accept-Language': getAcceptLanguageHeader()
         }
       });
       if (!apiRes.ok) continue;
@@ -181,7 +193,7 @@ export async function fetchStoreFeed(
     credentials: 'include',
     headers: {
       'User-Agent': BROWSER_UA,
-      'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+      'Accept-Language': getAcceptLanguageHeader()
     }
   });
   if (!res.ok) {

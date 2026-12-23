@@ -24,6 +24,7 @@ import {
   X
 } from 'lucide-react';
 import type {
+  AppLocale,
   AppSettings,
   DownloadProgressEvent,
   LoginStatus,
@@ -516,6 +517,8 @@ function MainApp() {
         {/* 1. NATIVE STORE TAB */}
         {activeTab === 'store' && (
           <StoreView
+            r18Enabled={settings?.r18Enabled ?? true}
+            locale={settings?.locale ?? 'zh-cn'}
             onAddWork={handleAddById}
             onOpenLibraryWork={(id) => {
               setSelectedWorkId(id);
@@ -526,7 +529,7 @@ function MainApp() {
         )}
 
         {/* 2. NATIVE CI-EN TAB */}
-        {activeTab === 'cien' && <CienView />}
+        {activeTab === 'cien' && <CienView r18Enabled={settings?.r18Enabled ?? true} />}
 
         {/* 3. LIBRARY TAB */}
         {activeTab === 'library' && (
@@ -888,6 +891,34 @@ function MainApp() {
         {/* SETTINGS TAB */}
         {activeTab === 'settings' && settings && (
           <section className="page-container">
+            <div className="card">
+              <h3 className="card-title">
+                <Store size={16} /> 内容分级与语言地区
+              </h3>
+              <label className="toggle-label">
+                <input
+                  type="checkbox"
+                  checked={settings.r18Enabled}
+                  onChange={(e) => handleSaveSettings({ r18Enabled: e.target.checked })}
+                />
+                <span>显示 R18 / 成人同人内容（同时作用于商店与 Ci-en）</span>
+              </label>
+
+              <div className="form-group">
+                <span className="form-label">语言与地区</span>
+                <select
+                  className="text-input"
+                  value={settings.locale}
+                  onChange={(e) => handleSaveSettings({ locale: e.target.value as AppLocale })}
+                >
+                  <option value="zh-cn">简体中文 (中国大陆)</option>
+                  <option value="zh-tw">繁體中文 (台灣 / 香港)</option>
+                  <option value="ja-jp">日本語 (日本)</option>
+                  <option value="en-us">English (Global)</option>
+                </select>
+              </div>
+            </div>
+
             <div className="card">
               <h3 className="card-title">
                 <Globe size={16} /> 网络与本地代理

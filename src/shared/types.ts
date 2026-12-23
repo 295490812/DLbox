@@ -43,9 +43,13 @@ export interface WorkRecord {
   createdAt: string;
 }
 
+export type AppLocale = 'zh-cn' | 'zh-tw' | 'ja-jp' | 'en-us';
+
 export interface AppSettings {
   proxyEnabled: boolean;
   proxyUrl: string;
+  r18Enabled: boolean;
+  locale: AppLocale;
   gamesDir: string;
   savesDir: string;
   localeEmulatorPath: string;

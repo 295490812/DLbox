@@ -26,7 +26,7 @@ import {
   logoutDlsite,
   syncOwnedLibrary
 } from './dlsite';
-import { fetchStoreFeed } from './store';
+import { clearStoreCache, fetchStoreFeed } from './store';
 import {
   installOrUpdateWork,
   removeWorkCompletely,
@@ -47,6 +47,35 @@ async function applyProxySettings(settings: AppSettings): Promise<void> {
     });
   } else {
     await session.defaultSession.setProxy({ mode: 'direct' });
+  }
+
+  // Apply DLsite locale & R18 cookies
+  const localeMap: Record<AppSettings['locale'], string> = {
+    'zh-cn': 'zh_CN',
+    'zh-tw': 'zh_TW',
+    'ja-jp': 'ja_JP',
+    'en-us': 'en_US'
+  };
+  await session.defaultSession.cookies
+    .set({
+      url: 'https://www.dlsite.com',
+      name: 'locale',
+      value: localeMap[settings.locale] || 'zh_CN',
+      domain: '.dlsite.com',
+      path: '/'
+    })
+    .catch(() => {});
+
+  if (settings.r18Enabled) {
+    await session.defaultSession.cookies
+      .set({
+        url: 'https://www.dlsite.com',
+        name: 'adultchecked',
+        value: '1',
+        domain: '.dlsite.com',
+        path: '/'
+      })
+      .catch(() => {});
   }
 }
 
@@ -193,6 +222,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('settings:save', async (_e, partial: Partial<AppSettings>) => {
     const updated = saveSettings(partial);
     await applyProxySettings(updated);
+    if (partial.r18Enabled !== undefined || partial.locale !== undefined) {
+      clearStoreCache();
+    }
     return updated;
   });
 

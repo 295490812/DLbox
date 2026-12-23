@@ -3,6 +3,8 @@ import { ExternalLink, Loader2, Plus, RefreshCw, Search, Sparkles } from 'lucide
 import type { StoreFeedMode, StoreSite, StoreWorkItem } from '../shared/types';
 
 interface StoreViewProps {
+  r18Enabled: boolean;
+  locale: string;
   onAddWork: (workId: string) => Promise<void>;
   onOpenLibraryWork: (workId: string) => void;
   onNotify: (msg: string) => void;
@@ -14,8 +16,14 @@ const MODE_LABELS: { id: StoreFeedMode; label: string }[] = [
   { id: 'sale', label: '特惠折扣' }
 ];
 
-export default function StoreView({ onAddWork, onOpenLibraryWork, onNotify }: StoreViewProps) {
-  const [site, setSite] = useState<StoreSite>('maniax');
+export default function StoreView({
+  r18Enabled,
+  locale,
+  onAddWork,
+  onOpenLibraryWork,
+  onNotify
+}: StoreViewProps) {
+  const site: StoreSite = r18Enabled ? 'maniax' : 'home';
   const [mode, setMode] = useState<StoreFeedMode>('ranking');
   const [searchInput, setSearchInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
@@ -40,7 +48,7 @@ export default function StoreView({ onAddWork, onOpenLibraryWork, onNotify }: St
 
   useEffect(() => {
     void loadFeed(site, mode, mode === 'search' ? activeQuery : undefined);
-  }, [site, mode, activeQuery]);
+  }, [site, locale, mode, activeQuery]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -73,21 +81,6 @@ export default function StoreView({ onAddWork, onOpenLibraryWork, onNotify }: St
     <div className="native-feed-page">
       <div className="native-subbar">
         <div className="native-subbar-left">
-          <div className="seg-group">
-            <button
-              className={`seg-btn ${site === 'maniax' ? 'active' : ''}`}
-              onClick={() => setSite('maniax')}
-            >
-              同人 (R18)
-            </button>
-            <button
-              className={`seg-btn ${site === 'home' ? 'active' : ''}`}
-              onClick={() => setSite('home')}
-            >
-              全年龄
-            </button>
-          </div>
-
           <div className="seg-group">
             {MODE_LABELS.map((m) => (
               <button

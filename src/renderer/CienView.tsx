@@ -2,7 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { ExternalLink, Heart, Loader2, RefreshCw, Search, Users } from 'lucide-react';
 import type { CienFeedMode, CienItem } from '../shared/types';
 
-export default function CienView() {
+interface CienViewProps {
+  r18Enabled: boolean;
+}
+
+export default function CienView({ r18Enabled }: CienViewProps) {
   const [mode, setMode] = useState<CienFeedMode>('following');
   const [searchInput, setSearchInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
@@ -25,7 +29,7 @@ export default function CienView() {
 
   useEffect(() => {
     void loadCien(mode, mode === 'search' ? activeQuery : undefined);
-  }, [mode, activeQuery]);
+  }, [r18Enabled, mode, activeQuery]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,7 +84,9 @@ export default function CienView() {
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => window.dlsiteApi.openExternal('https://ci-en.dlsite.com/')}
+            onClick={() =>
+              window.dlsiteApi.openExternal(r18Enabled ? 'https://ci-en.dlsite.com/' : 'https://ci-en.net/')
+            }
             title="在浏览器打开 Ci-en"
           >
             <ExternalLink size={13} />

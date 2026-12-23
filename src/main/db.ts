@@ -12,6 +12,8 @@ function getDefaultSettings(): AppSettings {
   return {
     proxyEnabled: true,
     proxyUrl: 'http://127.0.0.1:7890',
+    r18Enabled: true,
+    locale: 'zh-cn',
     gamesDir: path.join(baseDataDir, 'Games'),
     savesDir: path.join(baseDataDir, 'Saves'),
     localeEmulatorPath: '',
