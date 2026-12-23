@@ -7,6 +7,7 @@ import {
   checkWorkUpdate,
   fetchWorkMetadata,
   getLoginStatus,
+  logoutDlsite,
   syncOwnedLibrary
 } from './dlsite';
 import {
@@ -108,6 +109,7 @@ function registerIpcHandlers(): void {
 
   // Auth & Sync
   ipcMain.handle('dlsite:loginStatus', () => getLoginStatus());
+  ipcMain.handle('dlsite:logout', () => logoutDlsite());
   ipcMain.handle('dlsite:syncOwned', () => syncOwnedLibrary());
 
   ipcMain.handle('dlsite:addById', async (_e, workId: string) => {

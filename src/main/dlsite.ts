@@ -28,16 +28,64 @@ export function mapDlsiteTypeToWorkType(code: string): WorkType {
 
 export async function getLoginStatus(): Promise<LoginStatus> {
   const cookies = await session.defaultSession.cookies.get({ domain: 'dlsite.com' });
-  const hasAuthCookie = cookies.some((c) =>
-    ['__DLsite_SID', 'DLsite_SID', 'login_checked', 'uniqid'].includes(c.name)
-  );
-  return {
-    loggedIn: hasAuthCookie,
-    cookieCount: cookies.length,
-    message: hasAuthCookie
-      ? '已检测到 DLsite 登录会话'
-      : '未登录，请在「商店」页登录你的 DLsite 账号'
-  };
+  if (cookies.length === 0) {
+    return {
+      loggedIn: false,
+      cookieCount: 0,
+      message: '未登录，请先登录你的 DLsite 账号'
+    };
+  }
+
+  // Authoritative check: request mypage with manual redirect; guests get 302 to login.dlsite.com
+  try {
+    const res = await net.fetch('https://www.dlsite.com/maniax/mypage', {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+      }
+    });
+    const location = res.headers.get('location') || '';
+    const isRedirectToLogin =
+      (res.status >= 300 && res.status < 400 && location.includes('login.dlsite.com')) ||
+      res.status === 401 ||
+      res.status === 403;
+
+    if (res.status === 200 && !isRedirectToLogin) {
+      return {
+        loggedIn: true,
+        cookieCount: cookies.length,
+        message: '已登录 DLsite 账号'
+      };
+    }
+
+    return {
+      loggedIn: false,
+      cookieCount: cookies.length,
+      message: '未登录，请先登录你的 DLsite 账号'
+    };
+  } catch {
+    // Fallback to strict auth cookie check when offline
+    const hasStrictAuthCookie = cookies.some((c) =>
+      ['__DLsite_SID', 'DLsite_SID', 'login_checked', 'remember_me'].includes(c.name)
+    );
+    return {
+      loggedIn: hasStrictAuthCookie,
+      cookieCount: cookies.length,
+      message: hasStrictAuthCookie ? '检测到本地登录会话（离线状态）' : '网络未连通，请检查代理或登录'
+    };
+  }
+}
+
+export async function logoutDlsite(): Promise<{ ok: boolean }> {
+  const cookies = await session.defaultSession.cookies.get({ domain: 'dlsite.com' });
+  for (const c of cookies) {
+    const domain = c.domain?.startsWith('.') ? c.domain.slice(1) : c.domain || 'www.dlsite.com';
+    const url = `https://${domain}${c.path || '/'}`;
+    await session.defaultSession.cookies.remove(url, c.name).catch(() => {});
+  }
+  return { ok: true };
 }
 
 interface DlsiteProductApiItem {

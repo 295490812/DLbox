@@ -10,6 +10,7 @@ const api: DlsiteClientApi = {
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
 
   getLoginStatus: () => ipcRenderer.invoke('dlsite:loginStatus'),
+  logout: () => ipcRenderer.invoke('dlsite:logout'),
   syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
   addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),

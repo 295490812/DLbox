@@ -97,6 +97,7 @@ export interface DlsiteClientApi {
 
   // Auth & DLsite sync
   getLoginStatus: () => Promise<LoginStatus>;
+  logout: () => Promise<{ ok: boolean }>;
   syncOwnedLibrary: () => Promise<{ added: number; updated: number; total: number; message: string }>;
   addWorkById: (workId: string) => Promise<WorkRecord>;
   scanLocalLibrary: (folderPath?: string) => Promise<{ imported: number; updated: number; message: string }>;
