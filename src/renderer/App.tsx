@@ -29,7 +29,6 @@ import type {
 import LoginGate from './LoginGate';
 
 type TabKey = 'store' | 'library' | 'downloads' | 'settings';
-type AuthPhase = 'checking' | 'login' | 'ready';
 
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
@@ -65,8 +64,16 @@ function formatBytes(bytes: number): string {
 }
 
 export default function App() {
-  const [authPhase, setAuthPhase] = useState<AuthPhase>('checking');
-  const [activeTab, setActiveTab] = useState<TabKey>('store');
+  if (window.location.hash === '#login') {
+    return <LoginGate />;
+  }
+
+  return <MainApp />;
+}
+
+function MainApp() {
+  const initialHash = window.location.hash;
+  const [activeTab, setActiveTab] = useState<TabKey>(initialHash === '#main-offline' ? 'library' : 'store');
   const [works, setWorks] = useState<WorkRecord[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -126,7 +133,17 @@ export default function App() {
       setWorks(list);
       setLoginStatus(login);
       if (list.length > 0) setSelectedWorkId(list[0].workId);
-      setAuthPhase(login.loggedIn ? 'ready' : 'login');
+      if (initialHash === '#main-loggedin' && login.loggedIn) {
+        showToast('已登录 DLsite，正在后台同步已购库...');
+        window.dlsiteApi
+          .syncOwnedLibrary()
+          .then(async (res) => {
+            const refreshed = await window.dlsiteApi.listWorks();
+            setWorks(refreshed);
+            if (res.total > 0) showToast(res.message);
+          })
+          .catch(() => {});
+      }
     })();
 
     const offProgress = window.dlsiteApi.onDownloadProgress((ev) => {
@@ -320,51 +337,9 @@ export default function App() {
     showToast('设置已保存并生效');
   };
 
-  const handleLoginSuccess = async () => {
-    await refreshLogin();
-    setAuthPhase('ready');
-    setActiveTab('store');
-    showToast('已登录 DLsite，正在后台同步已购库...');
-    window.dlsiteApi
-      .syncOwnedLibrary()
-      .then(async (res) => {
-        await refreshLibrary();
-        if (res.total > 0) showToast(res.message);
-      })
-      .catch(() => {});
-  };
-
   const handleLogout = async () => {
     await window.dlsiteApi.logout();
-    setLoginStatus({ loggedIn: false, cookieCount: 0, message: '已退出登录' });
-    setAuthPhase('login');
   };
-
-  if (authPhase === 'checking') {
-    return (
-      <div className="splash-screen">
-        <div className="splash-title">
-          <span className="brand-dot" />
-          <span>DLsite Client</span>
-        </div>
-        <div className="splash-sub">正在检查 DLsite 登录会话...</div>
-      </div>
-    );
-  }
-
-  if (authPhase === 'login') {
-    return (
-      <LoginGate
-        settings={settings}
-        onUpdateSettings={handleSaveSettings}
-        onLoginSuccess={handleLoginSuccess}
-        onEnterOffline={() => {
-          setAuthPhase('ready');
-          setActiveTab('library');
-        }}
-      />
-    );
-  }
 
   return (
     <div className="app-shell">
@@ -422,7 +397,7 @@ export default function App() {
           ) : (
             <button
               className="btn btn-primary btn-sm"
-              onClick={() => setAuthPhase('login')}
+              onClick={handleLogout}
             >
               登录 DLsite
             </button>

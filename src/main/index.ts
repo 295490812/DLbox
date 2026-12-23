@@ -20,6 +20,7 @@ import { launchWork } from './launcher';
 import { backupSavesToVault, getSaveVaultInfo, restoreSavesBeforeLaunch } from './saveVault';
 
 let mainWindow: BrowserWindow | null = null;
+let loginWindow: BrowserWindow | null = null;
 
 async function applyProxySettings(settings: AppSettings): Promise<void> {
   if (settings.proxyEnabled && settings.proxyUrl.trim()) {
@@ -32,12 +33,61 @@ async function applyProxySettings(settings: AppSettings): Promise<void> {
   }
 }
 
-async function createWindow(): Promise<void> {
+async function loadRendererRoute(win: BrowserWindow, hash: string): Promise<void> {
+  const cleanHash = hash ? `#${hash}` : '';
+  if (process.env.VITE_DEV_SERVER_URL || !app.isPackaged) {
+    const devUrl = `${process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173'}${cleanHash}`;
+    try {
+      await win.loadURL(devUrl);
+      return;
+    } catch {
+      // Fallback to built dist/index.html
+    }
+  }
+  await win.loadFile(path.join(__dirname, '../../dist/index.html'), { hash });
+}
+
+async function createLoginWindow(): Promise<void> {
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    loginWindow.focus();
+    return;
+  }
+
+  loginWindow = new BrowserWindow({
+    width: 780,
+    height: 540,
+    resizable: false,
+    frame: false,
+    center: true,
+    backgroundColor: '#171a21',
+    title: 'DLsite 登录',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true
+    }
+  });
+
+  await loadRendererRoute(loginWindow, 'login');
+
+  loginWindow.on('closed', () => {
+    loginWindow = null;
+  });
+}
+
+async function createMainWindow(initialHash = 'main'): Promise<void> {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.focus();
+    return;
+  }
+
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 1080,
     minHeight: 700,
+    center: true,
     backgroundColor: '#171a21',
     title: 'DLsite Client',
     autoHideMenuBar: true,
@@ -49,16 +99,7 @@ async function createWindow(): Promise<void> {
     }
   });
 
-  if (process.env.VITE_DEV_SERVER_URL || !app.isPackaged) {
-    const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173';
-    try {
-      await mainWindow.loadURL(devUrl);
-    } catch {
-      await mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
-    }
-  } else {
-    await mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
-  }
+  await loadRendererRoute(mainWindow, initialHash);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -86,8 +127,9 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('dialog:pickFile', async (_e, title: string, filters?: { name: string; extensions: string[] }[]) => {
-    const res = await dialog.showOpenDialog(mainWindow!, {
+  ipcMain.handle('dialog:pickFile', async (e, title: string, filters?: { name: string; extensions: string[] }[]) => {
+    const owner = BrowserWindow.fromWebContents(e.sender) || mainWindow || loginWindow;
+    const res = await dialog.showOpenDialog(owner!, {
       title,
       properties: ['openFile'],
       filters
@@ -95,8 +137,9 @@ function registerIpcHandlers(): void {
     return res.canceled ? null : res.filePaths[0] || null;
   });
 
-  ipcMain.handle('dialog:pickFolder', async (_e, title: string) => {
-    const res = await dialog.showOpenDialog(mainWindow!, {
+  ipcMain.handle('dialog:pickFolder', async (e, title: string) => {
+    const owner = BrowserWindow.fromWebContents(e.sender) || mainWindow || loginWindow;
+    const res = await dialog.showOpenDialog(owner!, {
       title,
       properties: ['openDirectory']
     });
@@ -107,9 +150,30 @@ function registerIpcHandlers(): void {
     return shell.openPath(targetPath);
   });
 
-  // Auth & Sync
+  // Auth & Window transitions
   ipcMain.handle('dlsite:loginStatus', () => getLoginStatus());
-  ipcMain.handle('dlsite:logout', () => logoutDlsite());
+
+  ipcMain.handle('dlsite:logout', async () => {
+    await logoutDlsite();
+    await createLoginWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.close();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('window:enterMain', async (_e, loggedIn: boolean) => {
+    await createMainWindow(loggedIn ? 'main-loggedin' : 'main-offline');
+    if (loginWindow && !loginWindow.isDestroyed()) {
+      loginWindow.close();
+    }
+  });
+
+  ipcMain.handle('window:closeCurrent', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    win?.close();
+  });
+
   ipcMain.handle('dlsite:syncOwned', () => syncOwnedLibrary());
 
   ipcMain.handle('dlsite:addById', async (_e, workId: string) => {
@@ -165,11 +229,19 @@ app.whenReady().then(async () => {
   await initDatabase();
   await applyProxySettings(getSettings());
   registerIpcHandlers();
-  await createWindow();
 
-  app.on('activate', () => {
+  const login = await getLoginStatus();
+  if (login.loggedIn) {
+    await createMainWindow('main');
+  } else {
+    await createLoginWindow();
+  }
+
+  app.on('activate', async () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      const currentLogin = await getLoginStatus();
+      if (currentLogin.loggedIn) await createMainWindow('main');
+      else await createLoginWindow();
     }
   });
 });
