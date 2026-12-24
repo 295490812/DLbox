@@ -135,13 +135,13 @@ function MainApp() {
     canGoForward: false
   });
   const pointsWebviewRef = useRef<any>(null);
-  const [pointsUrl, setPointsUrl] = useState('https://www.dlsite.com/home/mypage/user/buy/point');
+  const [pointsUrl, setPointsUrl] = useState('https://www.ptpt-dianshu.com/');
   const [pointsNav, setPointsNav] = useState<{
     url: string;
     canGoBack: boolean;
     canGoForward: boolean;
   }>({
-    url: 'https://www.dlsite.com/home/mypage/user/buy/point',
+    url: 'https://www.ptpt-dianshu.com/',
     canGoBack: false,
     canGoForward: false
   });
@@ -434,7 +434,7 @@ function MainApp() {
     };
   }, [webviewKey, cienHomeUrl, pointsUrl]);
 
-  const openAccountWebUrl = (url = 'https://www.dlsite.com/home/mypage/user/buy/point') => {
+  const openAccountWebUrl = (url = 'https://www.ptpt-dianshu.com/') => {
     setPointsUrl(url);
     setPointsNav((prev) => ({ ...prev, url }));
     setActiveTab('points');
@@ -613,7 +613,7 @@ function MainApp() {
             {/* Points Balance Chip (click -> buy points page) */}
             <button
               className={`steam-points-chip ${activeTab === 'points' ? 'active' : ''}`}
-              onClick={() => openAccountWebUrl('https://www.dlsite.com/home/mypage/user/buy/point')}
+              onClick={() => openAccountWebUrl('https://www.ptpt-dianshu.com/')}
               title="购买点数 / 查看点数"
             >
               <Coins size={13} />

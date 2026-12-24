@@ -111,7 +111,7 @@ export default function MyPageView({
           desc: '购买点数并用于支付吧！',
           tone: 'peach',
           icon: <PiggyBank size={26} />,
-          onClick: () => onOpenPointsPage('https://www.dlsite.com/home/mypage/user/buy/point')
+          onClick: () => onOpenPointsPage('https://www.ptpt-dianshu.com/')
         }
       ]
     }
@@ -214,7 +214,7 @@ export default function MyPageView({
                 <span>DLsite 个人主页</span>
                 <button
                   className="mypage-point-pill"
-                  onClick={() => onOpenPointsPage('https://www.dlsite.com/home/mypage/user/buy/point')}
+                  onClick={() => onOpenPointsPage('https://www.ptpt-dianshu.com/')}
                 >
                   <Coins size={13} />
                   <span>
