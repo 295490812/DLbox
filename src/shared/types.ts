@@ -1,5 +1,7 @@
 export type WorkType = 'game' | 'voice' | 'comic' | 'cg' | 'other';
 
+export type LibraryCategory = 'dlsite' | 'trial_cien' | 'local';
+
 export type InstallStatus =
   | 'not_installed'
   | 'downloading'
@@ -40,7 +42,47 @@ export interface WorkRecord {
   status: InstallStatus;
   hasUpdate: boolean;
   isOwned: boolean;
+  libraryCategory?: LibraryCategory;
+  downloadUrl?: string;
   createdAt: string;
+}
+
+export interface LibraryCollection {
+  id: string;
+  name: string;
+  workIds: string[];
+  createdAt: string;
+}
+
+export interface DownloadHistoryItem {
+  id: string;
+  workId: string;
+  title: string;
+  coverUrl: string;
+  source: 'dlsite' | 'trial' | 'cien';
+  status: 'completed' | 'error';
+  message: string;
+  totalBytes?: number;
+  archivePath?: string;
+  timestamp: string;
+}
+
+export interface DownloadTrialInput {
+  workId: string;
+  title: string;
+  circleName?: string;
+  workType?: WorkType;
+  coverUrl?: string;
+  productUrl?: string;
+  trialUrl: string;
+}
+
+export interface ImportLocalWorkInput {
+  category: 'trial_cien' | 'local';
+  folderPath: string;
+  title?: string;
+  workType?: WorkType;
+  rjId?: string;
 }
 
 export type AppLocale = 'zh-cn' | 'zh-tw' | 'ja-jp' | 'en-us';
@@ -129,22 +171,72 @@ export type StoreFeedMode =
   | 'other_game'
   | 'music'
   | 'material'
+  | 'sound_material'
   | 'software';
 
-export type StoreSearchScope = 'all' | 'game' | 'video' | 'voice' | 'comic' | 'cg' | 'tool';
+export type StoreSearchScope =
+  | 'all'
+  | 'pro'
+  | 'appx'
+  | 'game'
+  | 'video'
+  | 'voice'
+  | 'comic'
+  | 'cg'
+  | 'tool'
+  | 'ai';
 export type StoreSortOrder = 'trend' | 'dl_d' | 'release_d' | 'price_a' | 'price_d' | 'rate_d';
 export type StoreAiFilter = 'all' | 'only_ai' | 'exclude_ai';
+export type StoreDiscountFilter = 'none' | 'all_sale' | '1_29' | '30_plus' | '50_plus' | '80_plus';
+export type StorePriceBand =
+  | ''
+  | 'free'
+  | 'under_500'
+  | '500_1000'
+  | '1000_2000'
+  | '2000_3000'
+  | '3000_5000'
+  | '5000_plus';
+export type StoreReleaseTerm = '' | 'day' | 'week' | 'month' | 'half_year' | 'year';
+export type StoreSalesStatus = '' | 'on_sale' | 'reserve' | 'all';
+export type StoreWorkCategory = 'doujin' | 'pc' | 'smartphone' | 'ai';
+export type StoreAgeCategory = 'general' | 'r15' | 'adult';
 
 export interface StoreSearchFilters {
   floor?: StoreFloor;
   scope?: StoreSearchScope;
   order?: StoreSortOrder;
+  perPage?: 30 | 50 | 100;
   isSale?: boolean;
+  discountRate?: StoreDiscountFilter;
+  discountEndSoon?: boolean;
+  priceBand?: StorePriceBand;
+  workTypes?: string[];
+  genres?: string[];
+  workCategories?: StoreWorkCategory[];
+  ageCategories?: StoreAgeCategory[];
+  options?: string[];
+  languages?: string[];
+  excludeAi?: boolean;
+  excludePartialAi?: boolean;
+  releaseTerm?: StoreReleaseTerm;
+  salesStatus?: StoreSalesStatus;
   cnOnly?: boolean;
   aiFilter?: StoreAiFilter;
   priceMin?: number;
   priceMax?: number;
   page?: number;
+}
+
+export interface StoreGenreItem {
+  id: string;
+  name: string;
+  count?: number;
+}
+
+export interface StoreGenreGroup {
+  title: string;
+  items: StoreGenreItem[];
 }
 
 export interface StoreWorkItem {
@@ -246,10 +338,29 @@ export interface StoreWorkDetail {
   reviewCount?: number;
 }
 
+export interface StoreCampaignBanner {
+  url: string;
+  bannerImageUrl: string;
+  heroImageUrl?: string;
+  bgColor?: string;
+  limitText?: string;
+  subcopy?: string;
+  title: string;
+  periodText?: string;
+  noticeText?: string;
+}
+
+export interface StoreCampaignPageData {
+  campaign: StoreCampaignBanner;
+  works: StoreWorkItem[];
+  hasMore: boolean;
+}
+
 export interface StoreHomeData {
   ranking: StoreWorkItem[];
   newest: StoreWorkItem[];
   sale: StoreWorkItem[];
+  campaign?: StoreCampaignBanner | null;
 }
 
 export type CienFeedMode = 'following' | 'ranking' | 'search';
@@ -305,6 +416,18 @@ export interface WishlistData {
   coupons: OwnedCoupon[];
 }
 
+export interface CartItem extends StoreWorkItem {
+  selectedForCheckout: boolean;
+  moveLaterUrl?: string;
+  moveCartUrl?: string;
+  deleteUrl?: string;
+}
+
+export interface CartPageData {
+  items: CartItem[];
+  coupons: OwnedCoupon[];
+}
+
 export interface UpgradeNotification {
   workId: string;
   title: string;
@@ -313,6 +436,8 @@ export interface UpgradeNotification {
   productUrl: string;
   updatedAt: string;
   isInstalled: boolean;
+  updateTags?: string[];
+  updateComment?: string;
 }
 
 export interface DlsiteClientApi {
@@ -346,6 +471,13 @@ export interface DlsiteClientApi {
   ) => Promise<StoreWorkItem[]>;
   fetchStoreWorkDetail: (site: StoreSite, workId: string) => Promise<StoreWorkDetail>;
   fetchSingleStoreWork: (site: StoreSite, workId: string) => Promise<StoreWorkItem | null>;
+  fetchGenreList: (site: StoreSite) => Promise<StoreGenreGroup[]>;
+  fetchStoreCampaign: (
+    site: StoreSite,
+    campaignUrl: string,
+    page?: number,
+    order?: StoreSortOrder
+  ) => Promise<StoreCampaignPageData>;
   fetchCircleProfile: (
     site: StoreSite,
     makerId: string,
@@ -361,9 +493,20 @@ export interface DlsiteClientApi {
   fetchWishlist: () => Promise<StoreWorkItem[]>;
   fetchWishlistData: (limit?: number) => Promise<WishlistData>;
   fetchCart: () => Promise<StoreWorkItem[]>;
+  fetchCartData: () => Promise<CartPageData>;
+  setCartItemSelected: (
+    workId: string,
+    selected: boolean,
+    site?: StoreSite,
+    actionUrl?: string
+  ) => Promise<{ ok: boolean; message: string }>;
   getCartAndWishlistIds: () => Promise<{ cartIds: string[]; wishlistIds: string[] }>;
   addToCart: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
-  removeFromCart: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
+  removeFromCart: (
+    workId: string,
+    site: StoreSite,
+    deleteUrl?: string
+  ) => Promise<{ ok: boolean; message: string }>;
   addToWishlist: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
   removeFromWishlist: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
   addWorkById: (workId: string) => Promise<WorkRecord>;
@@ -371,20 +514,33 @@ export interface DlsiteClientApi {
 
   // Library
   listWorks: () => Promise<WorkRecord[]>;
+  importLocalWork: (input: ImportLocalWorkInput) => Promise<WorkRecord>;
+  getCollections: () => Promise<LibraryCollection[]>;
+  saveCollections: (collections: LibraryCollection[]) => Promise<LibraryCollection[]>;
   updateWorkConfig: (
     workId: string,
-    patch: Partial<Pick<WorkRecord, 'exePath' | 'useLocaleEmulator' | 'saveSourcePath' | 'saveEngine' | 'title'>>
+    patch: Partial<
+      Pick<
+        WorkRecord,
+        'exePath' | 'useLocaleEmulator' | 'saveSourcePath' | 'saveEngine' | 'title' | 'libraryCategory' | 'workType'
+      >
+    >
   ) => Promise<WorkRecord>;
   removeWorkFromLibrary: (workId: string, deleteFiles: boolean, deleteSaves: boolean) => Promise<{ ok: boolean }>;
 
   // Download / Install / Update / Uninstall
   installOrUpdateWork: (workId: string, customArchivePath?: string) => Promise<{ ok: boolean; message: string }>;
+  downloadTrialWork: (input: DownloadTrialInput) => Promise<{ ok: boolean; message: string; workId: string }>;
+  getDownloadHistory: () => Promise<DownloadHistoryItem[]>;
+  deleteDownloadHistoryItem: (id: string) => Promise<DownloadHistoryItem[]>;
+  clearDownloadHistory: () => Promise<DownloadHistoryItem[]>;
   checkUpdate: (workId: string) => Promise<UpdateCheckResult>;
   checkAllUpdates: () => Promise<UpdateCheckResult[]>;
   uninstallWork: (workId: string, deleteSaves: boolean) => Promise<{ ok: boolean; message: string }>;
 
   // Launch & Save Vault
   launchWork: (workId: string) => Promise<{ ok: boolean; message: string }>;
+  createDesktopShortcut: (workId: string) => Promise<{ ok: boolean; message: string }>;
   getSaveVaultInfo: (workId: string) => Promise<SaveVaultInfo>;
   syncSavesToVault: (workId: string) => Promise<{ ok: boolean; message: string }>;
   restoreSavesFromVault: (workId: string) => Promise<{ ok: boolean; message: string }>;

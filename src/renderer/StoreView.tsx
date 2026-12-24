@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Calendar,
@@ -7,8 +7,11 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   Film,
   Flame,
+  FolderOpen,
   Gamepad2,
   Globe,
   Headphones,
@@ -36,19 +39,172 @@ import {
 } from 'lucide-react';
 import type {
   AppLocale,
+  StoreAgeCategory,
   StoreAiFilter,
+  StoreCampaignBanner,
+  StoreCampaignPageData,
   StoreCircleProfile,
+  StoreDiscountFilter,
   StoreFeedMode,
   StoreFloor,
+  StoreGenreGroup,
   StoreHomeData,
+  StorePriceBand,
+  StoreReleaseTerm,
+  StoreSalesStatus,
   StoreSearchFilters,
   StoreSearchScope,
   StoreSite,
   StoreSortOrder,
+  StoreWorkCategory,
   StoreWorkDetail,
   StoreWorkItem,
   WorkType
 } from '../shared/types';
+
+const WORK_TYPE_PICKER_GROUPS: { label: string; items: { code: string; name: string }[] }[] = [
+  {
+    label: '游戏',
+    items: [
+      { code: 'ACN', name: '动作' },
+      { code: 'PZL', name: '解谜' },
+      { code: 'ADV', name: '冒险' },
+      { code: 'RPG', name: '角色扮演' },
+      { code: 'TBL', name: '桌游' },
+      { code: 'DNV', name: '电子小说' },
+      { code: 'SLN', name: '模拟' },
+      { code: 'TYP', name: '打字' },
+      { code: 'STG', name: '射击' },
+      { code: 'QIZ', name: '益智' },
+      { code: 'ETC', name: '其他游戏' }
+    ]
+  },
+  {
+    label: '漫画',
+    items: [
+      { code: 'MNG', name: '漫画' },
+      { code: 'SCM', name: '剧画' },
+      { code: 'WPD', name: 'Webtoon' }
+    ]
+  },
+  {
+    label: 'CG·插画 / 小说',
+    items: [
+      { code: 'ICG', name: 'CG·插画' },
+      { code: 'NRE', name: '小说' }
+    ]
+  },
+  {
+    label: '声音 / 视频',
+    items: [
+      { code: 'SOU', name: '声音·ASMR' },
+      { code: 'MUS', name: '音乐' },
+      { code: 'MOV', name: '视频' }
+    ]
+  },
+  {
+    label: '制作 / 素材',
+    items: [
+      { code: 'TOL', name: '工具·软件' },
+      { code: 'IMT', name: '图像素材' },
+      { code: 'AMT', name: '音频素材' }
+    ]
+  }
+];
+
+const DISCOUNT_OPTIONS: { value: StoreDiscountFilter; label: string }[] = [
+  { value: 'none', label: '折扣率 无指定' },
+  { value: 'all_sale', label: '所有正在打折的作品' },
+  { value: '1_29', label: '1% ~ 29%OFF' },
+  { value: '30_plus', label: '30%OFF以上' },
+  { value: '50_plus', label: '50%OFF以上' },
+  { value: '80_plus', label: '80%OFF以上' }
+];
+
+const PRICE_BAND_OPTIONS: { value: StorePriceBand; label: string }[] = [
+  { value: '', label: '无指定' },
+  { value: 'free', label: '免费作品' },
+  { value: 'under_500', label: '500日元以下' },
+  { value: '500_1000', label: '500 ~ 1,000日元' },
+  { value: '1000_2000', label: '1,000 ~ 2,000日元' },
+  { value: '2000_3000', label: '2,000 ~ 3,000日元' },
+  { value: '3000_5000', label: '3,000 ~ 5,000日元' },
+  { value: '5000_plus', label: '5,000日元以上' }
+];
+
+const WORK_CATEGORY_OPTIONS: { value: StoreWorkCategory; label: string }[] = [
+  { value: 'doujin', label: '同人作品' },
+  { value: 'pc', label: 'PC软件' },
+  { value: 'smartphone', label: '手机游戏' },
+  { value: 'ai', label: 'AI生成' }
+];
+
+const RELEASE_TERM_OPTIONS: { value: StoreReleaseTerm; label: string }[] = [
+  { value: '', label: '无指定' },
+  { value: 'day', label: '24小时以内' },
+  { value: 'week', label: '7天以内' },
+  { value: 'month', label: '30天以内' },
+  { value: 'half_year', label: '半年以内' },
+  { value: 'year', label: '1年以内' }
+];
+
+const SALES_STATUS_OPTIONS: { value: StoreSalesStatus; label: string }[] = [
+  { value: '', label: '无指定' },
+  { value: 'on_sale', label: '发售中' },
+  { value: 'reserve', label: '发售预告中' },
+  { value: 'all', label: '全部（含已停售）' }
+];
+
+const COMMON_GENRE_CHIPS: string[] = [
+  '中文化',
+  '纯爱',
+  '巨乳',
+  '贫乳',
+  '妹妹',
+  '姐姐',
+  '人妻',
+  '学园',
+  '奇幻',
+  '兽耳',
+  '女仆',
+  '催眠',
+  'ASMR',
+  '双声道',
+  '掏耳',
+  '像素',
+  '全彩',
+  '丝袜',
+  '百合',
+  'NTR'
+];
+
+const AGE_CATEGORY_OPTIONS: { value: StoreAgeCategory; label: string }[] = [
+  { value: 'general', label: '全年龄' },
+  { value: 'r15', label: 'R-15' },
+  { value: 'adult', label: 'R-18' }
+];
+
+const OPTION_PICKER_ITEMS: { code: string; name: string }[] = [
+  { code: 'TRI', name: '有体验版' },
+  { code: 'SND', name: '有声音' },
+  { code: 'MUS', name: '有音乐' },
+  { code: 'MV2', name: '有动画' },
+  { code: 'MS2', name: 'Windows' },
+  { code: 'MAC', name: 'Mac' },
+  { code: 'DLP', name: '手机/平板对应' },
+  { code: 'CHI', name: '中文作品' },
+  { code: 'REV', name: '有评论' }
+];
+
+const LANGUAGE_OPTIONS: { code: string; label: string }[] = [
+  { code: 'JPN', label: '日本語' },
+  { code: 'CHI_HANS', label: '简体中文' },
+  { code: 'CHI_HANT', label: '繁體中文' },
+  { code: 'ENG', label: 'English' },
+  { code: 'KO_KR', label: '한국어' }
+];
+
+const PER_PAGE_OPTIONS: (30 | 50 | 100)[] = [30, 50, 100];
 
 export type StoreRoute =
   | { kind: 'top'; floor?: StoreFloor }
@@ -60,6 +216,7 @@ export type StoreRoute =
       filters?: StoreSearchFilters;
     }
   | { kind: 'search'; floor?: StoreFloor; query: string; filters?: StoreSearchFilters }
+  | { kind: 'campaign'; floor?: StoreFloor; campaignUrl: string; campaign?: StoreCampaignBanner }
   | { kind: 'circle'; floor?: StoreFloor; makerId: string; circleName: string }
   | { kind: 'work'; floor?: StoreFloor; work: StoreWorkItem };
 
@@ -79,6 +236,9 @@ export function getStoreRouteUrl(site: StoreSite, route: StoreRoute): string {
   }
   if (route.kind === 'circle') {
     return `${base}/circle/profile/=/maker_id/${route.makerId}.html`;
+  }
+  if (route.kind === 'campaign') {
+    return route.campaignUrl;
   }
   if (route.kind === 'search') {
     const q = route.query ? `/keyword/${encodeURIComponent(route.query)}` : '';
@@ -118,6 +278,7 @@ interface StoreViewProps {
   route: StoreRoute;
   reloadToken: number;
   ownedWorkIds: Set<string>;
+  installedTrialWorkIds?: Set<string>;
   onNavigate: (next: StoreRoute) => void;
   onOpenInLibrary: (workId: string) => void;
   onAddWorkToLibrary: (workId: string) => Promise<void>;
@@ -157,14 +318,11 @@ const FLOOR_SUB_TABS: Record<StoreFloor, SubTabItem[]> = {
   ],
   pro: [
     { key: 'top', label: 'TOP' },
-    { key: 'adv', label: '冒险', icon: <Heart size={13} /> },
-    { key: 'sln', label: '模拟', icon: <Gamepad2 size={13} /> },
-    { key: 'rpg', label: '角色扮演', icon: <Sword size={13} /> },
-    { key: 'act', label: '动作', icon: <Flame size={13} /> },
-    { key: 'other_game', label: '其他游戏', icon: <Tag size={13} /> },
-    { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> },
-    { key: 'announce', label: '发售预告作品', icon: <Megaphone size={13} /> },
-    { key: 'cn', label: '中文作品', icon: <Languages size={13} /> }
+    { key: 'game', label: '游戏', icon: <Gamepad2 size={13} /> },
+    { key: 'video', label: '视频', icon: <Film size={13} /> },
+    { key: 'voice', label: '音声·ASMR', icon: <Headphones size={13} /> },
+    { key: 'music', label: '音乐', icon: <Music size={13} /> },
+    { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> }
   ],
   appx: [
     { key: 'top', label: 'TOP' },
@@ -172,9 +330,7 @@ const FLOOR_SUB_TABS: Record<StoreFloor, SubTabItem[]> = {
     { key: 'adv', label: '冒险', icon: <Heart size={13} /> },
     { key: 'rpg', label: '角色扮演', icon: <Sword size={13} /> },
     { key: 'sln', label: '模拟', icon: <SlidersHorizontal size={13} /> },
-    { key: 'act', label: '动作', icon: <Flame size={13} /> },
-    { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> },
-    { key: 'cn', label: '中文作品', icon: <Languages size={13} /> }
+    { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> }
   ],
   voice: [
     { key: 'top', label: 'TOP' },
@@ -187,8 +343,9 @@ const FLOOR_SUB_TABS: Record<StoreFloor, SubTabItem[]> = {
   ],
   tool: [
     { key: 'top', label: 'TOP' },
-    { key: 'software', label: '工具·软件', icon: <Wrench size={13} /> },
-    { key: 'material', label: '素材', icon: <ImageIcon size={13} /> },
+    { key: 'software', label: '工具/软件', icon: <Wrench size={13} /> },
+    { key: 'material', label: '图片素材', icon: <ImageIcon size={13} /> },
+    { key: 'sound_material', label: '声音素材', icon: <Headphones size={13} /> },
     { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> },
     { key: 'sale', label: '特惠折扣', icon: <Tag size={13} /> },
     { key: 'new', label: '最新发售', icon: <Sparkles size={13} /> }
@@ -196,12 +353,8 @@ const FLOOR_SUB_TABS: Record<StoreFloor, SubTabItem[]> = {
   ai: [
     { key: 'top', label: 'TOP' },
     { key: 'cg', label: 'CG·插画', icon: <ImageIcon size={13} /> },
-    { key: 'comic', label: '漫画', icon: <BookOpen size={13} /> },
-    { key: 'game', label: '游戏', icon: <Gamepad2 size={13} /> },
-    { key: 'voice', label: '音声·ASMR', icon: <Headphones size={13} /> },
-    { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> },
-    { key: 'new', label: '最新发售', icon: <Sparkles size={13} /> },
-    { key: 'cn', label: '中文作品', icon: <Languages size={13} /> }
+    { key: 'software', label: '工具/软件', icon: <Wrench size={13} /> },
+    { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> }
   ],
   netgame: [
     { key: 'top', label: 'TOP' },
@@ -215,13 +368,35 @@ const FLOOR_SUB_TABS: Record<StoreFloor, SubTabItem[]> = {
 
 const SCOPE_OPTIONS: { value: StoreSearchScope; label: string }[] = [
   { value: 'all', label: '全部' },
+  { value: 'pro', label: 'PC软件' },
+  { value: 'appx', label: '手机游戏' },
+  { value: 'voice', label: '语音·音声' },
+  { value: 'tool', label: '制作软件·素材' },
+  { value: 'ai', label: 'AI生成' },
   { value: 'game', label: '游戏' },
   { value: 'video', label: '视频' },
-  { value: 'voice', label: '音声·ASMR' },
   { value: 'comic', label: '漫画' },
-  { value: 'cg', label: 'CG·插画' },
-  { value: 'tool', label: '工具·素材' }
+  { value: 'cg', label: 'CG·插画' }
 ];
+
+const FLOOR_TO_DEFAULT_SCOPE: Record<StoreFloor, StoreSearchScope> = {
+  doujin: 'all',
+  pro: 'pro',
+  appx: 'appx',
+  voice: 'voice',
+  tool: 'tool',
+  ai: 'ai',
+  netgame: 'all'
+};
+
+const SCOPE_TO_FLOOR: Partial<Record<StoreSearchScope, StoreFloor>> = {
+  all: 'doujin',
+  pro: 'pro',
+  appx: 'appx',
+  voice: 'voice',
+  tool: 'tool',
+  ai: 'ai'
+};
 
 const ORDER_OPTIONS: { value: StoreSortOrder; label: string }[] = [
   { value: 'trend', label: '人气趋势' },
@@ -320,6 +495,7 @@ export default function StoreView({
   route,
   reloadToken,
   ownedWorkIds,
+  installedTrialWorkIds,
   onNavigate,
   onOpenInLibrary,
   onAddWorkToLibrary,
@@ -331,11 +507,46 @@ export default function StoreView({
   const activeFloor: StoreFloor = route.floor || 'doujin';
   const currentSubTabs = FLOOR_SUB_TABS[activeFloor] || FLOOR_SUB_TABS.doujin;
 
-  // Search & Advanced filter state
+  // Search & Advanced filter state ("指定条件" matching DLsite)
   const [searchInput, setSearchInput] = useState('');
-  const [scope, setScope] = useState<StoreSearchScope>('all');
+  const [scope, setScope] = useState<StoreSearchScope>(FLOOR_TO_DEFAULT_SCOPE[activeFloor] || 'all');
   const [order, setOrder] = useState<StoreSortOrder>('trend');
+  const [perPage, setPerPage] = useState<30 | 50 | 100>(30);
   const [isSale, setIsSale] = useState(false);
+  const [discountRate, setDiscountRate] = useState<StoreDiscountFilter>('none');
+  const [discountEndSoon, setDiscountEndSoon] = useState(false);
+  const [priceBand, setPriceBand] = useState<StorePriceBand>('');
+  const [workTypes, setWorkTypes] = useState<string[]>([]);
+  const [genres, setGenres] = useState<string[]>([]);
+  const [genreGroups, setGenreGroups] = useState<StoreGenreGroup[]>([]);
+  const [genreLoading, setGenreLoading] = useState(false);
+  const [genreSearch, setGenreSearch] = useState('');
+  const [draftGenres, setDraftGenres] = useState<string[]>([]);
+  const [workCategories, setWorkCategories] = useState<StoreWorkCategory[]>([]);
+  const [ageCategories, setAgeCategories] = useState<StoreAgeCategory[]>([]);
+  const [selectedOptions, setSelectedOptions] = useState<string[]>([]);
+  const [selectedLanguages, setSelectedLanguages] = useState<string[]>([]);
+  const [excludeAi, setExcludeAi] = useState(false);
+  const [excludePartialAi, setExcludePartialAi] = useState(false);
+  const [releaseTerm, setReleaseTerm] = useState<StoreReleaseTerm>('');
+  const [salesStatus, setSalesStatus] = useState<StoreSalesStatus>('');
+  const [workTypePickerOpen, setWorkTypePickerOpen] = useState(false);
+  const [genrePickerOpen, setGenrePickerOpen] = useState(false);
+  const [optionPickerOpen, setOptionPickerOpen] = useState(false);
+  const [keywordHelpOpen, setKeywordHelpOpen] = useState(false);
+  const [localeMenuOpen, setLocaleMenuOpen] = useState(false);
+  const localeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [aiDisplayMode, setAiDisplayMode] = useState<'all' | 'exclude_ai' | 'exclude_partial_ai'>(
+    () => {
+      try {
+        const saved = localStorage.getItem('dlsite_global_ai_mode');
+        if (saved === 'exclude_ai' || saved === 'exclude_partial_ai') return saved;
+      } catch {
+        // Ignore
+      }
+      return 'all';
+    }
+  );
   const [cnOnly, setCnOnly] = useState(false);
   const [aiFilter, setAiFilter] = useState<StoreAiFilter>('all');
   const [priceMin, setPriceMin] = useState('');
@@ -344,6 +555,10 @@ export default function StoreView({
 
   // Feed & pagination state
   const [homeData, setHomeData] = useState<StoreHomeData | null>(null);
+  const [campaignData, setCampaignData] = useState<StoreCampaignPageData | null>(null);
+  const [campaignOrder, setCampaignOrder] = useState<StoreSortOrder>('trend');
+  const [campaignPage, setCampaignPage] = useState(1);
+  const [campaignLoadingMore, setCampaignLoadingMore] = useState(false);
   const [listItems, setListItems] = useState<StoreWorkItem[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
@@ -360,6 +575,28 @@ export default function StoreView({
   const [workDetail, setWorkDetail] = useState<StoreWorkDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [lightboxImg, setLightboxImg] = useState('');
+  const [hideOwned, setHideOwned] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dlsite_hide_owned_works') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleHideOwned = () => {
+    setHideOwned((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('dlsite_hide_owned_works', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      onNotify?.(next ? '已隐藏已购买作品' : '已显示已购买作品');
+      return next;
+    });
+  };
+  const filterVisibleWorks = (items: StoreWorkItem[]) =>
+    hideOwned ? items.filter((item) => !(item.isOwned || ownedWorkIds.has(item.workId))) : items;
+
   const [autoTranslate, setAutoTranslate] = useState<boolean>(() => {
     try {
       return localStorage.getItem('dlsite_auto_translate') === '1';
@@ -374,6 +611,7 @@ export default function StoreView({
 
   // Recently viewed works
   const [recentWorks, setRecentWorks] = useState<StoreWorkItem[]>(() => loadRecentWorks());
+  const mainRef = useRef<HTMLDivElement | null>(null);
 
   // Circle Profile Page state
   const [circleProfile, setCircleProfile] = useState<StoreCircleProfile | null>(null);
@@ -529,17 +767,39 @@ export default function StoreView({
   }, [reloadToken]);
 
   useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
     if (route.kind === 'search') {
       setSearchInput(route.query);
-      setScope(route.filters?.scope || 'all');
+      setScope(route.filters?.scope || FLOOR_TO_DEFAULT_SCOPE[route.floor || 'doujin'] || 'all');
       setOrder(route.filters?.order || 'trend');
+      setPerPage(route.filters?.perPage || 30);
       setIsSale(Boolean(route.filters?.isSale));
+      setDiscountRate(
+        route.filters?.discountRate || (route.filters?.isSale ? 'all_sale' : 'none')
+      );
+      setDiscountEndSoon(Boolean(route.filters?.discountEndSoon));
+      setPriceBand(route.filters?.priceBand || '');
+      setWorkTypes(route.filters?.workTypes || []);
+      setGenres(route.filters?.genres || []);
+      setWorkCategories(route.filters?.workCategories || []);
+      setAgeCategories(route.filters?.ageCategories || []);
+      setSelectedOptions(route.filters?.options || []);
+      setSelectedLanguages(route.filters?.languages || []);
+      setExcludeAi(false);
+      setExcludePartialAi(false);
+      setReleaseTerm(route.filters?.releaseTerm || '');
+      setSalesStatus(route.filters?.salesStatus || '');
       setCnOnly(Boolean(route.filters?.cnOnly));
       setAiFilter(route.filters?.aiFilter || 'all');
       setPriceMin(route.filters?.priceMin ? String(route.filters.priceMin) : '');
       setPriceMax(route.filters?.priceMax ? String(route.filters.priceMax) : '');
-    } else if (route.kind === 'category' && route.filters) {
-      setOrder(route.filters.order || 'trend');
+    } else {
+      setScope(FLOOR_TO_DEFAULT_SCOPE[route.floor || 'doujin'] || 'all');
+      if (route.kind === 'category' && route.filters) {
+        setOrder(route.filters.order || 'trend');
+      }
     }
     if (route.kind === 'work') {
       setActiveImage(route.work.coverUrl);
@@ -555,15 +815,49 @@ export default function StoreView({
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
-    if (scope !== 'all') count++;
+    if (scope !== (FLOOR_TO_DEFAULT_SCOPE[activeFloor] || 'all')) count++;
     if (order !== 'trend') count++;
-    if (isSale) count++;
+    if (perPage !== 30) count++;
+    if (discountRate !== 'none' || isSale) count++;
+    if (discountEndSoon) count++;
+    if (priceBand) count++;
+    if (workTypes.length > 0) count++;
+    if (genres.length > 0) count++;
+    if (workCategories.length > 0) count++;
+    if (ageCategories.length > 0) count++;
+    if (selectedOptions.length > 0) count++;
+    if (selectedLanguages.length > 0) count++;
+    if (releaseTerm) count++;
+    if (salesStatus) count++;
     if (cnOnly) count++;
-    if (aiFilter !== 'all') count++;
+    if (aiFilter === 'only_ai') count++;
     if (priceMin.trim()) count++;
     if (priceMax.trim()) count++;
     return count;
-  }, [scope, order, isSale, cnOnly, aiFilter, priceMin, priceMax]);
+  }, [
+    activeFloor,
+    scope,
+    order,
+    perPage,
+    isSale,
+    discountRate,
+    discountEndSoon,
+    priceBand,
+    workTypes,
+    genres,
+    workCategories,
+    ageCategories,
+    selectedOptions,
+    selectedLanguages,
+    excludeAi,
+    excludePartialAi,
+    releaseTerm,
+    salesStatus,
+    cnOnly,
+    aiFilter,
+    priceMin,
+    priceMax
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -587,6 +881,9 @@ export default function StoreView({
           const items = await window.dlsiteApi.fetchStoreFeed(site, route.mode, undefined, {
             ...route.filters,
             floor: activeFloor,
+            excludeAi: aiDisplayMode !== 'all',
+            excludePartialAi: aiDisplayMode === 'exclude_partial_ai',
+            aiFilter: aiDisplayMode !== 'all' ? 'exclude_ai' : 'all',
             page: 1
           });
           if (!cancelled) {
@@ -597,11 +894,31 @@ export default function StoreView({
           const items = await window.dlsiteApi.fetchStoreFeed(site, 'search', route.query, {
             ...route.filters,
             floor: activeFloor,
+            excludeAi: aiDisplayMode !== 'all',
+            excludePartialAi: aiDisplayMode === 'exclude_partial_ai',
+            aiFilter: aiDisplayMode !== 'all' ? 'exclude_ai' : 'all',
             page: 1
           });
           if (!cancelled) {
             setListItems(items);
             setHasMore(items.length >= 20);
+          }
+        } else if (route.kind === 'campaign') {
+          const data = await window.dlsiteApi.fetchStoreCampaign(
+            site,
+            route.campaignUrl,
+            1,
+            campaignOrder
+          );
+          if (!cancelled) {
+            setCampaignData({
+              ...data,
+              campaign: {
+                ...(route.campaign || {}),
+                ...data.campaign
+              }
+            });
+            setCampaignPage(1);
           }
         } else if (route.kind === 'circle') {
           const profile = await window.dlsiteApi.fetchCircleProfile(
@@ -629,7 +946,34 @@ export default function StoreView({
     return () => {
       cancelled = true;
     };
-  }, [site, route, reloadToken, circleOrder, circleLang]);
+  }, [site, route, reloadToken, circleOrder, circleLang, campaignOrder, aiDisplayMode]);
+
+  const handleLoadMoreCampaign = async () => {
+    if (route.kind !== 'campaign' || !campaignData || campaignLoadingMore || !campaignData.hasMore) {
+      return;
+    }
+    const nextPage = campaignPage + 1;
+    setCampaignLoadingMore(true);
+    try {
+      const more = await window.dlsiteApi.fetchStoreCampaign(
+        site,
+        route.campaignUrl,
+        nextPage,
+        campaignOrder
+      );
+      setCampaignData((prev) => {
+        if (!prev) return more;
+        const existing = new Set(prev.works.map((w) => w.workId));
+        const merged = [...prev.works, ...more.works.filter((w) => !existing.has(w.workId))];
+        return { ...prev, works: merged, hasMore: more.hasMore && more.works.length > 0 };
+      });
+      setCampaignPage(nextPage);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : '加载更多活动作品失败');
+    } finally {
+      setCampaignLoadingMore(false);
+    }
+  };
 
   const activeSubKey = useMemo(() => {
     if (route.kind === 'top') return 'top';
@@ -637,50 +981,470 @@ export default function StoreView({
     return '';
   }, [route]);
 
+  const toggleWorkTypeGroup = (codes: string[]) => {
+    setWorkTypes((prev) => {
+      const allSelected = codes.every((c) => prev.includes(c));
+      if (allSelected) {
+        return prev.filter((c) => !codes.includes(c));
+      }
+      const next = new Set(prev);
+      for (const c of codes) next.add(c);
+      return Array.from(next);
+    });
+  };
+
+  const toggleWorkType = (code: string) => {
+    setWorkTypes((prev) =>
+      prev.includes(code) ? prev.filter((item) => item !== code) : [...prev, code]
+    );
+  };
+
+  const toggleGenre = (tag: string) => {
+    const clean = tag.trim();
+    if (!clean) return;
+    setGenres((prev) =>
+      prev.includes(clean) ? prev.filter((item) => item !== clean) : [...prev, clean]
+    );
+  };
+
+  const toggleWorkCategory = (cat: StoreWorkCategory) => {
+    setWorkCategories((prev) =>
+      prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
+    );
+  };
+
+  const toggleAgeCategory = (age: StoreAgeCategory) => {
+    setAgeCategories((prev) =>
+      prev.includes(age) ? prev.filter((item) => item !== age) : [...prev, age]
+    );
+  };
+
+  const toggleOptionCode = (code: string) => {
+    setSelectedOptions((prev) =>
+      prev.includes(code) ? prev.filter((item) => item !== code) : [...prev, code]
+    );
+  };
+
+  const toggleLanguageCode = (code: string) => {
+    setSelectedLanguages((prev) =>
+      prev.includes(code) ? prev.filter((item) => item !== code) : [...prev, code]
+    );
+  };
+
+  useEffect(() => {
+    if (!filterPanelOpen && !genrePickerOpen) return;
+    if (genreGroups.length > 0 || genreLoading) return;
+    let cancelled = false;
+    setGenreLoading(true);
+    window.dlsiteApi
+      .fetchGenreList(site)
+      .then((groups) => {
+        if (!cancelled) setGenreGroups(groups);
+      })
+      .catch(() => {
+        // Keep empty on error
+      })
+      .finally(() => {
+        if (!cancelled) setGenreLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filterPanelOpen, genrePickerOpen, site, locale]);
+
+  useEffect(() => {
+    setGenreGroups([]);
+  }, [site, locale]);
+
+  const genreNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const grp of genreGroups) {
+      for (const item of grp.items) {
+        map.set(item.id, item.name);
+      }
+    }
+    return map;
+  }, [genreGroups]);
+
+  const filteredGenreGroups = useMemo(() => {
+    const q = genreSearch.trim().toLowerCase();
+    if (!q) return genreGroups;
+    return genreGroups
+      .map((grp) => ({
+        title: grp.title,
+        items: grp.items.filter(
+          (item) => item.name.toLowerCase().includes(q) || item.id.includes(q)
+        )
+      }))
+      .filter((grp) => grp.items.length > 0);
+  }, [genreGroups, genreSearch]);
+
+  const openGenrePickerModal = () => {
+    setDraftGenres(genres);
+    setGenreSearch('');
+    setGenrePickerOpen(true);
+  };
+
+  const toggleDraftGenre = (id: string) => {
+    setDraftGenres((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  useEffect(() => {
+    if (!filterPanelOpen && !genrePickerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (genrePickerOpen) {
+          setGenrePickerOpen(false);
+        } else {
+          setFilterPanelOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [filterPanelOpen, genrePickerOpen]);
+
   const buildCurrentFilters = (): StoreSearchFilters => ({
     floor: activeFloor,
     scope,
     order,
-    isSale,
+    perPage,
+    isSale: discountRate !== 'none' || discountEndSoon || isSale,
+    discountRate,
+    discountEndSoon,
+    priceBand,
+    workTypes: workTypes.length > 0 ? workTypes : undefined,
+    genres: genres.length > 0 ? genres : undefined,
+    workCategories: workCategories.length > 0 ? workCategories : undefined,
+    ageCategories: ageCategories.length > 0 ? ageCategories : undefined,
+    options: selectedOptions.length > 0 ? selectedOptions : undefined,
+    languages: selectedLanguages.length > 0 ? selectedLanguages : undefined,
+    excludeAi,
+    excludePartialAi,
+    releaseTerm: releaseTerm || undefined,
+    salesStatus: salesStatus || undefined,
     cnOnly,
-    aiFilter,
-    priceMin: priceMin.trim() ? Number(priceMin) : undefined,
-    priceMax: priceMax.trim() ? Number(priceMax) : undefined
+    aiFilter: excludeAi ? 'exclude_ai' : aiFilter,
+    priceMin: !priceBand && priceMin.trim() ? Number(priceMin) : undefined,
+    priceMax: !priceBand && priceMax.trim() ? Number(priceMax) : undefined
   });
 
   const handleSearchSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     setFilterPanelOpen(false);
     const q = searchInput.trim();
+    const targetFloor = SCOPE_TO_FLOOR[scope] || activeFloor;
     const filters = buildCurrentFilters();
-    const hasFilter =
-      filters.scope !== 'all' ||
-      filters.order !== 'trend' ||
-      filters.isSale ||
-      filters.cnOnly ||
-      filters.aiFilter !== 'all' ||
-      Boolean(filters.priceMin) ||
-      Boolean(filters.priceMax);
-
-    if (!q && !hasFilter) {
-      onNavigate({ kind: 'top', floor: activeFloor });
-      return;
-    }
-    onNavigate({ kind: 'search', floor: activeFloor, query: q, filters });
+    onNavigate({ kind: 'search', floor: targetFloor, query: q, filters });
   };
 
   const handleResetFilters = () => {
-    setScope('all');
+    setScope(FLOOR_TO_DEFAULT_SCOPE[activeFloor] || 'all');
     setOrder('trend');
+    setPerPage(30);
     setIsSale(false);
+    setDiscountRate('none');
+    setDiscountEndSoon(false);
+    setPriceBand('');
+    setWorkTypes([]);
+    setGenres([]);
+    setDraftGenres([]);
+    setGenreSearch('');
+    setWorkCategories([]);
+    setAgeCategories([]);
+    setSelectedOptions([]);
+    setSelectedLanguages([]);
+    setExcludeAi(false);
+    setExcludePartialAi(false);
+    setReleaseTerm('');
+    setSalesStatus('');
     setCnOnly(false);
     setAiFilter('all');
     setPriceMin('');
     setPriceMax('');
   };
 
+  const cycleGlobalAiMode = () => {
+    setAiDisplayMode((prev) => {
+      const next =
+        prev === 'all' ? 'exclude_ai' : prev === 'exclude_ai' ? 'exclude_partial_ai' : 'all';
+      try {
+        localStorage.setItem('dlsite_global_ai_mode', next);
+      } catch {
+        // Ignore
+      }
+      const label =
+        next === 'all'
+          ? '显示 AI 作品'
+          : next === 'exclude_ai'
+            ? '排除 AI 生成作品'
+            : '排除 AI 生成及部分使用 AI';
+      onNotify?.(`全局 AI 筛选：${label}`);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!localeMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (localeMenuRef.current && !localeMenuRef.current.contains(e.target as Node)) {
+        setLocaleMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [localeMenuOpen]);
+
+  const navigateWithFilters = (overrides: Partial<StoreSearchFilters>, nextQuery?: string) => {
+    const q = (nextQuery !== undefined ? nextQuery : searchInput).trim();
+    const base = buildCurrentFilters();
+    const merged: StoreSearchFilters = { ...base, ...overrides };
+    const hasFilter =
+      merged.scope !== 'all' ||
+      merged.order !== 'trend' ||
+      (merged.perPage && merged.perPage !== 30) ||
+      merged.isSale ||
+      (merged.discountRate && merged.discountRate !== 'none') ||
+      merged.discountEndSoon ||
+      Boolean(merged.priceBand) ||
+      Boolean(merged.workTypes && merged.workTypes.length > 0) ||
+      Boolean(merged.genres && merged.genres.length > 0) ||
+      Boolean(merged.workCategories && merged.workCategories.length > 0) ||
+      Boolean(merged.ageCategories && merged.ageCategories.length > 0) ||
+      Boolean(merged.options && merged.options.length > 0) ||
+      Boolean(merged.languages && merged.languages.length > 0) ||
+      merged.excludeAi ||
+      merged.excludePartialAi ||
+      Boolean(merged.releaseTerm) ||
+      Boolean(merged.salesStatus) ||
+      merged.cnOnly ||
+      (merged.aiFilter && merged.aiFilter !== 'all') ||
+      Boolean(merged.priceMin) ||
+      Boolean(merged.priceMax);
+
+    if (!q && !hasFilter) {
+      onNavigate({ kind: 'top', floor: activeFloor });
+      return;
+    }
+    onNavigate({ kind: 'search', floor: activeFloor, query: q, filters: merged });
+  };
+
+  const activeFilterChips = useMemo(() => {
+    const chips: { key: string; label: string; onRemove: () => void }[] = [];
+    if (route.kind === 'search' && route.query.trim()) {
+      chips.push({
+        key: 'q',
+        label: `关键词: ${route.query.trim()}`,
+        onRemove: () => {
+          setSearchInput('');
+          navigateWithFilters({}, '');
+        }
+      });
+    }
+    const defaultScope = FLOOR_TO_DEFAULT_SCOPE[activeFloor] || 'all';
+    if (scope !== defaultScope) {
+      const s = SCOPE_OPTIONS.find((o) => o.value === scope);
+      chips.push({
+        key: 'scope',
+        label: `范围: ${s?.label || scope}`,
+        onRemove: () => {
+          setScope(defaultScope);
+          navigateWithFilters({ scope: defaultScope });
+        }
+      });
+    }
+    workTypes.forEach((code) => {
+      chips.push({
+        key: `wt:${code}`,
+        label: `形式: ${code}`,
+        onRemove: () => {
+          const next = workTypes.filter((w) => w !== code);
+          setWorkTypes(next);
+          navigateWithFilters({ workTypes: next.length > 0 ? next : undefined });
+        }
+      });
+    });
+    genres.forEach((g) => {
+      chips.push({
+        key: `g:${g}`,
+        label: genreNameMap.get(g) || g,
+        onRemove: () => {
+          const next = genres.filter((x) => x !== g);
+          setGenres(next);
+          navigateWithFilters({ genres: next.length > 0 ? next : undefined });
+        }
+      });
+    });
+    if (discountRate !== 'none') {
+      const d = DISCOUNT_OPTIONS.find((o) => o.value === discountRate);
+      chips.push({
+        key: 'disc',
+        label: d?.label || discountRate,
+        onRemove: () => {
+          setDiscountRate('none');
+          setIsSale(false);
+          navigateWithFilters({ discountRate: 'none', isSale: discountEndSoon });
+        }
+      });
+    } else if (isSale) {
+      chips.push({
+        key: 'sale',
+        label: '正在打折',
+        onRemove: () => {
+          setIsSale(false);
+          navigateWithFilters({ isSale: false });
+        }
+      });
+    }
+    if (discountEndSoon) {
+      chips.push({
+        key: 'endsoon',
+        label: '24h内折扣结束',
+        onRemove: () => {
+          setDiscountEndSoon(false);
+          navigateWithFilters({ discountEndSoon: false, isSale: discountRate !== 'none' });
+        }
+      });
+    }
+    if (priceBand) {
+      const p = PRICE_BAND_OPTIONS.find((o) => o.value === priceBand);
+      chips.push({
+        key: 'pb',
+        label: `价格: ${p?.label || priceBand}`,
+        onRemove: () => {
+          setPriceBand('');
+          navigateWithFilters({ priceBand: '' });
+        }
+      });
+    } else if (priceMin.trim() || priceMax.trim()) {
+      chips.push({
+        key: 'pr',
+        label: `价格: ${priceMin || '0'}~${priceMax || '∞'}日元`,
+        onRemove: () => {
+          setPriceMin('');
+          setPriceMax('');
+          navigateWithFilters({ priceMin: undefined, priceMax: undefined });
+        }
+      });
+    }
+    workCategories.forEach((wc) => {
+      const found = WORK_CATEGORY_OPTIONS.find((o) => o.value === wc);
+      chips.push({
+        key: `wc:${wc}`,
+        label: found?.label || wc,
+        onRemove: () => {
+          const next = workCategories.filter((x) => x !== wc);
+          setWorkCategories(next);
+          navigateWithFilters({ workCategories: next.length > 0 ? next : undefined });
+        }
+      });
+    });
+    ageCategories.forEach((ac) => {
+      const found = AGE_CATEGORY_OPTIONS.find((o) => o.value === ac);
+      chips.push({
+        key: `ac:${ac}`,
+        label: found?.label || ac,
+        onRemove: () => {
+          const next = ageCategories.filter((x) => x !== ac);
+          setAgeCategories(next);
+          navigateWithFilters({ ageCategories: next.length > 0 ? next : undefined });
+        }
+      });
+    });
+    if (releaseTerm) {
+      const r = RELEASE_TERM_OPTIONS.find((o) => o.value === releaseTerm);
+      chips.push({
+        key: 'rel',
+        label: `发售: ${r?.label || releaseTerm}`,
+        onRemove: () => {
+          setReleaseTerm('');
+          navigateWithFilters({ releaseTerm: undefined });
+        }
+      });
+    }
+    if (salesStatus) {
+      const s = SALES_STATUS_OPTIONS.find((o) => o.value === salesStatus);
+      chips.push({
+        key: 'st',
+        label: `状态: ${s?.label || salesStatus}`,
+        onRemove: () => {
+          setSalesStatus('');
+          navigateWithFilters({ salesStatus: undefined });
+        }
+      });
+    }
+    selectedOptions.forEach((opt) => {
+      const found = OPTION_PICKER_ITEMS.find((o) => o.code === opt);
+      chips.push({
+        key: `opt:${opt}`,
+        label: found?.name || opt,
+        onRemove: () => {
+          const next = selectedOptions.filter((x) => x !== opt);
+          setSelectedOptions(next);
+          navigateWithFilters({ options: next.length > 0 ? next : undefined });
+        }
+      });
+    });
+    selectedLanguages.forEach((lang) => {
+      const found = LANGUAGE_OPTIONS.find((o) => o.code === lang);
+      chips.push({
+        key: `lang:${lang}`,
+        label: found?.label || lang,
+        onRemove: () => {
+          const next = selectedLanguages.filter((x) => x !== lang);
+          setSelectedLanguages(next);
+          navigateWithFilters({ languages: next.length > 0 ? next : undefined });
+        }
+      });
+    });
+    if (cnOnly) {
+      chips.push({
+        key: 'cn',
+        label: '仅看中文',
+        onRemove: () => {
+          setCnOnly(false);
+          navigateWithFilters({ cnOnly: false });
+        }
+      });
+    }
+    return chips;
+  }, [
+    route,
+    searchInput,
+    scope,
+    workTypes,
+    genres,
+    genreNameMap,
+    discountRate,
+    isSale,
+    discountEndSoon,
+    priceBand,
+    priceMin,
+    priceMax,
+    workCategories,
+    ageCategories,
+    excludeAi,
+    excludePartialAi,
+    aiFilter,
+    releaseTerm,
+    salesStatus,
+    selectedOptions,
+    selectedLanguages,
+    cnOnly
+  ]);
+
   const handleLoadMore = async () => {
-    if (loadingMore || route.kind === 'top' || route.kind === 'work' || route.kind === 'circle') return;
+    if (
+      loadingMore ||
+      route.kind === 'top' ||
+      route.kind === 'work' ||
+      route.kind === 'circle' ||
+      route.kind === 'campaign'
+    ) {
+      return;
+    }
     const nextPage = page + 1;
     setLoadingMore(true);
     try {
@@ -689,11 +1453,17 @@ export default function StoreView({
           ? await window.dlsiteApi.fetchStoreFeed(site, route.mode, undefined, {
               ...route.filters,
               floor: activeFloor,
+              excludeAi: aiDisplayMode !== 'all',
+              excludePartialAi: aiDisplayMode === 'exclude_partial_ai',
+              aiFilter: aiDisplayMode !== 'all' ? 'exclude_ai' : 'all',
               page: nextPage
             })
           : await window.dlsiteApi.fetchStoreFeed(site, 'search', route.query, {
               ...route.filters,
               floor: activeFloor,
+              excludeAi: aiDisplayMode !== 'all',
+              excludePartialAi: aiDisplayMode === 'exclude_partial_ai',
+              aiFilter: aiDisplayMode !== 'all' ? 'exclude_ai' : 'all',
               page: nextPage
             });
 
@@ -923,162 +1693,693 @@ export default function StoreView({
     <div className="dl-store-shell">
       {/* DLsite-style Search Bar + Dual-Tab Top Bar */}
       <div className="dl-store-topbar">
-        {/* Search Row with Scope Select + Advanced Filter ("指定条件") */}
+        {/* Search Row: centered search box + "指定条件", 3 circular icon buttons on far right */}
         <div className="dl-store-search-row">
-          <form className="dl-store-search-box" onSubmit={handleSearchSubmit}>
-            <select
-              className="dl-scope-select"
-              value={scope}
-              onChange={(e) => setScope(e.target.value as StoreSearchScope)}
-              title="搜索范围"
-            >
-              {SCOPE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <input
-              className="dl-store-search-input"
-              placeholder="关键词搜索 分类（可输入中文）、作品名、社团名等"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-            />
-            <button type="submit" className="dl-store-search-btn" title="搜索">
-              <Search size={15} />
-            </button>
-          </form>
-
-          <button
-            type="button"
-            className={`dl-filter-toggle-btn ${filterPanelOpen || activeFilterCount > 0 ? 'active' : ''}`}
-            onClick={() => setFilterPanelOpen((v) => !v)}
-          >
-            <SlidersHorizontal size={13} />
-            <span>指定条件</span>
-            {activeFilterCount > 0 && <span className="dl-filter-count">{activeFilterCount}</span>}
-          </button>
-
-          {/* Right-side Quick Switchers: Google Translate + Locale + R18 */}
-          <div className="dl-search-right-controls">
-            <button
-              type="button"
-              className={`dl-quick-pill ${autoTranslate ? 'active-blue' : ''}`}
-              onClick={toggleAutoTranslate}
-              title="开启后打开作品详情自动调用内置谷歌翻译"
-            >
-              <Languages size={13} />
-              <span>谷歌翻译 {autoTranslate ? '开' : '关'}</span>
-            </button>
-
-            <div className="dl-locale-pill" title="切换显示语言与地区">
-              <Globe size={13} />
+          <div className="dl-search-left-spacer" aria-hidden="true" />
+          <div className="dl-search-center-group">
+            <form className="dl-store-search-box" onSubmit={handleSearchSubmit}>
               <select
-                className="dl-locale-select"
-                value={locale}
-                onChange={(e) => onChangeLocale?.(e.target.value as AppLocale)}
+                className="dl-scope-select"
+                value={scope}
+                onChange={(e) => setScope(e.target.value as StoreSearchScope)}
+                title="搜索范围"
               >
-                {(Object.keys(LOCALE_LABELS) as AppLocale[]).map((loc) => (
-                  <option key={loc} value={loc}>
-                    {LOCALE_LABELS[loc]}
+                {SCOPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
                   </option>
                 ))}
               </select>
+              <input
+                className="dl-store-search-input"
+                placeholder="关键词搜索 分类（可输入中文）、作品名、社团名等"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+              />
+              <button type="submit" className="dl-store-search-btn" title="搜索">
+                <Search size={15} />
+              </button>
+            </form>
+
+            <button
+              type="button"
+              className={`dl-filter-toggle-btn ${filterPanelOpen || activeFilterCount > 0 ? 'active' : ''}`}
+              onClick={() => setFilterPanelOpen((v) => !v)}
+            >
+              <SlidersHorizontal size={13} />
+              <span>指定条件</span>
+              {activeFilterCount > 0 && <span className="dl-filter-count">{activeFilterCount}</span>}
+            </button>
+          </div>
+
+          {/* Right-side Circular Icon Buttons: Hide Owned / Translate / Locale / AI / R18 */}
+          <div className="dl-search-right-controls">
+            <button
+              type="button"
+              className={`dl-icon-circle-btn ${hideOwned ? 'active-blue' : ''}`}
+              onClick={toggleHideOwned}
+              title={
+                hideOwned
+                  ? '已购买作品：已隐藏（点击显示全部作品）'
+                  : '已购买作品：显示中（点击隐藏已购买作品）'
+              }
+              aria-label="切换显示或隐藏已购买作品"
+            >
+              {hideOwned ? <EyeOff size={15} /> : <Eye size={15} />}
+            </button>
+
+            <button
+              type="button"
+              className={`dl-icon-circle-btn ${autoTranslate ? 'active-blue' : ''}`}
+              onClick={toggleAutoTranslate}
+              title={`内置谷歌翻译：${autoTranslate ? '已开启' : '已关闭'}（点击切换）`}
+              aria-label="切换谷歌自动翻译"
+            >
+              <Languages size={15} />
+            </button>
+
+            <div className="dl-locale-circle-wrap" ref={localeMenuRef}>
+              <button
+                type="button"
+                className={`dl-icon-circle-btn ${localeMenuOpen ? 'active-blue' : ''}`}
+                onClick={() => setLocaleMenuOpen((v) => !v)}
+                title={`语言与地区：${LOCALE_LABELS[locale]}`}
+                aria-label="切换显示语言与地区"
+              >
+                <Globe size={15} />
+              </button>
+              {localeMenuOpen && (
+                <div className="dl-locale-popover">
+                  {(Object.keys(LOCALE_LABELS) as AppLocale[]).map((loc) => (
+                    <button
+                      key={loc}
+                      type="button"
+                      className={`dl-locale-option ${locale === loc ? 'active' : ''}`}
+                      onClick={() => {
+                        onChangeLocale?.(loc);
+                        setLocaleMenuOpen(false);
+                      }}
+                    >
+                      <span>{LOCALE_LABELS[loc]}</span>
+                      {locale === loc && <Check size={13} />}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <button
               type="button"
-              className={`dl-quick-pill ${r18Enabled ? 'active-r18' : 'active-safe'}`}
+              className={`dl-icon-circle-btn dl-icon-ai-btn ${
+                aiDisplayMode === 'exclude_ai'
+                  ? 'active-ai-no'
+                  : aiDisplayMode === 'exclude_partial_ai'
+                    ? 'active-ai-nopart'
+                    : ''
+              }`}
+              onClick={cycleGlobalAiMode}
+              title={
+                aiDisplayMode === 'all'
+                  ? '全局 AI 筛选：显示 AI 作品（点击切换为排除 AI 生成作品）'
+                  : aiDisplayMode === 'exclude_ai'
+                    ? '全局 AI 筛选：排除 AI 生成作品（点击切换为排除 AI 及部分使用 AI）'
+                    : '全局 AI 筛选：排除 AI 及部分使用 AI（点击切换为显示 AI 作品）'
+              }
+              aria-label="全局切换 AI 作品显示模式"
+            >
+              <span>AI</span>
+            </button>
+
+            <button
+              type="button"
+              className={`dl-icon-circle-btn dl-icon-r18-btn ${r18Enabled ? 'active-r18' : 'active-safe'}`}
               onClick={() => onToggleR18?.(!r18Enabled)}
               title={r18Enabled ? '当前为 R18 分区，点击切换为全年龄' : '当前为全年龄分区，点击开启 R18'}
+              aria-label="切换 R18 或全年龄分区"
             >
-              <span>{r18Enabled ? 'R18 已开启' : '全年龄'}</span>
+              <span>{r18Enabled ? '18' : '全'}</span>
             </button>
           </div>
         </div>
 
-        {/* Expandable "指定条件" Filter Panel */}
+        {/* DLsite /home/fs "指定条件" Modal Popup */}
         {filterPanelOpen && (
-          <div className="dl-filter-panel">
-            <div className="dl-filter-group">
-              <label>排序方式</label>
-              <select
-                className="dl-filter-select"
-                value={order}
-                onChange={(e) => setOrder(e.target.value as StoreSortOrder)}
-              >
-                {ORDER_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+          <div className="dl-spec-overlay" onClick={() => setFilterPanelOpen(false)}>
+            <div
+              className="dl-spec-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="指定条件"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="dl-spec-header">
+                <div className="dl-spec-header-title">
+                  <span className="dl-spec-header-badge">▶</span>
+                  <span>指定条件</span>
+                </div>
+                <button
+                  type="button"
+                  className="dl-spec-close-btn"
+                  onClick={() => setFilterPanelOpen(false)}
+                  title="关闭 (Esc)"
+                >
+                  <X size={16} />
+                </button>
+              </div>
 
-            <div className="dl-filter-group">
-              <label>AI 作品</label>
-              <select
-                className="dl-filter-select"
-                value={aiFilter}
-                onChange={(e) => setAiFilter(e.target.value as StoreAiFilter)}
-              >
-                <option value="all">全部作品</option>
-                <option value="exclude_ai">排除 AI 生成</option>
-                <option value="only_ai">仅看 AI 生成</option>
-              </select>
-            </div>
+              <div className="dl-spec-body">
+                <div className="dl-spec-table">
+                  {/* 1. 关键词 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">关键词</div>
+                    <div className="dl-spec-content">
+                      <div className="dl-spec-keyword-wrap">
+                        <input
+                          type="text"
+                          className="dl-spec-input"
+                          placeholder="作品名, 社团名, 创作者名"
+                          value={searchInput}
+                          onChange={(e) => setSearchInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleSearchSubmit(e);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="dl-spec-help-link"
+                          onClick={() => setKeywordHelpOpen((v) => !v)}
+                        >
+                          ? 关于搜索关键词
+                        </button>
+                      </div>
+                      {keywordHelpOpen && (
+                        <div className="dl-spec-help-tip">
+                          多个关键词用空格分隔（AND 检索）；支持输入中文分类、日文作品名、社团名、声优或创作者名。
+                        </div>
+                      )}
+                    </div>
+                  </div>
 
-            <div className="dl-filter-group">
-              <label>价格区间 (日元)</label>
-              <div className="dl-price-range">
-                <input
-                  type="number"
-                  min={0}
-                  placeholder="最低"
-                  value={priceMin}
-                  onChange={(e) => setPriceMin(e.target.value)}
-                />
-                <span>~</span>
-                <input
-                  type="number"
-                  min={0}
-                  placeholder="最高"
-                  value={priceMax}
-                  onChange={(e) => setPriceMax(e.target.value)}
-                />
+                  {/* 2. 作品形式 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">作品形式</div>
+                    <div className="dl-spec-content">
+                      <div className="dl-spec-inline-selected">
+                        <button
+                          type="button"
+                          className="dl-spec-add-btn"
+                          onClick={() => setWorkTypePickerOpen((v) => !v)}
+                        >
+                          <Plus size={13} />
+                          <span>选择作品形式</span>
+                        </button>
+                        {workTypes.map((code) => (
+                          <button
+                            key={code}
+                            type="button"
+                            className="dl-spec-selected-chip"
+                            onClick={() => toggleWorkType(code)}
+                            title="点击移除"
+                          >
+                            {code} <X size={11} />
+                          </button>
+                        ))}
+                        {workTypes.length > 0 && (
+                          <button
+                            type="button"
+                            className="dl-spec-clear-link"
+                            onClick={() => setWorkTypes([])}
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      {workTypePickerOpen && (
+                        <div className="dl-wt-groups">
+                          {WORK_TYPE_PICKER_GROUPS.map((grp) => {
+                            const codes = grp.items.map((i) => i.code);
+                            const selectedInGroup = codes.filter((c) => workTypes.includes(c)).length;
+                            const allChecked = selectedInGroup === codes.length && codes.length > 0;
+                            const someChecked = selectedInGroup > 0 && !allChecked;
+                            return (
+                              <div key={grp.label} className="dl-wt-group-card">
+                                <label className="dl-wt-group-header">
+                                  <input
+                                    type="checkbox"
+                                    checked={allChecked}
+                                    ref={(el) => {
+                                      if (el) el.indeterminate = someChecked;
+                                    }}
+                                    onChange={() => toggleWorkTypeGroup(codes)}
+                                  />
+                                  <span>{grp.label}</span>
+                                </label>
+                                <div className="dl-wt-group-grid">
+                                  {grp.items.map((item) => {
+                                    const active = workTypes.includes(item.code);
+                                    return (
+                                      <label key={item.code} className="dl-wt-item">
+                                        <input
+                                          type="checkbox"
+                                          checked={active}
+                                          onChange={() => toggleWorkType(item.code)}
+                                        />
+                                        <span>{item.name}</span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 3. 分类 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">分类</div>
+                    <div className="dl-spec-content">
+                      <div className="dl-spec-inline-selected">
+                        <button
+                          type="button"
+                          className="dl-spec-add-btn"
+                          onClick={openGenrePickerModal}
+                        >
+                          <Plus size={13} />
+                          <span>选择分类</span>
+                        </button>
+                        {genres.map((g) => (
+                          <button
+                            key={g}
+                            type="button"
+                            className="dl-spec-selected-chip"
+                            onClick={() => toggleGenre(g)}
+                            title="点击移除"
+                          >
+                            {genreNameMap.get(g) || g} <X size={11} />
+                          </button>
+                        ))}
+                        {genres.length > 0 && (
+                          <button
+                            type="button"
+                            className="dl-spec-clear-link"
+                            onClick={() => setGenres([])}
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 4. 折扣条件 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">折扣条件</div>
+                    <div className="dl-spec-content dl-spec-stack">
+                      <div className="dl-spec-radio-group">
+                        {DISCOUNT_OPTIONS.map((opt) => (
+                          <label key={opt.value} className="dl-spec-radio-label">
+                            <input
+                              type="radio"
+                              name="dl-spec-discount"
+                              checked={discountRate === opt.value}
+                              onChange={() => {
+                                setDiscountRate(opt.value);
+                                setIsSale(opt.value !== 'none');
+                              }}
+                            />
+                            <span>{opt.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="dl-spec-subdivider">
+                        <label className="dl-check-label">
+                          <input
+                            type="checkbox"
+                            checked={discountEndSoon}
+                            onChange={(e) => setDiscountEndSoon(e.target.checked)}
+                          />
+                          <span>24小时以内打折结束</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 5. 价格带 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">价格带</div>
+                    <div className="dl-spec-content dl-spec-inline-row">
+                      <select
+                        className="dl-filter-select dl-spec-select"
+                        value={priceBand}
+                        onChange={(e) => {
+                          const val = e.target.value as StorePriceBand;
+                          setPriceBand(val);
+                          if (val) {
+                            setPriceMin('');
+                            setPriceMax('');
+                          }
+                        }}
+                      >
+                        {PRICE_BAND_OPTIONS.map((opt) => (
+                          <option key={opt.value || 'none'} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {!priceBand && (
+                        <div className="dl-price-range">
+                          <input
+                            type="number"
+                            min={0}
+                            placeholder="最低日元"
+                            value={priceMin}
+                            onChange={(e) => setPriceMin(e.target.value)}
+                          />
+                          <span>~</span>
+                          <input
+                            type="number"
+                            min={0}
+                            placeholder="最高日元"
+                            value={priceMax}
+                            onChange={(e) => setPriceMax(e.target.value)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 6. 对象作品 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">对象作品</div>
+                    <div className="dl-spec-content dl-spec-check-group">
+                      {WORK_CATEGORY_OPTIONS.map((opt) => (
+                        <label key={opt.value} className="dl-check-label">
+                          <input
+                            type="checkbox"
+                            checked={workCategories.includes(opt.value)}
+                            onChange={() => toggleWorkCategory(opt.value)}
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 7. 年龄指定 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">年龄指定</div>
+                    <div className="dl-spec-content dl-spec-check-group">
+                      {AGE_CATEGORY_OPTIONS.map((opt) => (
+                        <label key={opt.value} className="dl-check-label">
+                          <input
+                            type="checkbox"
+                            checked={ageCategories.includes(opt.value)}
+                            onChange={() => toggleAgeCategory(opt.value)}
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 8. 发售日期 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">发售日期</div>
+                    <div className="dl-spec-content">
+                      <select
+                        className="dl-filter-select dl-spec-select"
+                        value={releaseTerm}
+                        onChange={(e) => setReleaseTerm(e.target.value as StoreReleaseTerm)}
+                      >
+                        {RELEASE_TERM_OPTIONS.map((opt) => (
+                          <option key={opt.value || 'none'} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* 10. 销售状态 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">销售状态</div>
+                    <div className="dl-spec-content">
+                      <select
+                        className="dl-filter-select dl-spec-select"
+                        value={salesStatus}
+                        onChange={(e) => setSalesStatus(e.target.value as StoreSalesStatus)}
+                      >
+                        {SALES_STATUS_OPTIONS.map((opt) => (
+                          <option key={opt.value || 'none'} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* 11. 选项 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">选项</div>
+                    <div className="dl-spec-content">
+                      <div className="dl-spec-inline-selected">
+                        <button
+                          type="button"
+                          className="dl-spec-add-btn"
+                          onClick={() => setOptionPickerOpen((v) => !v)}
+                        >
+                          <Plus size={13} />
+                          <span>选择选项</span>
+                        </button>
+                        {selectedOptions.map((code) => {
+                          const found = OPTION_PICKER_ITEMS.find((i) => i.code === code);
+                          return (
+                            <button
+                              key={code}
+                              type="button"
+                              className="dl-spec-selected-chip"
+                              onClick={() => toggleOptionCode(code)}
+                              title="点击移除"
+                            >
+                              {found?.name || code} <X size={11} />
+                            </button>
+                          );
+                        })}
+                        {selectedOptions.length > 0 && (
+                          <button
+                            type="button"
+                            className="dl-spec-clear-link"
+                            onClick={() => setSelectedOptions([])}
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      {optionPickerOpen && (
+                        <div className="dl-spec-picker">
+                          <div className="dl-spec-chip-grid">
+                            {OPTION_PICKER_ITEMS.map((item) => {
+                              const active = selectedOptions.includes(item.code);
+                              return (
+                                <button
+                                  key={item.code}
+                                  type="button"
+                                  className={`dl-spec-chip ${active ? 'active' : ''}`}
+                                  onClick={() => toggleOptionCode(item.code)}
+                                >
+                                  {item.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 12. 支持的语言 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">支持的语言</div>
+                    <div className="dl-spec-content dl-spec-check-group">
+                      {LANGUAGE_OPTIONS.map((lang) => (
+                        <label key={lang.code} className="dl-check-label">
+                          <input
+                            type="checkbox"
+                            checked={selectedLanguages.includes(lang.code)}
+                            onChange={() => toggleLanguageCode(lang.code)}
+                          />
+                          <span>{lang.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 13. 显示顺序 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">显示顺序</div>
+                    <div className="dl-spec-content">
+                      <select
+                        className="dl-filter-select dl-spec-select"
+                        value={order}
+                        onChange={(e) => setOrder(e.target.value as StoreSortOrder)}
+                      >
+                        {ORDER_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* 14. 显示件数 */}
+                  <div className="dl-spec-row">
+                    <div className="dl-spec-label">显示件数</div>
+                    <div className="dl-spec-content">
+                      <select
+                        className="dl-filter-select dl-spec-select"
+                        value={perPage}
+                        onChange={(e) => setPerPage(Number(e.target.value) as 30 | 50 | 100)}
+                      >
+                        {PER_PAGE_OPTIONS.map((n) => (
+                          <option key={n} value={n}>
+                            {n}件
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="dl-spec-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleResetFilters}
+                >
+                  重置
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => handleSearchSubmit()}
+                >
+                  以此条件搜索
+                </button>
               </div>
             </div>
+          </div>
+        )}
 
-            <div className="dl-filter-checks">
-              <label className="dl-check-label">
-                <input
-                  type="checkbox"
-                  checked={isSale}
-                  onChange={(e) => setIsSale(e.target.checked)}
-                />
-                <span>仅看特惠打折</span>
-              </label>
-              <label className="dl-check-label">
-                <input
-                  type="checkbox"
-                  checked={cnOnly}
-                  onChange={(e) => setCnOnly(e.target.checked)}
-                />
-                <span>仅看中文作品</span>
-              </label>
-            </div>
-
-            <div className="dl-filter-actions">
-              <button type="button" className="btn btn-secondary btn-sm" onClick={handleResetFilters}>
-                重置
-              </button>
+        {/* DLsite-style Full Genre Picker Modal ("选择分类") */}
+        {genrePickerOpen && (
+          <div className="dl-genre-overlay" onClick={() => setGenrePickerOpen(false)}>
+            <div
+              className="dl-genre-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="选择分类"
+              onClick={(e) => e.stopPropagation()}
+            >
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => handleSearchSubmit()}
+                className="dl-genre-close-btn"
+                onClick={() => setGenrePickerOpen(false)}
+                title="关闭 (Esc)"
               >
-                应用筛选
+                <X size={20} />
               </button>
+
+              <div className="dl-genre-head">
+                <div className="dl-genre-title">
+                  选择分类
+                  {draftGenres.length > 0 && (
+                    <span className="dl-genre-count">已选 {draftGenres.length}</span>
+                  )}
+                </div>
+                <div className="dl-genre-search-wrap">
+                  <Search size={15} className="dl-genre-search-icon" />
+                  <input
+                    type="text"
+                    className="dl-genre-search-input"
+                    placeholder="请问您在找什么分类？"
+                    value={genreSearch}
+                    onChange={(e) => setGenreSearch(e.target.value)}
+                    autoFocus
+                  />
+                  {genreSearch && (
+                    <button
+                      type="button"
+                      className="dl-genre-search-clear"
+                      onClick={() => setGenreSearch('')}
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="dl-genre-body">
+                {genreLoading ? (
+                  <div className="dl-genre-loading">
+                    <Loader2 size={20} className="spin" />
+                    <span>正在从 DLsite 加载完整分类列表...</span>
+                  </div>
+                ) : filteredGenreGroups.length === 0 ? (
+                  <div className="dl-genre-empty">
+                    {genreSearch.trim()
+                      ? `未找到匹配「${genreSearch.trim()}」的分类`
+                      : '暂无分类数据，请稍后重试'}
+                  </div>
+                ) : (
+                  <div className="dl-genre-groups-box">
+                    {filteredGenreGroups.map((grp) => (
+                      <section key={grp.title} className="dl-genre-group">
+                        <h3 className="dl-genre-group-title">{grp.title}</h3>
+                        <div className="dl-genre-grid">
+                          {grp.items.map((item) => {
+                            const checked = draftGenres.includes(item.id);
+                            return (
+                              <label key={item.id} className="dl-genre-item">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleDraftGenre(item.id)}
+                                />
+                                <span className="dl-genre-item-name">{item.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="dl-genre-footer">
+                <button
+                  type="button"
+                  className="dl-genre-btn-reset"
+                  onClick={() => setDraftGenres([])}
+                >
+                  重置
+                </button>
+                <button
+                  type="button"
+                  className="dl-genre-btn-apply"
+                  onClick={() => {
+                    setGenres(draftGenres);
+                    setGenrePickerOpen(false);
+                  }}
+                >
+                  指定
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -1122,54 +2423,195 @@ export default function StoreView({
         </nav>
       </div>
 
-      {/* Main 2-column body (clean left sidebar without hardcoded tags + right content) */}
+      {/* Main body: show left filter sidebar only on search/filter result pages */}
       <div className="dl-store-layout">
+        {route.kind === 'search' && (
         <aside className="dl-store-sidebar">
+          <div className="dl-side-filter-header">筛选</div>
+
+          {/* Active Filters */}
           <div className="dl-side-box">
-            <div className="dl-side-title">分类浏览</div>
-            <div className="dl-side-links">
-              {currentSubTabs.filter((t) => t.key !== 'top').map((tab) => (
+            <div className="dl-side-title-row">
+              <div className="dl-side-title">已筛选条件</div>
+              {activeFilterChips.length > 0 && (
                 <button
-                  key={tab.key}
-                  className={`dl-side-link ${activeSubKey === tab.key ? 'active' : ''}`}
-                  onClick={() =>
-                    onNavigate({
-                      kind: 'category',
-                      floor: activeFloor,
-                      mode: tab.key as Exclude<StoreFeedMode, 'search'>,
-                      label: tab.label
-                    })
-                  }
+                  type="button"
+                  className="dl-side-clear-btn"
+                  onClick={() => {
+                    handleResetFilters();
+                    setSearchInput('');
+                    onNavigate({ kind: 'top', floor: activeFloor });
+                  }}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    {tab.icon}
-                    {tab.label}
-                  </span>
-                  <ChevronRight size={12} />
+                  清空
                 </button>
-              ))}
-              <button
-                className={`dl-side-link ${activeSubKey === 'sale' ? 'active' : ''}`}
-                onClick={() =>
-                  onNavigate({
-                    kind: 'category',
-                    floor: activeFloor,
-                    mode: 'sale',
-                    label: '特惠折扣'
-                  })
-                }
+              )}
+            </div>
+            <form
+              className="dl-side-keyword-form"
+              onSubmit={handleSearchSubmit}
+            >
+              <input
+                type="text"
+                className="dl-side-keyword-input"
+                placeholder="编辑关键词..."
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+              />
+              <button type="submit" className="dl-side-keyword-btn" title="按关键词筛选">
+                <Search size={13} />
+              </button>
+            </form>
+            {activeFilterChips.length === 0 ? (
+              <div className="dl-side-empty">暂未设置筛选条件</div>
+            ) : (
+              <div className="dl-side-active-chips">
+                {activeFilterChips.map((chip) => (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    className="dl-side-active-chip"
+                    onClick={chip.onRemove}
+                    title="点击移除该条件"
+                  >
+                    <span className="dl-side-active-chip-text">{chip.label}</span>
+                    <X size={11} />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Quick Continue Filtering */}
+          <div className="dl-side-box">
+            <div className="dl-side-title">继续筛选</div>
+
+            <div className="dl-side-field">
+              <label className="dl-side-field-label">折扣</label>
+              <select
+                className="dl-side-select"
+                value={discountRate}
+                onChange={(e) => {
+                  const val = e.target.value as StoreDiscountFilter;
+                  setDiscountRate(val);
+                  setIsSale(val !== 'none' || discountEndSoon);
+                  navigateWithFilters({
+                    discountRate: val,
+                    isSale: val !== 'none' || discountEndSoon
+                  });
+                }}
               >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <Tag size={13} />
-                  特惠折扣
-                </span>
-                <ChevronRight size={12} />
+                {DISCOUNT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="dl-side-field">
+              <label className="dl-side-field-label">价格带</label>
+              <select
+                className="dl-side-select"
+                value={priceBand}
+                onChange={(e) => {
+                  const val = e.target.value as StorePriceBand;
+                  setPriceBand(val);
+                  if (val) {
+                    setPriceMin('');
+                    setPriceMax('');
+                  }
+                  navigateWithFilters({
+                    priceBand: val,
+                    priceMin: undefined,
+                    priceMax: undefined
+                  });
+                }}
+              >
+                {PRICE_BAND_OPTIONS.map((opt) => (
+                  <option key={opt.value || 'none'} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="dl-side-field">
+              <label className="dl-side-field-label">发售日期</label>
+              <select
+                className="dl-side-select"
+                value={releaseTerm}
+                onChange={(e) => {
+                  const val = e.target.value as StoreReleaseTerm;
+                  setReleaseTerm(val);
+                  navigateWithFilters({ releaseTerm: val || undefined });
+                }}
+              >
+                {RELEASE_TERM_OPTIONS.map((opt) => (
+                  <option key={opt.value || 'none'} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="dl-side-field">
+              <label className="dl-side-field-label">销售状态</label>
+              <select
+                className="dl-side-select"
+                value={salesStatus}
+                onChange={(e) => {
+                  const val = e.target.value as StoreSalesStatus;
+                  setSalesStatus(val);
+                  navigateWithFilters({ salesStatus: val || undefined });
+                }}
+              >
+                {SALES_STATUS_OPTIONS.map((opt) => (
+                  <option key={opt.value || 'none'} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="dl-side-checks">
+              <label className="dl-check-label dl-side-check">
+                <input
+                  type="checkbox"
+                  checked={cnOnly}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setCnOnly(checked);
+                    navigateWithFilters({ cnOnly: checked });
+                  }}
+                />
+                <span>仅看中文作品</span>
+              </label>
+            </div>
+
+            <div className="dl-side-action-btns">
+              <button
+                type="button"
+                className="dl-side-action-btn"
+                onClick={openGenrePickerModal}
+              >
+                <Plus size={13} />
+                <span>选择分类</span>
+              </button>
+              <button
+                type="button"
+                className="dl-side-action-btn primary"
+                onClick={() => setFilterPanelOpen(true)}
+              >
+                <SlidersHorizontal size={12} />
+                <span>更多指定条件</span>
               </button>
             </div>
           </div>
         </aside>
+        )}
 
-        <div className="dl-store-main">
+        <div className="dl-store-main" ref={mainRef}>
           {loading ? (
             <div className="dl-store-loading">
               <Loader2 size={22} className="spin" />
@@ -1316,20 +2758,52 @@ export default function StoreView({
                           />
                           {wishedIds.has(route.work.workId.toUpperCase()) ? '已收藏' : '收藏'}
                         </button>
-                        <button
-                          className="btn btn-primary"
-                          disabled={addingId === route.work.workId}
-                          onClick={() => void handleAdd(route.work.workId)}
-                        >
-                          {addingId === route.work.workId ? (
-                            <Loader2 size={15} className="spin" />
-                          ) : (
-                            <Plus size={15} />
-                          )}
-                          加入我的库
-                        </button>
                       </>
                     )}
+
+                    {workDetail?.trialUrl && (() => {
+                      const cleanId = workDetail.workId.toUpperCase();
+                      const hasInstalledTrial = Boolean(installedTrialWorkIds?.has(cleanId));
+                      if (hasInstalledTrial) {
+                        return (
+                          <button
+                            type="button"
+                            className="btn btn-secondary trial-installed-btn"
+                            onClick={() => onOpenInLibrary(`TRIAL_${cleanId}`)}
+                          >
+                            <FolderOpen size={14} />
+                            打开体验版
+                          </button>
+                        );
+                      }
+                      return (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={async () => {
+                            try {
+                              const res = await window.dlsiteApi.downloadTrialWork({
+                                workId: workDetail.workId,
+                                title: workDetail.title,
+                                circleName: workDetail.circleName,
+                                workType: route.kind === 'work' ? route.work.workType : 'game',
+                                coverUrl: workDetail.coverUrl,
+                                productUrl: workDetail.productUrl,
+                                trialUrl: workDetail.trialUrl!
+                              });
+                              onNotify?.(res.message);
+                            } catch (err) {
+                              onNotify?.(
+                                `下载体验版失败：${err instanceof Error ? err.message : String(err)}`
+                              );
+                            }
+                          }}
+                        >
+                          <Download size={14} />
+                          下载体验版{workDetail.trialSize ? ` (${workDetail.trialSize})` : ''}
+                        </button>
+                      );
+                    })()}
 
                     <button
                       type="button"
@@ -1355,13 +2829,6 @@ export default function StoreView({
                         : showTranslated
                           ? '显示原文'
                           : '谷歌翻译简介'}
-                    </button>
-
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => window.dlsiteApi.openExternal(route.work.productUrl)}
-                    >
-                      <ExternalLink size={14} /> 在浏览器中打开
                     </button>
                   </div>
 
@@ -1617,20 +3084,51 @@ export default function StoreView({
                   )}
 
                   {/* Trial Download Card */}
-                  {workDetail?.trialUrl && (
-                    <div className="dl-spec-card">
-                      <div className="dl-spec-card-title">免费体验版</div>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        style={{ width: '100%', justifyContent: 'center' }}
-                        onClick={() => window.dlsiteApi.openExternal(workDetail.trialUrl!)}
-                      >
-                        <Download size={14} />
-                        下载体验版{workDetail.trialSize ? ` (${workDetail.trialSize})` : ''}
-                      </button>
-                    </div>
-                  )}
+                  {workDetail?.trialUrl && (() => {
+                    const cleanId = workDetail.workId.toUpperCase();
+                    const hasInstalledTrial = Boolean(installedTrialWorkIds?.has(cleanId));
+                    return (
+                      <div className="dl-spec-card">
+                        <div className="dl-spec-card-title">免费体验版</div>
+                        {hasInstalledTrial ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary trial-installed-btn"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={() => onOpenInLibrary(`TRIAL_${cleanId}`)}
+                          >
+                            <FolderOpen size={14} />
+                            打开体验版
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={async () => {
+                              try {
+                                const res = await window.dlsiteApi.downloadTrialWork({
+                                  workId: workDetail.workId,
+                                  title: workDetail.title,
+                                  circleName: workDetail.circleName,
+                                  workType: route.kind === 'work' ? route.work.workType : 'game',
+                                  coverUrl: workDetail.coverUrl,
+                                  productUrl: workDetail.productUrl,
+                                  trialUrl: workDetail.trialUrl!
+                                });
+                                onNotify?.(res.message);
+                              } catch (err) {
+                                onNotify?.(`下载体验版失败：${err instanceof Error ? err.message : String(err)}`);
+                              }
+                            }}
+                          >
+                            <Download size={14} />
+                            下载体验版到库{workDetail.trialSize ? ` (${workDetail.trialSize})` : ''}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </aside>
               </div>
 
@@ -1733,7 +3231,7 @@ export default function StoreView({
                     </button>
                   </div>
                   <div className="dl-grid dl-grid-compact">
-                    {workDetail.circleWorks.slice(0, 8).map((cw) => renderCard(cw))}
+                    {filterVisibleWorks(workDetail.circleWorks).slice(0, 8).map((cw) => renderCard(cw))}
                   </div>
                 </section>
               )}
@@ -1745,7 +3243,7 @@ export default function StoreView({
                     <h2 className="dl-detail-block-title">购买了该作品的用户也购买了这些作品</h2>
                   </div>
                   <div className="dl-grid dl-grid-compact">
-                    {workDetail.alsoBoughtWorks.slice(0, 8).map((ab) => renderCard(ab))}
+                    {filterVisibleWorks(workDetail.alsoBoughtWorks).slice(0, 8).map((ab) => renderCard(ab))}
                   </div>
                 </section>
               )}
@@ -1878,10 +3376,10 @@ export default function StoreView({
                 </div>
               </div>
 
-              {circleProfile && circleProfile.works.length > 0 ? (
+              {circleProfile && filterVisibleWorks(circleProfile.works).length > 0 ? (
                 <>
                   <div className="dl-grid">
-                    {circleProfile.works.map((w) => renderCard(w))}
+                    {filterVisibleWorks(circleProfile.works).map((w) => renderCard(w))}
                   </div>
                   {circleHasMore && (
                     <div className="dl-load-more-wrap">
@@ -1906,32 +3404,197 @@ export default function StoreView({
                 <div className="dl-store-empty">该筛选条件下暂无社团作品</div>
               )}
             </div>
+          ) : route.kind === 'campaign' ? (
+            /* Live DLsite Campaign Sale Page */
+            <div className="dl-campaign-page">
+              <div className="dl-campaign-breadcrumb">
+                <button
+                  type="button"
+                  className="dl-campaign-crumb-link"
+                  onClick={() => onNavigate({ kind: 'top', floor: 'doujin' })}
+                >
+                  同人
+                </button>
+                <ChevronRight size={13} />
+                <span>{campaignData?.campaign.title || route.campaign?.title || '促销活动'}</span>
+              </div>
+
+              {(campaignData?.campaign || route.campaign) && (
+                <div
+                  className="dl-campaign-hero-card"
+                  style={{
+                    backgroundColor:
+                      (campaignData?.campaign || route.campaign)?.bgColor || '#4d0a35'
+                  }}
+                >
+                  {((campaignData?.campaign || route.campaign)?.heroImageUrl ||
+                    (campaignData?.campaign || route.campaign)?.bannerImageUrl) && (
+                    <img
+                      className="dl-campaign-hero-bg"
+                      src={
+                        (campaignData?.campaign || route.campaign)?.heroImageUrl ||
+                        (campaignData?.campaign || route.campaign)?.bannerImageUrl
+                      }
+                      alt={(campaignData?.campaign || route.campaign)?.title || '促销活动'}
+                    />
+                  )}
+                  <div className="dl-campaign-hero-scrim" />
+                  <div className="dl-campaign-hero-content">
+                    {(campaignData?.campaign || route.campaign)?.subcopy && (
+                      <div className="dl-campaign-hero-subcopy">
+                        {(campaignData?.campaign || route.campaign)?.subcopy}
+                      </div>
+                    )}
+                    <h1 className="dl-campaign-hero-title">
+                      {(campaignData?.campaign || route.campaign)?.title}
+                    </h1>
+                    {((campaignData?.campaign || route.campaign)?.periodText ||
+                      (campaignData?.campaign || route.campaign)?.limitText) && (
+                      <div className="dl-campaign-hero-period">
+                        {(campaignData?.campaign || route.campaign)?.periodText ||
+                          (campaignData?.campaign || route.campaign)?.limitText}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {(campaignData?.campaign || route.campaign)?.noticeText && (
+                <div className="dl-campaign-notice">
+                  {(campaignData?.campaign || route.campaign)?.noticeText}
+                </div>
+              )}
+
+              <div className="dl-list-header">
+                <div className="dl-list-title">
+                  <span>对象作品</span>
+                  <span className="dl-list-count">
+                    （已加载 {filterVisibleWorks(campaignData?.works || []).length} 部）
+                  </span>
+                </div>
+                <div className="dl-list-controls">
+                  <select
+                    className="dl-sort-select"
+                    value={campaignOrder}
+                    onChange={(e) => setCampaignOrder(e.target.value as StoreSortOrder)}
+                  >
+                    {ORDER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {campaignData && filterVisibleWorks(campaignData.works).length > 0 ? (
+                <>
+                  <div className="dl-grid">
+                    {filterVisibleWorks(campaignData.works).map((w) => renderCard(w))}
+                  </div>
+                  {campaignData.hasMore && (
+                    <div className="dl-load-more-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={campaignLoadingMore}
+                        onClick={() => void handleLoadMoreCampaign()}
+                      >
+                        {campaignLoadingMore ? (
+                          <>
+                            <Loader2 size={14} className="spin" /> 正在加载更多...
+                          </>
+                        ) : (
+                          '加载更多作品'
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="dl-store-empty">暂无促销活动作品</div>
+              )}
+            </div>
           ) : route.kind === 'top' ? (
             /* Native DLsite TOP Homepage */
             <div className="dl-home-sections">
-              {homeData && homeData.ranking.length > 0 && (
+              {activeFloor === 'doujin' && homeData?.campaign && (
+                <div
+                  className="dl-campaign-steam-banner"
+                  style={{ backgroundColor: homeData.campaign.bgColor || '#4d0a35' }}
+                  onClick={() =>
+                    onNavigate({
+                      kind: 'campaign',
+                      floor: 'doujin',
+                      campaignUrl: homeData.campaign!.url,
+                      campaign: homeData.campaign!
+                    })
+                  }
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onNavigate({
+                        kind: 'campaign',
+                        floor: 'doujin',
+                        campaignUrl: homeData.campaign!.url,
+                        campaign: homeData.campaign!
+                      });
+                    }
+                  }}
+                >
+                  {(homeData.campaign.heroImageUrl || homeData.campaign.bannerImageUrl) && (
+                    <img
+                      className="dl-campaign-steam-bg"
+                      src={homeData.campaign.heroImageUrl || homeData.campaign.bannerImageUrl}
+                      alt={homeData.campaign.title}
+                    />
+                  )}
+                  <div className="dl-campaign-steam-scrim" />
+                  <div className="dl-campaign-steam-content">
+                    <div className="dl-campaign-steam-text">
+                      {homeData.campaign.subcopy && (
+                        <div className="dl-campaign-steam-sub">{homeData.campaign.subcopy}</div>
+                      )}
+                      <div className="dl-campaign-steam-title">{homeData.campaign.title}</div>
+                      {(homeData.campaign.periodText || homeData.campaign.limitText) && (
+                        <div className="dl-campaign-steam-period">
+                          {homeData.campaign.periodText || homeData.campaign.limitText}
+                        </div>
+                      )}
+                    </div>
+                    <span className="dl-campaign-steam-cta">
+                      立即查看活动 <ChevronRight size={15} />
+                    </span>
+                  </div>
+                </div>
+              )}
+              {homeData && filterVisibleWorks(homeData.ranking).length > 0 && (() => {
+                const visibleRanking = filterVisibleWorks(homeData.ranking);
+                return (
                 <>
                   {/* Spotlight Hero (Top 3) */}
                   <div className="dl-spotlight">
                     <div
                       className="dl-spotlight-hero"
                       onClick={() =>
-                        onNavigate({ kind: 'work', floor: activeFloor, work: homeData.ranking[0] })
+                        onNavigate({ kind: 'work', floor: activeFloor, work: visibleRanking[0] })
                       }
                     >
-                      <img src={homeData.ranking[0].coverUrl} alt={homeData.ranking[0].title} />
+                      <img src={visibleRanking[0].coverUrl} alt={visibleRanking[0].title} />
                       <div className="dl-spotlight-overlay">
                         <span className="dl-spotlight-pill">今日热销 TOP 1</span>
-                        <h2>{homeData.ranking[0].title}</h2>
+                        <h2>{visibleRanking[0].title}</h2>
                         <div className="dl-spotlight-meta">
-                          <span>{homeData.ranking[0].circleName}</span>
-                          <span>{formatPrice(homeData.ranking[0], locale).current}</span>
+                          <span>{visibleRanking[0].circleName}</span>
+                          <span>{formatPrice(visibleRanking[0], locale).current}</span>
                         </div>
                       </div>
                     </div>
 
                     <div className="dl-spotlight-side">
-                      {homeData.ranking.slice(1, 3).map((item, idx) => (
+                      {visibleRanking.slice(1, 3).map((item, idx) => (
                         <div
                           key={item.workId}
                           className="dl-spotlight-mini"
@@ -1973,18 +3636,19 @@ export default function StoreView({
                       </button>
                     </div>
                     <div className="dl-grid">
-                      {homeData.ranking.slice(0, 12).map((item, i) => renderCard(item, i))}
+                      {visibleRanking.slice(0, 12).map((item, i) => renderCard(item, i))}
                     </div>
                   </section>
                 </>
-              )}
+                );
+              })()}
 
               {/* Section 2: New Releases */}
-              {homeData && homeData.newest.length > 0 && (
+              {homeData && filterVisibleWorks(homeData.newest).length > 0 && (
                 <section className="dl-section">
                   <div className="dl-section-head">
                     <h3>
-                      <Sparkles size={16} color="#66c0f4" /> 最新发售
+                      <Sparkles size={16} color="#0077cc" /> 最新发售
                     </h3>
                     <button
                       className="dl-section-more"
@@ -2001,17 +3665,17 @@ export default function StoreView({
                     </button>
                   </div>
                   <div className="dl-grid">
-                    {homeData.newest.slice(0, 12).map((item) => renderCard(item))}
+                    {filterVisibleWorks(homeData.newest).slice(0, 12).map((item) => renderCard(item))}
                   </div>
                 </section>
               )}
 
               {/* Section 3: Discount / Sale */}
-              {homeData && homeData.sale.length > 0 && (
+              {homeData && filterVisibleWorks(homeData.sale).length > 0 && (
                 <section className="dl-section">
                   <div className="dl-section-head">
                     <h3>
-                      <Tag size={16} color="#a4d007" /> 特惠折扣
+                      <Tag size={16} color="#5ba32b" /> 特惠折扣
                     </h3>
                     <button
                       className="dl-section-more"
@@ -2028,7 +3692,7 @@ export default function StoreView({
                     </button>
                   </div>
                   <div className="dl-grid">
-                    {homeData.sale.slice(0, 12).map((item) => renderCard(item))}
+                    {filterVisibleWorks(homeData.sale).slice(0, 12).map((item) => renderCard(item))}
                   </div>
                 </section>
               )}
@@ -2052,7 +3716,9 @@ export default function StoreView({
                       ? `搜索结果：「${route.query}」`
                       : '筛选结果'
                     : route.label}
-                  <span className="dl-section-count">（已加载 {listItems.length} 部）</span>
+                  <span className="dl-section-count">
+                    （已加载 {filterVisibleWorks(listItems).length} 部）
+                  </span>
                 </h3>
 
                 <select
@@ -2082,14 +3748,14 @@ export default function StoreView({
                 </select>
               </div>
 
-              {listItems.length === 0 ? (
+              {filterVisibleWorks(listItems).length === 0 ? (
                 <div className="dl-store-empty">
-                  <p>没有找到匹配的作品</p>
+                  <p>{hideOwned && listItems.length > 0 ? '当前页作品均已购买（已隐藏）' : '没有找到匹配的作品'}</p>
                 </div>
               ) : (
                 <>
                   <div className="dl-grid">
-                    {listItems.map((item, i) =>
+                    {filterVisibleWorks(listItems).map((item, i) =>
                       renderCard(
                         item,
                         route.kind === 'category' && route.mode === 'ranking' ? i : undefined

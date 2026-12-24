@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ExternalLink,
   Loader2,
@@ -11,14 +12,16 @@ import {
   Ticket,
   Trash2
 } from 'lucide-react';
-import type { AppLocale, OwnedCoupon, StoreWorkItem } from '../shared/types';
+import type { AppLocale, CartItem, OwnedCoupon, StoreWorkItem } from '../shared/types';
 
 interface CollectionViewProps {
   kind: 'wishlist' | 'cart';
   locale?: AppLocale;
+  r18Enabled?: boolean;
   onOpenLibraryWork: (workId: string) => void;
   onOpenStoreWork?: (work: StoreWorkItem) => void;
   onNotify?: (msg: string) => void;
+  onCheckoutComplete?: () => void;
 }
 
 type WishlistSort = 'recent' | 'release_d' | 'price_a' | 'price_d' | 'discount_d' | 'rate_d';
@@ -86,11 +89,16 @@ function doesCouponApplyToWork(coupon: OwnedCoupon, work: StoreWorkItem): boolea
 export default function CollectionView({
   kind,
   locale = 'zh-cn',
+  r18Enabled = true,
   onOpenLibraryWork,
   onOpenStoreWork,
-  onNotify
+  onNotify,
+  onCheckoutComplete
 }: CollectionViewProps) {
   const [items, setItems] = useState<StoreWorkItem[]>([]);
+  const [cartItems, setCartItems] = useState<CartItem[]>([]);
+  const [togglingIds, setTogglingIds] = useState<Set<string>>(() => new Set());
+  const [togglingAll, setTogglingAll] = useState(false);
   const [totalCount, setTotalCount] = useState(0);
   const [coupons, setCoupons] = useState<OwnedCoupon[]>([]);
   const [loading, setLoading] = useState(false);
@@ -108,6 +116,15 @@ export default function CollectionView({
   const [pageSize, setPageSize] = useState<30 | 50 | 100>(30);
   const [page, setPage] = useState<number>(1);
 
+  // In-app checkout flow state (Step 1: Cart -> Step 2: Confirm Purchase -> Step 3: Complete)
+  const [checkoutMode, setCheckoutMode] = useState(false);
+  const [checkoutStep, setCheckoutStep] = useState<2 | 3>(2);
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [checkoutSessionKey, setCheckoutSessionKey] = useState(0);
+  const checkoutWebviewRef = useRef<any>(null);
+  const autoSubmittedRef = useRef(false);
+  const completedNotifiedRef = useRef(false);
+
   const load = async () => {
     setLoading(true);
     try {
@@ -122,9 +139,11 @@ export default function CollectionView({
         setCoupons(data.coupons || []);
         setCartedIds(new Set(flags.cartIds.map((id) => id.toUpperCase())));
       } else {
-        const data = await window.dlsiteApi.fetchCart();
-        setItems(data);
-        setTotalCount(data.length);
+        const data = await window.dlsiteApi.fetchCartData();
+        setCartItems(data.items);
+        setItems(data.items);
+        setCoupons(data.coupons || []);
+        setTotalCount(data.items.length);
       }
     } finally {
       setLoading(false);
@@ -138,8 +157,138 @@ export default function CollectionView({
     setSelectedCouponId('');
     setSaleOnly(false);
     setPage(1);
+    setCheckoutMode(false);
+    setCheckoutLoading(false);
     void load();
   }, [kind]);
+
+  const startInAppCheckout = () => {
+    if (selectedCartItems.length === 0) {
+      onNotify?.('请先在左侧勾选要购买的作品');
+      return;
+    }
+    autoSubmittedRef.current = false;
+    completedNotifiedRef.current = false;
+    setCheckoutStep(2);
+    setCheckoutLoading(true);
+    setCheckoutSessionKey((k) => k + 1);
+    setCheckoutMode(true);
+  };
+
+  const exitInAppCheckout = () => {
+    setCheckoutMode(false);
+    setCheckoutLoading(false);
+    void load();
+  };
+
+  useEffect(() => {
+    if (!checkoutMode || kind !== 'cart') return;
+    const wv = checkoutWebviewRef.current;
+    if (!wv) return;
+
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      setCheckoutLoading(false);
+    }, 5500);
+
+    const handleUrlCheck = (url: string) => {
+      if (!url) return;
+      if (/\/(complete|finish)(\/|\?|$)/i.test(url)) {
+        autoSubmittedRef.current = true;
+        setCheckoutStep(3);
+        setCheckoutLoading(false);
+        if (!completedNotifiedRef.current) {
+          completedNotifiedRef.current = true;
+          onCheckoutComplete?.();
+          onNotify?.('购买完成！正在后台同步已购库与点数');
+        }
+        return;
+      }
+      if (!/\/cart\/?(\?.*)?$/i.test(url)) {
+        autoSubmittedRef.current = true;
+        setCheckoutLoading(false);
+      }
+    };
+
+    const onDomReady = () => {
+      try {
+        const url = typeof wv.getURL === 'function' ? String(wv.getURL() || '') : '';
+        handleUrlCheck(url);
+
+        if (/\/cart\/?(\?.*)?$/i.test(url) && !autoSubmittedRef.current) {
+          // Only auto-click Step 1 (form#show_cart); NEVER click Step 2 (确认购买内容)
+          wv.executeJavaScript(`
+            (function() {
+              var form = document.querySelector('form#show_cart');
+              if (!form) return 'not_step1';
+              var tries = 0;
+              return new Promise(function(resolve) {
+                var timer = setInterval(function() {
+                  tries++;
+                  var f = document.querySelector('form#show_cart');
+                  if (!f) {
+                    clearInterval(timer);
+                    resolve('not_step1');
+                    return;
+                  }
+                  var btn = f.querySelector('#submit_x:not(:disabled)')
+                    || f.querySelector('button.payment_confirm:not(:disabled)')
+                    || f.querySelector('button[type="submit"]:not(:disabled)');
+                  if (btn) {
+                    clearInterval(timer);
+                    btn.click();
+                    resolve('clicked');
+                    return;
+                  }
+                  if (tries >= 25) {
+                    clearInterval(timer);
+                    resolve('timeout');
+                  }
+                }, 120);
+              });
+            })();
+          `)
+            .then((status: string) => {
+              autoSubmittedRef.current = true;
+              if (status !== 'clicked') {
+                setCheckoutLoading(false);
+              }
+            })
+            .catch(() => {
+              autoSubmittedRef.current = true;
+              setCheckoutLoading(false);
+            });
+        } else {
+          setCheckoutLoading(false);
+        }
+      } catch {
+        setCheckoutLoading(false);
+      }
+    };
+
+    const onDidNavigate = (ev: any) => {
+      handleUrlCheck(String(ev?.url || ''));
+    };
+
+    const onDidFailLoad = () => {
+      setCheckoutLoading(false);
+    };
+
+    wv.addEventListener('dom-ready', onDomReady);
+    wv.addEventListener('did-navigate', onDidNavigate);
+    wv.addEventListener('did-navigate-in-page', onDidNavigate);
+    wv.addEventListener('did-fail-load', onDidFailLoad);
+
+    return () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      wv.removeEventListener('dom-ready', onDomReady);
+      wv.removeEventListener('did-navigate', onDidNavigate);
+      wv.removeEventListener('did-navigate-in-page', onDidNavigate);
+      wv.removeEventListener('did-fail-load', onDidFailLoad);
+    };
+  }, [checkoutMode, checkoutSessionKey, kind]);
 
   useEffect(() => {
     setPage(1);
@@ -234,7 +383,7 @@ export default function CollectionView({
   const pagedItems =
     kind === 'wishlist' ? displayedItems.slice(pageStart, pageStart + pageSize) : displayedItems;
 
-  const handleRemove = async (e: React.MouseEvent, workId: string) => {
+  const handleRemove = async (e: React.MouseEvent, workId: string, deleteUrl?: string) => {
     e.stopPropagation();
     if (removingId === workId) return;
     setRemovingId(workId);
@@ -242,13 +391,77 @@ export default function CollectionView({
       const res =
         kind === 'wishlist'
           ? await window.dlsiteApi.removeFromWishlist(workId, 'maniax')
-          : await window.dlsiteApi.removeFromCart(workId, 'maniax');
+          : await window.dlsiteApi.removeFromCart(workId, 'maniax', deleteUrl);
       if (res.ok) {
         setItems((prev) => prev.filter((it) => it.workId !== workId));
+        setCartItems((prev) => prev.filter((it) => it.workId !== workId));
       }
       onNotify?.(res.message);
     } finally {
       setRemovingId('');
+    }
+  };
+
+  const handleToggleCartSelect = async (item: CartItem) => {
+    const id = item.workId.toUpperCase();
+    if (togglingIds.has(id) || togglingAll) return;
+    const nextSelected = !item.selectedForCheckout;
+    setTogglingIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    // Optimistic update
+    setCartItems((prev) =>
+      prev.map((it) =>
+        it.workId.toUpperCase() === id ? { ...it, selectedForCheckout: nextSelected } : it
+      )
+    );
+    try {
+      const site = item.siteId === 'home' ? 'home' : 'maniax';
+      const actionUrl = nextSelected ? item.moveCartUrl : item.moveLaterUrl;
+      const res = await window.dlsiteApi.setCartItemSelected(id, nextSelected, site, actionUrl);
+      if (!res.ok) {
+        // Revert on failure
+        setCartItems((prev) =>
+          prev.map((it) =>
+            it.workId.toUpperCase() === id ? { ...it, selectedForCheckout: !nextSelected } : it
+          )
+        );
+        onNotify?.(res.message);
+      }
+    } finally {
+      setTogglingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
+  const handleToggleSelectAllCart = async () => {
+    if (togglingAll || cartItems.length === 0) return;
+    const allSelected = cartItems.every((it) => it.selectedForCheckout);
+    const targetSelected = !allSelected;
+    const toChange = cartItems.filter((it) => it.selectedForCheckout !== targetSelected);
+    if (toChange.length === 0) return;
+    setTogglingAll(true);
+    try {
+      for (const item of toChange) {
+        const id = item.workId.toUpperCase();
+        const site = item.siteId === 'home' ? 'home' : 'maniax';
+        const actionUrl = targetSelected ? item.moveCartUrl : item.moveLaterUrl;
+        const res = await window.dlsiteApi.setCartItemSelected(id, targetSelected, site, actionUrl);
+        if (res.ok) {
+          setCartItems((prev) =>
+            prev.map((it) =>
+              it.workId.toUpperCase() === id ? { ...it, selectedForCheckout: targetSelected } : it
+            )
+          );
+        }
+      }
+    } finally {
+      setTogglingAll(false);
     }
   };
 
@@ -276,11 +489,136 @@ export default function CollectionView({
     }
   };
 
-  const totalPrice = items.reduce((acc, it) => acc + (it.price || 0), 0);
+  const selectedCartItems = useMemo(
+    () => cartItems.filter((it) => it.selectedForCheckout),
+    [cartItems]
+  );
+
+  const cartSummary = useMemo(() => {
+    const useRmb =
+      (!locale || locale === 'zh-cn') &&
+      selectedCartItems.some((it) => it.priceCny && it.priceCny > 0);
+    let currentTotal = 0;
+    let officialTotal = 0;
+    for (const it of selectedCartItems) {
+      if (useRmb) {
+        const cur = it.priceCny || 0;
+        const orig = it.officialPriceCny && it.officialPriceCny > cur ? it.officialPriceCny : cur;
+        currentTotal += cur;
+        officialTotal += orig;
+      } else {
+        const cur = it.price || 0;
+        const orig = it.officialPrice && it.officialPrice > cur ? it.officialPrice : cur;
+        currentTotal += cur;
+        officialTotal += orig;
+      }
+    }
+
+    // Estimate best applicable coupon among user's coupons for selected items
+    let bestCoupon: { title: string; afterTotal: number; discountLabel: string } | null = null;
+    if (selectedCartItems.length > 0 && coupons.length > 0) {
+      for (const c of coupons) {
+        const matching = selectedCartItems.filter((w) => doesCouponApplyToWork(c, w));
+        if (matching.length === 0) continue;
+        const pctMatch = `${c.title} ${c.discountText || ''}`.match(/(\d{1,2})\s*%\s*OFF/i);
+        if (pctMatch) {
+          const pct = Number(pctMatch[1]);
+          if (pct > 0 && pct < 100) {
+            const matchedSum = matching.reduce(
+              (acc, w) => acc + (useRmb ? w.priceCny || 0 : w.price || 0),
+              0
+            );
+            const after = currentTotal - matchedSum * (pct / 100);
+            if (!bestCoupon || after < bestCoupon.afterTotal) {
+              bestCoupon = {
+                title: c.title,
+                afterTotal: Math.max(0, after),
+                discountLabel: `${pct}%OFF`
+              };
+            }
+          }
+        }
+      }
+    }
+
+    const fmt = (val: number) =>
+      useRmb ? `${val.toFixed(2)} RMB` : `¥${Math.round(val).toLocaleString('ja-JP')}`;
+    return {
+      count: selectedCartItems.length,
+      currentText: fmt(currentTotal),
+      originalText: officialTotal > currentTotal + 0.01 ? fmt(officialTotal) : '',
+      bestCoupon: bestCoupon
+        ? {
+            title: bestCoupon.title,
+            afterText: fmt(bestCoupon.afterTotal)
+          }
+        : null
+    };
+  }, [selectedCartItems, coupons, locale]);
+
   const externalUrl =
     kind === 'wishlist'
       ? 'https://www.dlsite.com/maniax/mypage/wishlist'
-      : 'https://www.dlsite.com/maniax/cart';
+      : r18Enabled
+        ? 'https://www.dlsite.com/maniax/cart'
+        : 'https://www.dlsite.com/home/cart';
+
+  if (kind === 'cart' && checkoutMode) {
+    return (
+      <div className="cart-checkout-shell">
+        <div className="cart-checkout-bar">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={exitInAppCheckout}
+          >
+            <ArrowLeft size={14} /> 返回购物车
+          </button>
+
+          <div className="cart-checkout-steps">
+            <div className="cart-step done">
+              <span className="cart-step-dot" />
+              <span>确认购物车</span>
+            </div>
+            <div className="cart-step-line" />
+            <div className={`cart-step ${checkoutStep === 2 ? 'active' : 'done'}`}>
+              <span className="cart-step-dot" />
+              <span>确认购买内容</span>
+            </div>
+            <div className="cart-step-line" />
+            <div className={`cart-step ${checkoutStep === 3 ? 'active' : ''}`}>
+              <span className="cart-step-dot" />
+              <span>完成</span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => checkoutWebviewRef.current?.reload?.()}
+          >
+            <RefreshCw size={13} /> 刷新
+          </button>
+        </div>
+
+        <div className="cart-checkout-body">
+          <webview
+            ref={checkoutWebviewRef}
+            key={`cart-checkout-${checkoutSessionKey}`}
+            className="cart-checkout-webview"
+            src={externalUrl}
+            {...({ allowpopups: 'true' } as any)}
+          />
+          {checkoutLoading && (
+            <div className="cart-checkout-overlay">
+              <Loader2 size={28} className="spin" style={{ color: '#0073cc' }} />
+              <div>正在进入 DLsite 购买确认页...</div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="native-feed-page">
@@ -297,9 +635,9 @@ export default function CollectionView({
               ({kind === 'wishlist' ? totalCount || items.length : items.length})
             </span>
           </div>
-          {kind === 'cart' && items.length > 0 && (
-            <span style={{ fontSize: 13, color: '#beee11', fontWeight: 700 }}>
-              合计：¥{totalPrice.toLocaleString('ja-JP')}
+          {kind === 'cart' && cartItems.length > 0 && (
+            <span style={{ fontSize: 13, color: '#d92d20', fontWeight: 700 }}>
+              已选 {cartSummary.count} 作 · 合计：{cartSummary.currentText}
             </span>
           )}
         </div>
@@ -312,12 +650,14 @@ export default function CollectionView({
           >
             <RefreshCw size={13} className={loading ? 'spin' : ''} /> 刷新
           </button>
-          <button
-            className="btn btn-primary btn-sm"
-            onClick={() => window.dlsiteApi.openExternal(externalUrl)}
-          >
-            <ExternalLink size={13} /> {kind === 'wishlist' ? '打开官方收藏夹' : '前往 DLsite 结算'}
-          </button>
+          {kind === 'wishlist' && (
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => window.dlsiteApi.openExternal(externalUrl)}
+            >
+              <ExternalLink size={13} /> 打开官方收藏夹
+            </button>
+          )}
         </div>
       </div>
 
@@ -489,11 +829,211 @@ export default function CollectionView({
           </div>
         )}
 
-        {loading && items.length === 0 ? (
+        {loading && (kind === 'cart' ? cartItems.length === 0 : items.length === 0) ? (
           <div className="empty-state">
             <Loader2 size={32} className="spin" />
             <div>正在读取{kind === 'wishlist' ? '收藏夹与优惠券' : '购物车'}...</div>
           </div>
+        ) : kind === 'cart' ? (
+          cartItems.length === 0 ? (
+            <div className="empty-state">
+              <ShoppingCart size={34} />
+              <div>购物车目前是空的</div>
+            </div>
+          ) : (
+            <div className="cart-layout">
+              {/* Left: Unified Checkbox Cart List (active + buy-later merged, no buy-later UI) */}
+              <div className="cart-list-col">
+                <div className="cart-list-toolbar">
+                  <label className="cart-select-all-label">
+                    <input
+                      type="checkbox"
+                      checked={cartItems.length > 0 && cartItems.every((it) => it.selectedForCheckout)}
+                      ref={(el) => {
+                        if (el) {
+                          const some = cartItems.some((it) => it.selectedForCheckout);
+                          const all = cartItems.every((it) => it.selectedForCheckout);
+                          el.indeterminate = some && !all;
+                        }
+                      }}
+                      disabled={togglingAll}
+                      onChange={() => void handleToggleSelectAllCart()}
+                    />
+                    <span>
+                      全选（已选 {selectedCartItems.length} / 共 {cartItems.length} 作）
+                    </span>
+                  </label>
+                  {togglingAll && (
+                    <span className="cart-sync-hint">
+                      <Loader2 size={13} className="spin" /> 正在同步勾选状态...
+                    </span>
+                  )}
+                </div>
+
+                <div className="cart-rows">
+                  {cartItems.map((item) => {
+                    const { current, original } = formatPrice(item, locale);
+                    const upperId = item.workId.toUpperCase();
+                    const isBusy = togglingIds.has(upperId);
+                    const workTypeLabel =
+                      item.workType === 'game'
+                        ? '游戏'
+                        : item.workType === 'voice'
+                          ? '音声·ASMR'
+                          : item.workType === 'comic'
+                            ? '漫画'
+                            : item.workType === 'cg'
+                              ? 'CG·插画'
+                              : '其他';
+                    return (
+                      <div
+                        key={item.workId}
+                        className={`cart-row ${item.selectedForCheckout ? 'selected' : ''}`}
+                        onClick={() => void handleToggleCartSelect(item)}
+                      >
+                        <div
+                          className="cart-row-check-wrap"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleCartSelect(item);
+                          }}
+                        >
+                          {isBusy ? (
+                            <Loader2 size={16} className="spin" style={{ color: '#0073cc' }} />
+                          ) : (
+                            <input
+                              type="checkbox"
+                              className="cart-row-checkbox"
+                              checked={item.selectedForCheckout}
+                              onChange={() => void handleToggleCartSelect(item)}
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`选择 ${item.title} 加入结算`}
+                            />
+                          )}
+                        </div>
+
+                        <div className="cart-row-thumb-col">
+                          {item.coverUrl ? (
+                            <img className="cart-row-thumb" src={item.coverUrl} alt={item.title} />
+                          ) : (
+                            <div className="cart-row-thumb cart-row-thumb-empty">{item.workId}</div>
+                          )}
+                          <span className="cart-row-type-tag">{workTypeLabel}</span>
+                        </div>
+
+                        <div className="cart-row-info">
+                          <div className="cart-row-badges">
+                            {item.discountRate > 0 && (
+                              <span className="cart-row-discount">{item.discountRate}%OFF</span>
+                            )}
+                            <span
+                              className={`cart-row-age ${item.siteId === 'home' ? 'safe' : 'r18'}`}
+                            >
+                              {item.siteId === 'home' ? '全年龄' : 'R18'}
+                            </span>
+                            {item.isTranslated && <span className="cart-row-lang">中文</span>}
+                          </div>
+                          <div
+                            className="cart-row-title"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (onOpenStoreWork) onOpenStoreWork(item);
+                              else window.dlsiteApi.openExternal(item.productUrl);
+                            }}
+                          >
+                            {item.title}
+                          </div>
+                          <div className="cart-row-circle">{item.circleName || item.workId}</div>
+                        </div>
+
+                        <div className="cart-row-price-col">
+                          <div className="cart-row-price-now">{current}</div>
+                          {original && <div className="cart-row-price-old">{original}</div>}
+                        </div>
+
+                        <div className="cart-row-actions">
+                          <button
+                            type="button"
+                            className="cart-row-del-btn"
+                            disabled={removingId === item.workId}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleRemove(e, item.workId, item.deleteUrl);
+                            }}
+                            title="移出购物车"
+                          >
+                            {removingId === item.workId ? (
+                              <Loader2 size={15} className="spin" />
+                            ) : (
+                              <Trash2 size={15} />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Right: DLsite-style Sticky Checkout Summary Card */}
+              <aside className="cart-summary-col">
+                <div className="cart-steps">
+                  <div className="cart-step active">
+                    <span className="cart-step-dot" />
+                    <span>确认购物车</span>
+                  </div>
+                  <div className="cart-step-line" />
+                  <div className="cart-step">
+                    <span className="cart-step-dot" />
+                    <span>确认购买内容</span>
+                  </div>
+                  <div className="cart-step-line" />
+                  <div className="cart-step">
+                    <span className="cart-step-dot" />
+                    <span>完成</span>
+                  </div>
+                </div>
+
+                <div className="cart-summary-card">
+                  <div className="cart-summary-subtotal-row">
+                    <span className="cart-summary-count">小计（{cartSummary.count}作）</span>
+                    <div className="cart-summary-prices">
+                      <span className="cart-summary-total">{cartSummary.currentText}</span>
+                      {cartSummary.originalText && (
+                        <span className="cart-summary-original">{cartSummary.originalText}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {cartSummary.bestCoupon && (
+                    <div className="cart-summary-coupon-box">
+                      <div className="cart-summary-coupon-head">有可以使用的优惠券</div>
+                      <div className="cart-summary-coupon-name">{cartSummary.bestCoupon.title}</div>
+                      <div className="cart-summary-coupon-sub">使用优惠券时预计</div>
+                      <div className="cart-summary-coupon-price">
+                        {cartSummary.bestCoupon.afterText}
+                      </div>
+                    </div>
+                  )}
+
+                  {cartSummary.count === 0 && (
+                    <div className="cart-summary-empty-tip">
+                      请在左侧勾选要购买的作品，选中的作品将同步进入 DLsite 购买结算。
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="cart-checkout-btn"
+                    disabled={cartSummary.count === 0 || togglingAll || togglingIds.size > 0}
+                    onClick={startInAppCheckout}
+                  >
+                    前往购买手续
+                  </button>
+                </div>
+              </aside>
+            </div>
+          )
         ) : displayedItems.length === 0 ? (
           <div className="empty-state">
             {kind === 'wishlist' ? <Star size={34} /> : <ShoppingCart size={34} />}
@@ -575,17 +1115,15 @@ export default function CollectionView({
                     <button
                       type="button"
                       className="dl-hover-wish-btn"
-                      style={kind === 'cart' ? { flex: 1, width: 'auto', gap: 5 } : undefined}
                       disabled={removingId === item.workId}
                       onClick={(e) => void handleRemove(e, item.workId)}
-                      title={kind === 'wishlist' ? '取消收藏' : '移出购物车'}
+                      title="取消收藏"
                     >
                       {removingId === item.workId ? (
                         <Loader2 size={13} className="spin" />
                       ) : (
                         <Trash2 size={13} />
                       )}
-                      {kind === 'cart' && <span style={{ fontSize: 12 }}>移出购物车</span>}
                     </button>
                   </div>
                 </div>

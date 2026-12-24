@@ -9,7 +9,58 @@
     "build:renderer": "vite build",
     "build": "npm run build:renderer && npm run build:electron",
     "typecheck": "tsc --noEmit",
-    "start": "npm run build && electron ."
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --win",
+    "dist:nsis": "npm run build && electron-builder --win nsis",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "com.dlsite.client",
+    "productName": "DLsite Client",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/7zip-bin/**/*",
+      "node_modules/sql.js/dist/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/locale-emulator",
+        "to": "locale-emulator"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "DLsite-Client-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "DLsite-Client-Portable-${version}.exe"
+    }
   },
   "dependencies": {
     "7zip-bin": "^5.2.0",
@@ -25,6 +76,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "electron": "^33.3.1",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.24.2",
     "typescript": "^5.7.3",
     "vite": "^6.0.7",

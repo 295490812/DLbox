@@ -1,9 +1,13 @@
 import { session } from 'electron';
 import type {
   AppLocale,
+  StoreCampaignBanner,
+  StoreCampaignPageData,
   StoreCircleProfile,
   StoreFeedMode,
   StoreFloor,
+  StoreGenreGroup,
+  StoreGenreItem,
   StoreHomeData,
   StoreSearchFilters,
   StoreSite,
@@ -70,6 +74,7 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 
 export function clearStoreCache(): void {
   workCache.clear();
+  campaignBannerCache.clear();
 }
 
 export async function ensureAdultCookie(): Promise<void> {
@@ -103,8 +108,6 @@ function mapScopeToCategory(scope?: StoreSearchFilters['scope']): string {
       return 'manga';
     case 'cg':
       return 'illust';
-    case 'tool':
-      return 'etc';
     default:
       return '';
   }
@@ -124,6 +127,20 @@ function buildFeedUrl(
 
   const hasCustomFilter = Boolean(
     filters?.isSale ||
+      (filters?.discountRate && filters.discountRate !== 'none') ||
+      filters?.discountEndSoon ||
+      filters?.priceBand ||
+      (filters?.workTypes && filters.workTypes.length > 0) ||
+      (filters?.genres && filters.genres.length > 0) ||
+      (filters?.workCategories && filters.workCategories.length > 0) ||
+      (filters?.ageCategories && filters.ageCategories.length > 0) ||
+      (filters?.options && filters.options.length > 0) ||
+      (filters?.languages && filters.languages.length > 0) ||
+      (filters?.perPage && filters.perPage !== 30) ||
+      filters?.excludeAi ||
+      filters?.excludePartialAi ||
+      filters?.releaseTerm ||
+      filters?.salesStatus ||
       filters?.cnOnly ||
       (filters?.aiFilter && filters.aiFilter !== 'all') ||
       (filters?.scope && filters.scope !== 'all') ||
@@ -134,7 +151,13 @@ function buildFeedUrl(
   );
 
   // Fast direct routes for page 1 with no extra filters
-  if (!hasCustomFilter && floor !== 'voice' && floor !== 'tool' && floor !== 'netgame') {
+  if (
+    !hasCustomFilter &&
+    floor !== 'voice' &&
+    floor !== 'tool' &&
+    floor !== 'netgame' &&
+    !(floor === 'ai' && slug === 'home')
+  ) {
     if (mode === 'ranking') return `${base}/ranking/day`;
     if (mode === 'new' || mode === 'calendar') return `${base}/new`;
     if (mode === 'announce') return `${base}/announce/list`;
@@ -143,11 +166,30 @@ function buildFeedUrl(
   // Build DLsite FSR query segments
   const segs: string[] = [];
 
+  const keywordParts: string[] = [];
   if (query?.trim()) {
-    segs.push(`keyword/${encodeURIComponent(query.trim())}`);
+    keywordParts.push(query.trim());
   }
 
-  // Category or specific work_type filter from mode, scope, or floor
+  // Genres: numeric 3-digit DLsite genre IDs use genre[i]/NNN; free text appends to keyword
+  if (filters?.genres && filters.genres.length > 0) {
+    let gIdx = 0;
+    for (const g of filters.genres) {
+      const trimmed = g.trim();
+      if (!trimmed) continue;
+      if (/^\d{3,4}$/.test(trimmed)) {
+        segs.push(`genre%5B${gIdx++}%5D/${trimmed}`);
+      } else {
+        keywordParts.push(trimmed);
+      }
+    }
+  }
+
+  if (keywordParts.length > 0) {
+    segs.push(`keyword/${encodeURIComponent(keywordParts.join(' '))}`);
+  }
+
+  // Category or specific work_type filter from explicit workTypes, mode, scope, or floor
   const WORK_TYPE_MODES: Partial<Record<StoreFeedMode, string>> = {
     adv: 'ADV',
     rpg: 'RPG',
@@ -156,53 +198,158 @@ function buildFeedUrl(
     other_game: 'ETC',
     music: 'MUS',
     material: 'IMT',
+    sound_material: 'AMT',
     software: 'TOL'
   };
 
-  const specificWorkType = WORK_TYPE_MODES[mode];
-  if (specificWorkType) {
-    segs.push(`work_type%5B0%5D/${specificWorkType}`);
-  } else if (mode === 'indie') {
-    segs.push('work_type_category%5B0%5D/game');
+  if (filters?.workTypes && filters.workTypes.length > 0) {
+    filters.workTypes.forEach((wt, i) => {
+      segs.push(`work_type%5B${i}%5D/${encodeURIComponent(wt)}`);
+    });
   } else {
-    let cat = mapScopeToCategory(filters?.scope);
-    if (!cat) {
-      if (mode === 'game' || floor === 'netgame') cat = 'game';
-      else if (mode === 'video') cat = 'movie';
-      else if (mode === 'voice' || floor === 'voice') cat = 'audio';
-      else if (mode === 'comic') cat = 'manga';
-      else if (mode === 'cg') cat = 'illust';
-      else if (floor === 'tool') cat = 'etc';
-    }
-    if (cat) {
-      segs.push(`work_type_category%5B0%5D/${cat}`);
+    const specificWorkType = WORK_TYPE_MODES[mode];
+    if (specificWorkType) {
+      segs.push(`work_type%5B0%5D/${specificWorkType}`);
+    } else if (mode === 'indie') {
+      segs.push('work_type_category%5B0%5D/game');
+    } else if (filters?.scope === 'tool' || (floor === 'tool' && (!filters?.scope || filters.scope === 'all'))) {
+      segs.push('work_type%5B0%5D/TOL');
+      segs.push('work_type%5B1%5D/IMT');
+      segs.push('work_type%5B2%5D/AMT');
+    } else {
+      let cat = mapScopeToCategory(filters?.scope);
+      if (!cat) {
+        if (mode === 'game' || floor === 'netgame') cat = 'game';
+        else if (mode === 'video') cat = 'movie';
+        else if (mode === 'voice' || floor === 'voice') cat = 'audio';
+        else if (mode === 'comic') cat = 'manga';
+        else if (mode === 'cg') cat = 'illust';
+      }
+      if (cat) {
+        segs.push(`work_type_category%5B0%5D/${cat}`);
+      }
     }
   }
 
-  if (mode === 'sale' || filters?.isSale) {
+  // Work categories (对象作品: 同人作品 / PC软件 / 手机游戏 / AI生成)
+  let hasAiCategory = false;
+  if (filters?.workCategories && filters.workCategories.length > 0) {
+    let wcIdx = 0;
+    for (const wc of filters.workCategories) {
+      if (wc === 'ai') {
+        hasAiCategory = true;
+      } else {
+        segs.push(`work_category%5B${wcIdx++}%5D/${wc}`);
+      }
+    }
+  }
+
+  // Discount conditions (折扣条件)
+  const discountRate = filters?.discountRate || (filters?.isSale ? 'all_sale' : 'none');
+  if (mode === 'sale' || discountRate !== 'none' || filters?.discountEndSoon) {
     segs.push('is_sale/1');
+    if (discountRate === '1_29') {
+      segs.push('discount_rate_low/1');
+      segs.push('discount_rate_high/29');
+    } else if (discountRate === '30_plus') {
+      segs.push('discount_rate_low/30');
+    } else if (discountRate === '50_plus') {
+      segs.push('discount_rate_low/50');
+    } else if (discountRate === '80_plus') {
+      segs.push('discount_rate_low/80');
+    }
+    if (filters?.discountEndSoon) {
+      segs.push('campaign_end_date/1');
+    }
   }
 
-  if (mode === 'announce') {
+  // Sales status (销售状态)
+  if (mode === 'announce' || filters?.salesStatus === 'reserve') {
     segs.push('is_reserve/1');
+  } else if (filters?.salesStatus === 'all') {
+    segs.push('ana_flg/all');
+  } else if (filters?.salesStatus === 'on_sale') {
+    segs.push('ana_flg/on_sale');
+  }
+
+  // Age categories (年龄指定: 全年龄 / R-15 / R-18)
+  if (filters?.ageCategories && filters.ageCategories.length > 0) {
+    filters.ageCategories.forEach((age, i) => {
+      segs.push(`age_category%5B${i}%5D/${age}`);
+    });
   }
 
   let optIdx = 0;
+  const optionSet = new Set<string>();
+  const pushOption = (code: string) => {
+    if (!code || optionSet.has(code)) return;
+    optionSet.add(code);
+    segs.push(`options%5B${optIdx++}%5D/${encodeURIComponent(code)}`);
+  };
+
   if (mode === 'cn' || filters?.cnOnly) {
-    segs.push(`options%5B${optIdx++}%5D/CHI_HANS`);
+    pushOption('CHI_HANS');
   }
-  if ((floor === 'ai' && slug === 'home') || filters?.aiFilter === 'only_ai') {
-    segs.push(`options%5B${optIdx++}%5D/AIP`);
+  if (filters?.languages && filters.languages.length > 0) {
+    for (const lang of filters.languages) {
+      pushOption(lang);
+    }
   }
-  if (filters?.aiFilter === 'exclude_ai') {
-    segs.push('without_ai/1');
+  if (filters?.options && filters.options.length > 0) {
+    for (const opt of filters.options) {
+      pushOption(opt);
+    }
+  }
+  if ((floor === 'ai' && slug === 'home') || filters?.aiFilter === 'only_ai' || hasAiCategory) {
+    pushOption('AIG');
   }
 
-  if (filters?.priceMin && filters.priceMin > 0) {
-    segs.push(`price_low/${Math.floor(filters.priceMin)}`);
+  let optNotIdx = 0;
+  const optNotSet = new Set<string>();
+  const pushOptionNot = (code: string) => {
+    if (!code || optNotSet.has(code)) return;
+    optNotSet.add(code);
+    segs.push(`options_not%5B${optNotIdx++}%5D/${encodeURIComponent(code)}`);
+  };
+
+  if (filters?.excludeAi || filters?.aiFilter === 'exclude_ai') {
+    pushOptionNot('AIG');
   }
-  if (filters?.priceMax && filters.priceMax > 0) {
-    segs.push(`price_high/${Math.floor(filters.priceMax)}`);
+  if (filters?.excludePartialAi) {
+    pushOptionNot('AIP');
+  }
+
+  // Price band (价格带) or explicit min/max
+  if (filters?.priceBand === 'free') {
+    segs.push('is_free/1');
+  } else if (filters?.priceBand === 'under_500') {
+    segs.push('price_high/500');
+  } else if (filters?.priceBand === '500_1000') {
+    segs.push('price_low/500');
+    segs.push('price_high/1000');
+  } else if (filters?.priceBand === '1000_2000') {
+    segs.push('price_low/1000');
+    segs.push('price_high/2000');
+  } else if (filters?.priceBand === '2000_3000') {
+    segs.push('price_low/2000');
+    segs.push('price_high/3000');
+  } else if (filters?.priceBand === '3000_5000') {
+    segs.push('price_low/3000');
+    segs.push('price_high/5000');
+  } else if (filters?.priceBand === '5000_plus') {
+    segs.push('price_low/5000');
+  } else {
+    if (filters?.priceMin && filters.priceMin > 0) {
+      segs.push(`price_low/${Math.floor(filters.priceMin)}`);
+    }
+    if (filters?.priceMax && filters.priceMax > 0) {
+      segs.push(`price_high/${Math.floor(filters.priceMax)}`);
+    }
+  }
+
+  // Release term (发售日期)
+  if (filters?.releaseTerm) {
+    segs.push(`release_term/${filters.releaseTerm}`);
   }
 
   const effectiveOrder =
@@ -212,6 +359,10 @@ function buildFeedUrl(
         ? filters?.order || 'dl_d'
         : order;
   segs.push(`order/${effectiveOrder}`);
+
+  if (filters?.perPage && filters.perPage !== 30) {
+    segs.push(`per_page/${filters.perPage}`);
+  }
 
   if (page > 1) {
     segs.push(`page/${page}`);
@@ -474,12 +625,13 @@ export async function fetchStoreHome(
   floor: StoreFloor = 'doujin'
 ): Promise<StoreHomeData> {
   const baseFilters: StoreSearchFilters = { floor };
-  const [ranking, newest, sale] = await Promise.all([
+  const [ranking, newest, sale, campaign] = await Promise.all([
     fetchStoreFeed(site, 'ranking', undefined, baseFilters, 12).catch(() => []),
     fetchStoreFeed(site, 'new', undefined, baseFilters, 12).catch(() => []),
-    fetchStoreFeed(site, 'sale', undefined, baseFilters, 12).catch(() => [])
+    fetchStoreFeed(site, 'sale', undefined, baseFilters, 12).catch(() => []),
+    floor === 'doujin' ? fetchActiveCampaignBanner(site).catch(() => null) : Promise.resolve(null)
   ]);
-  return { ranking, newest, sale };
+  return { ranking, newest, sale, campaign };
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -820,6 +972,15 @@ export async function fetchStoreWorkDetail(
     trialUrl = normalizeUrl(t0?.url);
     trialSize = t0?.file_size_unit || formatFileSize(t0?.file_size);
   }
+  if (!trialUrl && htmlRes) {
+    const unescaped = htmlRes.replace(/\\u002F/gi, '/');
+    const trialMatch =
+      unescaped.match(/(?:https?:)?\/\/trial\.dlsite\.com\/[^\s"'<>\\]+/i) ||
+      unescaped.match(/(?:https?:)?\/\/www\.dlsite\.com\/[^/]+\/download\/=\/product_id\/[^"'<>\\]*trial[^"'<>\\]*/i);
+    if (trialMatch?.[0]) {
+      trialUrl = normalizeUrl(trialMatch[0]);
+    }
+  }
 
   const ratingBreakdown =
     raw?.rate_count_detail && typeof raw.rate_count_detail === 'object'
@@ -978,4 +1139,253 @@ export async function followCircle(
       message: `关注失败：${err instanceof Error ? err.message : String(err)}`
     };
   }
+}
+
+const genreListCache = new Map<string, { fetchedAt: number; groups: StoreGenreGroup[] }>();
+
+export async function fetchGenreList(site: StoreSite): Promise<StoreGenreGroup[]> {
+  const locale = getSettings().locale || 'zh-cn';
+  const cacheKey = `${site}:${locale}`;
+  const cached = genreListCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 30 * 60 * 1000 && cached.groups.length > 0) {
+    return cached.groups;
+  }
+
+  const url = `https://www.dlsite.com/${site}/genre/list`;
+  const res = await session.defaultSession.fetch(url, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': getAcceptLanguageHeader()
+    }
+  });
+  if (!res.ok) {
+    throw new Error(`获取分类列表失败 (${res.status})`);
+  }
+  const html = await res.text();
+  const groups: StoreGenreGroup[] = [];
+
+  const sectionRe =
+    /<h2[^>]*class="[^"]*versatility_linklist_title[^"]*"[^>]*>([\s\S]*?)<\/h2>\s*<ul[^>]*class="[^"]*versatility_linklist[^"]*"[^>]*>([\s\S]*?)<\/ul>/gi;
+  let sMatch: RegExpExecArray | null;
+  while ((sMatch = sectionRe.exec(html)) !== null) {
+    const title = htmlToPlainText(sMatch[1]).trim();
+    if (!title) continue;
+    const ulHtml = sMatch[2];
+    const items: StoreGenreItem[] = [];
+    const seen = new Set<string>();
+    const itemRe =
+      /<a[^>]*href="[^"]*\/genre\/(\d{3,4})[^"]*"[^>]*>([\s\S]*?)(?:<span[^>]*class="[^"]*number[^"]*"[^>]*>\(([0-9,]+)\)<\/span>)?\s*<\/a>/gi;
+    let iMatch: RegExpExecArray | null;
+    while ((iMatch = itemRe.exec(ulHtml)) !== null) {
+      const id = iMatch[1];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const name = htmlToPlainText(iMatch[2]).replace(/\([0-9,]+\)\s*$/, '').trim();
+      if (!name) continue;
+      const count = iMatch[3] ? Number(iMatch[3].replace(/,/g, '')) : undefined;
+      items.push({ id, name, count });
+    }
+    if (items.length > 0) {
+      groups.push({ title, items });
+    }
+  }
+
+  if (groups.length > 0) {
+    genreListCache.set(cacheKey, { fetchedAt: Date.now(), groups });
+  }
+  return groups;
+}
+
+const campaignBannerCache = new Map<
+  string,
+  { fetchedAt: number; banner: StoreCampaignBanner | null }
+>();
+
+function parseCampaignHeroFromHtml(
+  html: string,
+  fallback: Partial<StoreCampaignBanner>
+): StoreCampaignBanner {
+  const heroMatch = html.match(/<img[^>]*class="[^"]*cp_img[^"]*"[^>]*src="([^"]+)"/i);
+  const heroAltMatch = html.match(/<img[^>]*class="[^"]*cp_img[^"]*"[^>]*alt="([^"]+)"/i);
+  const subcopyMatch = html.match(/<span[^>]*class="[^"]*subcopy[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+  const maincopyMatch = html.match(/<span[^>]*class="[^"]*maincopy[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+  const dateMatch = html.match(/<h3[^>]*class="[^"]*cp_date[^"]*"[^>]*>([\s\S]*?)<\/h3>/i);
+  const noticeMatch = html.match(
+    /<div[^>]*class="[^"]*message_caution_title[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+  );
+
+  const heroImageUrl = heroMatch
+    ? normalizeUrl(decodeHtmlEntities(heroMatch[1]))
+    : fallback.heroImageUrl;
+  const subcopy = subcopyMatch ? htmlToPlainText(subcopyMatch[1]).trim() : fallback.subcopy;
+  const mainTitle =
+    (maincopyMatch ? htmlToPlainText(maincopyMatch[1]).trim() : '') ||
+    (heroAltMatch ? decodeHtmlEntities(heroAltMatch[1]).trim() : '') ||
+    fallback.title ||
+    '限时促销活动';
+  const periodText = dateMatch ? htmlToPlainText(dateMatch[1]).trim() : fallback.periodText;
+  const noticeText = noticeMatch ? htmlToPlainText(noticeMatch[1]).trim() : fallback.noticeText;
+
+  return {
+    url: fallback.url || '',
+    bannerImageUrl: fallback.bannerImageUrl || heroImageUrl || '',
+    heroImageUrl,
+    bgColor: fallback.bgColor,
+    limitText: fallback.limitText,
+    subcopy,
+    title: mainTitle,
+    periodText,
+    noticeText
+  };
+}
+
+export async function fetchActiveCampaignBanner(
+  site: StoreSite
+): Promise<StoreCampaignBanner | null> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+  const locale = getSettings().locale || 'zh-cn';
+  const cacheKey = `${site}:${locale}`;
+  const cached = campaignBannerCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 15 * 60 * 1000) {
+    return cached.banner;
+  }
+
+  const homeUrl = `https://www.dlsite.com/${site}/`;
+  const res = await session.defaultSession.fetch(homeUrl, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': getAcceptLanguageHeader()
+    }
+  });
+  if (!res.ok) {
+    return null;
+  }
+  const html = await res.text();
+  const bannerBlockMatch = html.match(
+    /<div[^>]*class="[^"]*p-headerBannerPc[^"]*"[^>]*>([\s\S]*?)<\/ul>\s*<\/div>/i
+  );
+  if (!bannerBlockMatch) {
+    campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner: null });
+    return null;
+  }
+
+  const itemMatch = bannerBlockMatch[1].match(
+    /<li[^>]*class="[^"]*p-headerBannerPc__item[^"]*"([^>]*)>([\s\S]*?)<\/li>/i
+  );
+  if (!itemMatch) {
+    campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner: null });
+    return null;
+  }
+
+  const liAttrs = itemMatch[1];
+  const liBody = itemMatch[2];
+  const hrefMatch = liBody.match(/<a[^>]*href="([^"]+)"/i);
+  if (!hrefMatch) {
+    campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner: null });
+    return null;
+  }
+
+  const url = normalizeUrl(decodeHtmlEntities(hrefMatch[1]));
+  const bgMatch = liAttrs.match(/background-color:\s*([^;"]+)/i);
+  const imgMatch = liBody.match(/<img[^>]*class="[^"]*p-headerBannerPc__image[^"]*"[^>]*>/i);
+  const srcMatch = imgMatch ? imgMatch[0].match(/src="([^"]+)"/i) : null;
+  const altMatch = imgMatch ? imgMatch[0].match(/alt="([^"]+)"/i) : null;
+  const limitMatch = liBody.match(
+    /<div[^>]*class="[^"]*p-headerBannerPc__limitContent[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+  );
+
+  let banner: StoreCampaignBanner = {
+    url,
+    bannerImageUrl: srcMatch ? normalizeUrl(decodeHtmlEntities(srcMatch[1])) : '',
+    bgColor: bgMatch ? bgMatch[1].trim() : undefined,
+    limitText: limitMatch ? htmlToPlainText(limitMatch[1]).replace(/\s+/g, ' ').trim() : undefined,
+    title: altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '限时促销活动'
+  };
+
+  try {
+    const campRes = await session.defaultSession.fetch(url, {
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': getAcceptLanguageHeader()
+      }
+    });
+    if (campRes.ok) {
+      const campHtml = await campRes.text();
+      banner = parseCampaignHeroFromHtml(campHtml, banner);
+    }
+  } catch {
+    // Keep header banner fields if campaign detail fetch fails
+  }
+
+  campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner });
+  return banner;
+}
+
+export async function fetchStoreCampaign(
+  site: StoreSite,
+  campaignUrl: string,
+  page = 1,
+  order: StoreSortOrder = 'trend'
+): Promise<StoreCampaignPageData> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+
+  let targetUrl = campaignUrl;
+  try {
+    const parsed = new URL(campaignUrl);
+    if (parsed.pathname.includes('/=/')) {
+      let p = parsed.pathname;
+      if (/\/order\/[^/]+/.test(p)) {
+        p = p.replace(/\/order\/[^/]+/, `/order/${order}`);
+      } else {
+        p = `${p.replace(/\/$/, '')}/order/${order}`;
+      }
+      if (/\/page\/\d+/.test(p)) {
+        p = p.replace(/\/page\/\d+/, `/page/${page}`);
+      } else if (page > 1) {
+        p = `${p.replace(/\/$/, '')}/page/${page}`;
+      }
+      parsed.pathname = p;
+      targetUrl = parsed.toString();
+    } else {
+      if (order && order !== 'trend') {
+        parsed.searchParams.set('order', order);
+      }
+      if (page > 1) {
+        parsed.searchParams.set('page', String(page));
+      }
+      targetUrl = parsed.toString();
+    }
+  } catch {
+    targetUrl = campaignUrl;
+  }
+
+  const res = await session.defaultSession.fetch(targetUrl, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': getAcceptLanguageHeader()
+    }
+  });
+  if (!res.ok) {
+    throw new Error(`促销活动页加载失败 (HTTP ${res.status})`);
+  }
+  const html = await res.text();
+  const campaign = parseCampaignHeroFromHtml(html, { url: campaignUrl });
+
+  const listStart = html.indexOf('id="search_result_list"');
+  const listChunk = listStart >= 0 ? html.slice(listStart) : html;
+  const workIds = extractProductIdsFromHtml(listChunk, 30);
+  const works = workIds.length > 0 ? await hydrateWorkIds(workIds, site, 30) : [];
+  const hasMore =
+    new RegExp(`page/${page + 1}(?:\\b|/|")|page=${page + 1}(?:\\b|&|")`, 'i').test(html) ||
+    workIds.length >= 24;
+
+  return { campaign, works, hasMore };
 }

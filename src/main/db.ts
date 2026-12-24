@@ -68,9 +68,23 @@ export async function initDatabase(): Promise<void> {
       status TEXT DEFAULT 'not_installed',
       has_update INTEGER DEFAULT 0,
       is_owned INTEGER DEFAULT 0,
+      library_category TEXT DEFAULT '',
+      download_url TEXT DEFAULT '',
       created_at TEXT NOT NULL
     );
   `);
+
+  // Safe migration for existing databases
+  try {
+    db.run("ALTER TABLE works ADD COLUMN library_category TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.run("ALTER TABLE works ADD COLUMN download_url TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
 
   const defaults = getDefaultSettings();
   const current = getSettings();
@@ -167,7 +181,18 @@ interface RawWorkRow {
   status: string;
   has_update: number;
   is_owned: number;
+  library_category?: string;
+  download_url?: string;
   created_at: string;
+}
+
+function inferLibraryCategory(row: RawWorkRow): WorkRecord['libraryCategory'] {
+  const raw = (row.library_category || '').trim();
+  if (raw === 'dlsite' || raw === 'trial_cien' || raw === 'local') return raw;
+  const id = (row.work_id || '').toUpperCase();
+  if (id.startsWith('LOCAL_')) return 'local';
+  if (id.startsWith('TRIAL_') || id.startsWith('CIEN_')) return 'trial_cien';
+  return 'dlsite';
 }
 
 function mapRowToWork(row: RawWorkRow): WorkRecord {
@@ -201,6 +226,8 @@ function mapRowToWork(row: RawWorkRow): WorkRecord {
     status: (row.status as WorkRecord['status']) || 'not_installed',
     hasUpdate: Boolean(row.has_update),
     isOwned: Boolean(row.is_owned),
+    libraryCategory: inferLibraryCategory(row),
+    downloadUrl: row.download_url || '',
     createdAt: row.created_at
   };
 }
@@ -249,6 +276,11 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
     status: input.status ?? existing?.status ?? 'not_installed',
     hasUpdate: input.hasUpdate ?? existing?.hasUpdate ?? false,
     isOwned: input.isOwned ?? existing?.isOwned ?? false,
+    libraryCategory:
+      input.libraryCategory ??
+      existing?.libraryCategory ??
+      (id.startsWith('LOCAL_') ? 'local' : id.startsWith('TRIAL_') || id.startsWith('CIEN_') ? 'trial_cien' : 'dlsite'),
+    downloadUrl: input.downloadUrl ?? existing?.downloadUrl ?? '',
     createdAt: existing?.createdAt ?? now
   };
 
@@ -258,8 +290,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       cover_url, product_url, tags_json, remote_version, remote_updated_at,
       installed_version, installed_at, install_dir, exe_path, use_locale_emulator,
       save_engine, save_source_path, save_last_synced_at, play_time_sec, last_played_at,
-      status, has_update, is_owned, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, has_update, is_owned, library_category, download_url, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       merged.workId,
       merged.title,
@@ -284,6 +316,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       merged.status,
       merged.hasUpdate ? 1 : 0,
       merged.isOwned ? 1 : 0,
+      merged.libraryCategory || 'dlsite',
+      merged.downloadUrl || '',
       merged.createdAt
     ]
   );
@@ -295,4 +329,76 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
 export function deleteWorkRow(workId: string): void {
   requireDb().run('DELETE FROM works WHERE work_id = ?', [workId.toUpperCase()]);
   persistDb();
+}
+
+export function getLibraryCollections(): import('../shared/types').LibraryCollection[] {
+  const row = queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['library_collections']);
+  if (!row?.value) return [];
+  try {
+    const parsed = JSON.parse(row.value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLibraryCollections(
+  collections: import('../shared/types').LibraryCollection[]
+): import('../shared/types').LibraryCollection[] {
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'library_collections',
+    JSON.stringify(collections)
+  ]);
+  persistDb();
+  return collections;
+}
+
+export function getDownloadHistory(): import('../shared/types').DownloadHistoryItem[] {
+  const row = queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['download_history']);
+  if (!row?.value) return [];
+  try {
+    const parsed = JSON.parse(row.value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addDownloadHistory(
+  item: Omit<import('../shared/types').DownloadHistoryItem, 'id' | 'timestamp'>
+): import('../shared/types').DownloadHistoryItem[] {
+  const list = getDownloadHistory();
+  const entry: import('../shared/types').DownloadHistoryItem = {
+    ...item,
+    id: `dl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toISOString()
+  };
+  const next = [entry, ...list].slice(0, 120);
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'download_history',
+    JSON.stringify(next)
+  ]);
+  persistDb();
+  return next;
+}
+
+export function deleteDownloadHistoryItem(
+  id: string
+): import('../shared/types').DownloadHistoryItem[] {
+  const next = getDownloadHistory().filter((item) => item.id !== id);
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'download_history',
+    JSON.stringify(next)
+  ]);
+  persistDb();
+  return next;
+}
+
+export function clearDownloadHistory(): import('../shared/types').DownloadHistoryItem[] {
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'download_history',
+    '[]'
+  ]);
+  persistDb();
+  return [];
 }

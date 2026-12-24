@@ -1,11 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { BrowserWindow, shell } from 'electron';
+import { app, BrowserWindow, shell } from 'electron';
 import { getSettings, getWork, upsertWork } from './db';
 import { backupSavesToVault, restoreSavesBeforeLaunch } from './saveVault';
 
 const runningGames = new Set<string>();
+
+function resolveLocaleEmulatorPath(configuredPath?: string): string {
+  if (configuredPath && fs.existsSync(configuredPath)) {
+    return configuredPath;
+  }
+  const candidates = [
+    path.join(app.getAppPath(), 'resources', 'locale-emulator', 'LEProc.exe'),
+    path.join(process.resourcesPath || '', 'locale-emulator', 'LEProc.exe'),
+    path.join(process.cwd(), 'resources', 'locale-emulator', 'LEProc.exe')
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return '';
+}
 
 export async function launchWork(
   workId: string,
@@ -43,13 +58,14 @@ export async function launchWork(
   const cwd = path.dirname(work.exePath);
 
   if (work.useLocaleEmulator) {
-    if (!settings.localeEmulatorPath || !fs.existsSync(settings.localeEmulatorPath)) {
+    const lePath = resolveLocaleEmulatorPath(settings.localeEmulatorPath);
+    if (!lePath) {
       return {
         ok: false,
-        message: '已开启日区转区启动，但尚未在「设置」中配置 Locale Emulator (LEProc.exe) 路径'
+        message: '未找到内置或自定义的 Locale Emulator (LEProc.exe)，请在「设置」中检查路径'
       };
     }
-    command = settings.localeEmulatorPath;
+    command = lePath;
     args = ['-run', work.exePath];
   }
 

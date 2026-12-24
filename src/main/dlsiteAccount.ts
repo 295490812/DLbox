@@ -1,5 +1,7 @@
 import { BrowserWindow, session } from 'electron';
 import type {
+  CartItem,
+  CartPageData,
   OwnedCoupon,
   StoreSite,
   StoreWorkItem,
@@ -188,6 +190,182 @@ export async function getUserProfile(): Promise<UserProfile> {
   return { loggedIn: true, displayName, avatarUrl, points };
 }
 
+function decodeBasicHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isNaN(code) ? '' : String.fromCodePoint(code);
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isNaN(code) ? '' : String.fromCodePoint(code);
+    });
+}
+
+function htmlToPlainLines(fragment: string): string {
+  const cleaned = fragment
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|dd|dt|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return decodeBasicHtmlEntities(cleaned)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+interface ParsedUpgradeExtra {
+  updatedAt?: string;
+  updateTags: string[];
+  updateComment?: string;
+}
+
+function parseUpgradeDetailsFromHtml(html: string): Map<string, ParsedUpgradeExtra> {
+  const map = new Map<string, ParsedUpgradeExtra>();
+  if (!html) return map;
+
+  // Locate each unique work ID's first appearance in the upgrade list
+  const idRegex = /product_id\/([A-Z]{2}\d{5,9})/gi;
+  const occurrences: { id: string; index: number }[] = [];
+  const seenPos = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = idRegex.exec(html)) !== null) {
+    const id = m[1].toUpperCase();
+    if (!seenPos.has(id)) {
+      seenPos.add(id);
+      occurrences.push({ id, index: m.index });
+    }
+  }
+
+  const knownTagRe =
+    /(修改错字|BUG修复|内容添加|新增内容|图像修正|画像修正|音声修正|声音修正|文本修正|功能添加|其他修正|誤字修正|バグ修正|内容追加|高画質化|音声追加|機能追加|仕様変更|テキスト修正|不具合修正|その他)/g;
+
+  const ignoreUiWords = new Set([
+    '下载',
+    'ダウンロード',
+    'download',
+    '更新履历',
+    '更新履歴',
+    '版本信息',
+    'バージョンアップ情報',
+    '作品信息',
+    '作品情報',
+    'dlsite',
+    '已购买',
+    '購入済み',
+    'play',
+    '查看',
+    '详细',
+    '詳細'
+  ]);
+
+  for (let i = 0; i < occurrences.length; i++) {
+    const { id, index } = occurrences[i];
+    const nextIndex = i + 1 < occurrences.length ? occurrences[i + 1].index : html.length;
+    const chunk = html.slice(index, Math.min(nextIndex, index + 6000));
+
+    // 1. Extract update date (e.g. 2026年12月21日 or 2026/12/21)
+    let updatedAt: string | undefined;
+    const dateMatch = chunk.match(/(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?/);
+    if (dateMatch) {
+      const y = dateMatch[1];
+      const mo = dateMatch[2].padStart(2, '0');
+      const d = dateMatch[3].padStart(2, '0');
+      updatedAt = `${y}-${mo}-${d}`;
+    }
+
+    // 2. Extract update category tags
+    const tags: string[] = [];
+    const addTag = (raw: string) => {
+      const t = raw.replace(/\s+/g, ' ').trim();
+      if (!t || t.length > 18) return;
+      if (ignoreUiWords.has(t.toLowerCase())) return;
+      if (/^[A-Z]{2}\d{5,9}$/i.test(t)) return;
+      if (/^\d{4}[年/-]\d{1,2}[月/-]\d{1,2}/.test(t)) return;
+      if (!tags.includes(t)) tags.push(t);
+    };
+
+    const tagElRe =
+      /<(?:span|li|dd|div)[^>]*class="[^"]*(?:update_type|upgrade_type|work_update_type|icon_update|update_icon|update_tag|badge|label)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|li|dd|div)>/gi;
+    let tm: RegExpExecArray | null;
+    while ((tm = tagElRe.exec(chunk)) !== null) {
+      const text = htmlToPlainLines(tm[1]);
+      for (const line of text.split('\n')) {
+        addTag(line);
+      }
+    }
+
+    // Also match known DLsite update tag labels inside short elements
+    const shortElRe = /<(?:span|li|dd|p|div)[^>]*>([^<]{2,18})<\/(?:span|li|dd|p|div)>/gi;
+    while ((tm = shortElRe.exec(chunk)) !== null) {
+      const text = decodeBasicHtmlEntities(tm[1]).trim();
+      if (knownTagRe.test(text)) {
+        knownTagRe.lastIndex = 0;
+        addTag(text);
+      }
+      knownTagRe.lastIndex = 0;
+    }
+
+    // 3. Extract update comment / changelog body
+    let updateComment = '';
+    const commentPatterns = [
+      /<(?:div|p|td|dd)[^>]*class="[^"]*(?:update_comment|work_update_comment|upgrade_comment|update_text|upgrade_text|work_update_text|update_body|update_detail|comment_text|comment)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|p|td|dd)>/i,
+      /<td[^>]*class="[^"]*(?:info|note|message|desc)[^"]*"[^>]*>([\s\S]*?)<\/td>/i
+    ];
+    for (const re of commentPatterns) {
+      const cm = chunk.match(re);
+      if (cm?.[1]) {
+        const parsed = htmlToPlainLines(cm[1]);
+        if (parsed && parsed.length >= 2) {
+          updateComment = parsed;
+          break;
+        }
+      }
+    }
+
+    // Fallback: take text right after the update date up to end of row/block
+    if (!updateComment && dateMatch && dateMatch.index !== undefined) {
+      let afterDate = chunk.slice(dateMatch.index + dateMatch[0].length);
+      // Stop before footer/pagination/sidebar markers if this is the last item
+      const stopIdx = afterDate.search(/<(?:footer|nav|aside)|class="[^"]*(?:page_no|pagination|footer|pager|guide_box|mypage_menu)[^"]*"/i);
+      if (stopIdx > 0) afterDate = afterDate.slice(0, stopIdx);
+      // Strip buttons/links that are just "下载" / "Download"
+      afterDate = afterDate
+        .replace(/<a[^>]*>\s*(?:下载|ダウンロード|Download)\s*<\/a>/gi, '')
+        .replace(/<button[\s\S]*?<\/button>/gi, '');
+      const rawLines = htmlToPlainLines(afterDate)
+        .split('\n')
+        .filter((line) => {
+          const low = line.toLowerCase();
+          if (ignoreUiWords.has(low)) return false;
+          if (tags.includes(line)) return false;
+          if (/^[A-Z]{2}\d{5,9}$/i.test(line)) return false;
+          if (/^\d{4}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?$/.test(line)) return false;
+          return true;
+        });
+      if (rawLines.length > 0) {
+        updateComment = rawLines.slice(0, 12).join('\n');
+      }
+    }
+
+    map.set(id, {
+      updatedAt,
+      updateTags: tags,
+      updateComment: updateComment || undefined
+    });
+  }
+
+  return map;
+}
+
 export async function fetchUpgradeNotifications(): Promise<UpgradeNotification[]> {
   await ensureAdultCookie();
   const urls = [
@@ -197,12 +375,20 @@ export async function fetchUpgradeNotifications(): Promise<UpgradeNotification[]
 
   const seen = new Set<string>();
   const orderedIds: string[] = [];
+  const detailMap = new Map<string, ParsedUpgradeExtra>();
 
   for (const url of urls) {
     try {
       const html = await fetchAuthedHtml(url);
       if (!html) continue;
-      for (const id of extractProductIdsFromHtml(html, 30)) {
+      const parsedMap = parseUpgradeDetailsFromHtml(html);
+      for (const [id, extra] of parsedMap.entries()) {
+        const existing = detailMap.get(id);
+        if (!existing || (!existing.updateComment && extra.updateComment)) {
+          detailMap.set(id, extra);
+        }
+      }
+      for (const id of extractProductIdsFromHtml(html, 50)) {
         if (!seen.has(id)) {
           seen.add(id);
           orderedIds.push(id);
@@ -214,18 +400,21 @@ export async function fetchUpgradeNotifications(): Promise<UpgradeNotification[]
   }
 
   if (orderedIds.length === 0) return [];
-  const hydrated = await hydrateWorkIds(orderedIds.slice(0, 20), 'maniax', 6);
+  const hydrated = await hydrateWorkIds(orderedIds.slice(0, 40), 'maniax', 8);
 
   return hydrated.map((item) => {
     const local = getWork(item.workId);
+    const extra = detailMap.get(item.workId.toUpperCase());
     return {
       workId: item.workId,
       title: item.title,
       circleName: item.circleName,
       coverUrl: item.coverUrl,
       productUrl: item.productUrl,
-      updatedAt: item.remoteUpdatedAt,
-      isInstalled: Boolean(local?.status === 'installed')
+      updatedAt: extra?.updatedAt || item.remoteUpdatedAt,
+      isInstalled: Boolean(local?.status === 'installed'),
+      updateTags: extra?.updateTags && extra.updateTags.length > 0 ? extra.updateTags : undefined,
+      updateComment: extra?.updateComment
     };
   });
 }
@@ -332,6 +521,10 @@ async function fetchWishlistIds(): Promise<string[]> {
 }
 
 async function fetchCartIds(): Promise<string[]> {
+  const entries = await fetchParsedCartEntries();
+  if (entries.length > 0) {
+    return entries.map((e) => e.workId);
+  }
   await ensureAdultCookie();
   const urls = [
     'https://www.dlsite.com/maniax/cart',
@@ -1002,9 +1195,203 @@ export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
   };
 }
 
+interface ParsedCartEntry {
+  workId: string;
+  selectedForCheckout: boolean;
+  moveLaterUrl?: string;
+  moveCartUrl?: string;
+  deleteUrl?: string;
+}
+
+let cachedMoveLaterTemplate = '';
+let cachedMoveCartTemplate = '';
+
+function extractHrefByClass(chunk: string, cls: string): string | undefined {
+  const re1 = new RegExp(`<a[^>]*class="[^"]*\\b${cls}\\b[^"]*"[^>]*href="([^"]+)"`, 'i');
+  const re2 = new RegExp(`<a[^>]*href="([^"]+)"[^>]*class="[^"]*\\b${cls}\\b[^"]*"`, 'i');
+  const m = chunk.match(re1) || chunk.match(re2);
+  if (!m) return undefined;
+  const raw = m[1].replace(/&amp;/g, '&').trim();
+  if (!raw || raw.startsWith('#') || raw.startsWith('javascript:')) return undefined;
+  return raw.startsWith('http') ? raw : `https://www.dlsite.com${raw.startsWith('/') ? '' : '/'}${raw}`;
+}
+
+function parseCartEntriesFromHtml(html: string): ParsedCartEntry[] {
+  const liRe = /<li[^>]*id="(buy_now|buy_later)_([RVB]J\d{6,8})"[^>]*>/gi;
+  const matches: { index: number; tag: string; section: 'buy_now' | 'buy_later'; workId: string }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = liRe.exec(html)) !== null) {
+    matches.push({
+      index: m.index,
+      tag: m[0],
+      section: m[1].toLowerCase() === 'buy_now' ? 'buy_now' : 'buy_later',
+      workId: m[2].toUpperCase()
+    });
+  }
+
+  const results: ParsedCartEntry[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    const nextIdx = i + 1 < matches.length ? matches[i + 1].index : Math.min(html.length, cur.index + 8000);
+    const chunk = html.slice(cur.index, Math.min(nextIdx, cur.index + 8000));
+
+    const moveLaterUrl = extractHrefByClass(chunk, 'link_move_later');
+    const moveCartUrl = extractHrefByClass(chunk, 'link_move_cart');
+    const deleteUrl = extractHrefByClass(chunk, 'link_delete');
+
+    if (moveLaterUrl && moveLaterUrl.toUpperCase().includes(cur.workId)) {
+      cachedMoveLaterTemplate = moveLaterUrl.replace(new RegExp(cur.workId, 'gi'), '{WORK_ID}');
+    }
+    if (moveCartUrl && moveCartUrl.toUpperCase().includes(cur.workId)) {
+      cachedMoveCartTemplate = moveCartUrl.replace(new RegExp(cur.workId, 'gi'), '{WORK_ID}');
+    }
+
+    // DLsite puts both #buy_now_ID and #buy_later_ID in DOM and hides the inactive one
+    if (/_removed|display\s*:\s*none/i.test(cur.tag)) {
+      continue;
+    }
+
+    results.push({
+      workId: cur.workId,
+      selectedForCheckout: cur.section === 'buy_now',
+      moveLaterUrl,
+      moveCartUrl,
+      deleteUrl
+    });
+  }
+
+  return results;
+}
+
+async function fetchParsedCartEntries(): Promise<ParsedCartEntry[]> {
+  await ensureAdultCookie();
+  const urls = ['https://www.dlsite.com/maniax/cart', 'https://www.dlsite.com/home/cart'];
+  const byId = new Map<string, ParsedCartEntry>();
+
+  for (const url of urls) {
+    try {
+      const html = await fetchAuthedHtml(url);
+      if (!html) continue;
+      for (const entry of parseCartEntriesFromHtml(html)) {
+        const existing = byId.get(entry.workId);
+        if (!existing) {
+          byId.set(entry.workId, entry);
+        } else if (!existing.selectedForCheckout && entry.selectedForCheckout) {
+          byId.set(entry.workId, entry);
+        } else {
+          byId.set(entry.workId, {
+            ...existing,
+            moveLaterUrl: existing.moveLaterUrl || entry.moveLaterUrl,
+            moveCartUrl: existing.moveCartUrl || entry.moveCartUrl,
+            deleteUrl: existing.deleteUrl || entry.deleteUrl
+          });
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+async function execCartActionGet(url: string, site: StoreSite = 'maniax'): Promise<boolean> {
+  const res = await session.defaultSession.fetch(url, {
+    method: 'GET',
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+      'X-Requested-With': 'XMLHttpRequest',
+      Referer: `https://www.dlsite.com/${site}/cart`
+    }
+  });
+  return res.ok;
+}
+
+export async function fetchCartData(): Promise<CartPageData> {
+  const [entries, coupons] = await Promise.all([
+    fetchParsedCartEntries(),
+    fetchOwnedCoupons().catch(() => [] as OwnedCoupon[])
+  ]);
+
+  if (entries.length === 0) {
+    return { items: [], coupons };
+  }
+
+  const ids = entries.map((e) => e.workId);
+  const hydrated = await hydrateWorkIds(ids.slice(0, 60), 'maniax', 10);
+  const entryMap = new Map(entries.map((e) => [e.workId, e]));
+
+  const items: CartItem[] = hydrated.map((w) => {
+    const e = entryMap.get(w.workId.toUpperCase());
+    return {
+      ...w,
+      selectedForCheckout: e ? e.selectedForCheckout : false,
+      moveLaterUrl: e?.moveLaterUrl,
+      moveCartUrl: e?.moveCartUrl,
+      deleteUrl: e?.deleteUrl
+    };
+  });
+
+  return { items, coupons };
+}
+
 export async function fetchCart(): Promise<StoreWorkItem[]> {
-  const ids = await fetchCartIds();
-  return hydrateWorkIds(ids.slice(0, 30), 'maniax', 6);
+  const data = await fetchCartData();
+  return data.items;
+}
+
+export async function setCartItemSelected(
+  workId: string,
+  selected: boolean,
+  site: StoreSite = 'maniax',
+  actionUrl?: string
+): Promise<{ ok: boolean; message: string }> {
+  await ensureAdultCookie();
+  const id = workId.toUpperCase();
+  try {
+    let targetUrl = actionUrl;
+    if (!targetUrl) {
+      const tpl = selected ? cachedMoveCartTemplate : cachedMoveLaterTemplate;
+      if (tpl) {
+        targetUrl = tpl.replace(/\{WORK_ID\}/g, id);
+      }
+    }
+    if (!targetUrl) {
+      const entries = await fetchParsedCartEntries();
+      const found = entries.find((e) => e.workId === id);
+      targetUrl = selected ? found?.moveCartUrl : found?.moveLaterUrl;
+    }
+
+    if (targetUrl) {
+      const ok = await execCartActionGet(targetUrl, site);
+      if (ok) {
+        return {
+          ok: true,
+          message: selected ? `已勾选 ${id} 加入本次结算` : `已取消勾选 ${id}`
+        };
+      }
+    }
+
+    if (selected) {
+      // Fallback for moving to active checkout cart
+      const res = await postCartAjax(site, { mode: 'cart', obj_nocheck: '1', product_id: id }, false);
+      if (res.ok) {
+        return { ok: true, message: `已勾选 ${id} 加入本次结算` };
+      }
+    }
+
+    return {
+      ok: false,
+      message: selected ? `勾选 ${id} 失败，请确认已登录 DLsite` : `取消勾选 ${id} 失败，请确认已登录 DLsite`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `更新勾选状态失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
 }
 
 export async function addToCart(
@@ -1020,7 +1407,9 @@ export async function addToCart(
       false
     );
     if (res.ok) {
-      return { ok: true, message: `已将 ${id} 加入购物车` };
+      // Automatically park newly added items into DLsite's "buy later" so they appear unchecked in our cart
+      await setCartItemSelected(id, false, site).catch(() => {});
+      return { ok: true, message: `已将 ${id} 加入购物车（默认未勾选结算）` };
     }
     return { ok: false, message: res.msg || `加入购物车失败 (${id})` };
   } catch (err) {
@@ -1033,16 +1422,35 @@ export async function addToCart(
 
 export async function removeFromCart(
   workId: string,
-  site: StoreSite = 'maniax'
+  site: StoreSite = 'maniax',
+  deleteUrl?: string
 ): Promise<{ ok: boolean; message: string }> {
   await ensureAdultCookie();
   const id = workId.toUpperCase();
   try {
+    if (deleteUrl) {
+      const ok = await execCartActionGet(deleteUrl, site);
+      if (ok) {
+        return { ok: true, message: `已将 ${id} 移出购物车` };
+      }
+    }
+
     const res = await postCartAjax(
       site,
       { mode: 'cart_remove', obj_nocheck: '1', product_id: id },
       false
     );
+
+    // Also check if the item lives in "buy later" and remove via its live deleteUrl
+    const entries = await fetchParsedCartEntries().catch(() => []);
+    const remaining = entries.find((e) => e.workId === id);
+    if (remaining?.deleteUrl) {
+      const ok = await execCartActionGet(remaining.deleteUrl, site);
+      if (ok) {
+        return { ok: true, message: `已将 ${id} 移出购物车` };
+      }
+    }
+
     if (res.ok) {
       return { ok: true, message: `已将 ${id} 移出购物车` };
     }

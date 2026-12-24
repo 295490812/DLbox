@@ -25,6 +25,9 @@ const api: DlsiteClientApi = {
     ipcRenderer.invoke('store:feed', site, mode, query, filters),
   fetchStoreWorkDetail: (site, workId) => ipcRenderer.invoke('store:workDetail', site, workId),
   fetchSingleStoreWork: (site, workId) => ipcRenderer.invoke('store:singleWork', site, workId),
+  fetchGenreList: (site) => ipcRenderer.invoke('store:genreList', site),
+  fetchStoreCampaign: (site, campaignUrl, page, order) =>
+    ipcRenderer.invoke('store:campaign', site, campaignUrl, page, order),
   fetchCircleProfile: (site, makerId, order, page, lang) =>
     ipcRenderer.invoke('store:circleProfile', site, makerId, order, page, lang),
   followCircle: (site, makerId) => ipcRenderer.invoke('store:followCircle', site, makerId),
@@ -36,26 +39,38 @@ const api: DlsiteClientApi = {
   fetchWishlist: () => ipcRenderer.invoke('account:wishlist'),
   fetchWishlistData: (limit) => ipcRenderer.invoke('account:wishlistData', limit),
   fetchCart: () => ipcRenderer.invoke('account:cart'),
+  fetchCartData: () => ipcRenderer.invoke('account:cartData'),
+  setCartItemSelected: (workId, selected, site, actionUrl) =>
+    ipcRenderer.invoke('account:setCartSelected', workId, selected, site, actionUrl),
   getCartAndWishlistIds: () => ipcRenderer.invoke('account:cartAndWishlistIds'),
   addToCart: (workId, site) => ipcRenderer.invoke('account:addToCart', workId, site),
-  removeFromCart: (workId, site) => ipcRenderer.invoke('account:removeFromCart', workId, site),
+  removeFromCart: (workId, site, deleteUrl) =>
+    ipcRenderer.invoke('account:removeFromCart', workId, site, deleteUrl),
   addToWishlist: (workId, site) => ipcRenderer.invoke('account:addToWishlist', workId, site),
   removeFromWishlist: (workId, site) => ipcRenderer.invoke('account:removeFromWishlist', workId, site),
   addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
 
   listWorks: () => ipcRenderer.invoke('library:list'),
+  importLocalWork: (input) => ipcRenderer.invoke('library:importLocal', input),
+  getCollections: () => ipcRenderer.invoke('library:getCollections'),
+  saveCollections: (collections) => ipcRenderer.invoke('library:saveCollections', collections),
   updateWorkConfig: (workId, patch) => ipcRenderer.invoke('library:updateConfig', workId, patch),
   removeWorkFromLibrary: (workId, deleteFiles, deleteSaves) =>
     ipcRenderer.invoke('library:remove', workId, deleteFiles, deleteSaves),
 
   installOrUpdateWork: (workId, customArchivePath) =>
     ipcRenderer.invoke('work:installOrUpdate', workId, customArchivePath),
+  downloadTrialWork: (input) => ipcRenderer.invoke('work:downloadTrial', input),
+  getDownloadHistory: () => ipcRenderer.invoke('downloads:getHistory'),
+  deleteDownloadHistoryItem: (id) => ipcRenderer.invoke('downloads:deleteHistoryItem', id),
+  clearDownloadHistory: () => ipcRenderer.invoke('downloads:clearHistory'),
   checkUpdate: (workId) => ipcRenderer.invoke('work:checkUpdate', workId),
   checkAllUpdates: () => ipcRenderer.invoke('work:checkAllUpdates'),
   uninstallWork: (workId, deleteSaves) => ipcRenderer.invoke('work:uninstall', workId, deleteSaves),
 
   launchWork: (workId) => ipcRenderer.invoke('work:launch', workId),
+  createDesktopShortcut: (workId) => ipcRenderer.invoke('work:createDesktopShortcut', workId),
   getSaveVaultInfo: (workId) => ipcRenderer.invoke('saves:info', workId),
   syncSavesToVault: (workId) => ipcRenderer.invoke('saves:backup', workId),
   restoreSavesFromVault: (workId) => ipcRenderer.invoke('saves:restore', workId),

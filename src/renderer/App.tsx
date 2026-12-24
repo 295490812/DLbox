@@ -3,22 +3,30 @@ import {
   ArrowLeft,
   ArrowRight,
   Bell,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   Coins,
   Download,
   ExternalLink,
   FolderOpen,
+  FolderPlus,
   Gamepad2,
   Globe,
   HardDrive,
   Heart,
+  LayoutGrid,
   Lock,
   LogIn,
   LogOut,
   Minus,
   Play,
+  PlayCircle,
+  Plus,
   RefreshCw,
   RotateCw,
   Save,
+  Search,
   Settings as SettingsIcon,
   ShoppingCart,
   Square,
@@ -31,7 +39,10 @@ import {
 import type {
   AppLocale,
   AppSettings,
+  DownloadHistoryItem,
   DownloadProgressEvent,
+  LibraryCategory,
+  LibraryCollection,
   LoginStatus,
   SaveVaultInfo,
   UpgradeNotification,
@@ -44,11 +55,12 @@ import LoginGate from './LoginGate';
 import MyPageView from './MyPageView';
 import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
 
-type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'mypage' | 'points' | 'settings';
+type TabKey = 'store' | 'cien' | 'downloads' | 'library' | 'wishlist' | 'cart' | 'mypage' | 'points' | 'settings';
 
 type AppNavEntry =
   | { tab: 'store'; storeRoute: StoreRoute }
   | { tab: 'cien'; url?: string }
+  | { tab: 'downloads' }
   | { tab: 'library'; workId?: string }
   | { tab: 'wishlist' }
   | { tab: 'cart' }
@@ -127,12 +139,34 @@ function MainApp() {
   const [works, setWorks] = useState<WorkRecord[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [cachedR18, setCachedR18] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('dlsite_last_r18_enabled');
+      if (saved === 'false') return false;
+      if (saved === 'true') return true;
+    } catch {
+      // Ignore storage errors
+    }
+    return false;
+  });
+  const [cachedLocale, setCachedLocale] = useState<AppLocale>(() => {
+    try {
+      const saved = window.localStorage.getItem('dlsite_last_locale') as AppLocale | null;
+      if (saved === 'zh-cn' || saved === 'zh-tw' || saved === 'ja-jp' || saved === 'en-us') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 'zh-cn';
+  });
   const [loginStatus, setLoginStatus] = useState<LoginStatus>({
     loggedIn: false,
     cookieCount: 0,
     message: ''
   });
   const [progressMap, setProgressMap] = useState<Record<string, DownloadProgressEvent>>({});
+  const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>([]);
   const [vaultInfo, setVaultInfo] = useState<SaveVaultInfo | null>(null);
   const [toast, setToast] = useState<string>('');
   const [userProfile, setUserProfile] = useState<UserProfile>({
@@ -141,15 +175,52 @@ function MainApp() {
     avatarUrl: ''
   });
   const [upgrades, setUpgrades] = useState<UpgradeNotification[]>([]);
+  const [myPageSubView, setMyPageSubView] = useState<'home' | 'upgrade'>('home');
   const [bellOpen, setBellOpen] = useState(false);
+  const bellBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [bellPos, setBellPos] = useState<{ top: number; right: number }>({ top: 38, right: 200 });
   const [loadingUpgrades, setLoadingUpgrades] = useState(false);
 
-  // Library filters
+  // Library Steam-style view & filters
+  const [libraryViewMode, setLibraryViewMode] = useState<'home' | 'detail'>('home');
   const [searchQuery, setSearchQuery] = useState('');
-  const [typeFilter, setTypeFilter] = useState<WorkType | 'all'>('all');
+  const [selectedTypes, setSelectedTypes] = useState<WorkType[]>(['game', 'voice', 'comic', 'cg', 'other']);
+  const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
+  const typeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [groupByCollections, setGroupByCollections] = useState(true);
+  const [groupByCategory, setGroupByCategory] = useState(true);
+  const [sortByRecent, setSortByRecent] = useState(false);
   const [onlyInstalled, setOnlyInstalled] = useState(false);
+  const [collections, setCollections] = useState<LibraryCollection[]>([]);
+  const [collapsedCollections, setCollapsedCollections] = useState<Record<string, boolean>>({});
+  const [activeHomeCollectionId, setActiveHomeCollectionId] = useState<string>('');
+  const [newCollectionModal, setNewCollectionModal] = useState<{ open: boolean; attachWorkId?: string }>({
+    open: false
+  });
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; work: WorkRecord } | null>(null);
+  const [removeModalTarget, setRemoveModalTarget] = useState<WorkRecord | null>(null);
+  const [removeDeleteFiles, setRemoveDeleteFiles] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<LibraryCategory, boolean>>({
+    dlsite: false,
+    trial_cien: false,
+    local: false
+  });
+  const [expandedHomeSections, setExpandedHomeSections] = useState<Record<LibraryCategory, boolean>>({
+    dlsite: false,
+    trial_cien: false,
+    local: false
+  });
   const [addIdInput, setAddIdInput] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Import local / trial / Ci-en modal
+  const [importModalCategory, setImportModalCategory] = useState<'trial_cien' | 'local' | null>(null);
+  const [importFolder, setImportFolder] = useState('');
+  const [importTitle, setImportTitle] = useState('');
+  const [importWorkType, setImportWorkType] = useState<WorkType>('game');
+  const [importRjId, setImportRjId] = useState('');
+  const [importingLocal, setImportingLocal] = useState(false);
 
   // Uninstall confirmation modal
   const [uninstallTarget, setUninstallTarget] = useState<WorkRecord | null>(null);
@@ -164,13 +235,17 @@ function MainApp() {
   const storeSiteRef = useRef<'maniax' | 'home'>('maniax');
   const [cienUrlDisplay, setCienUrlDisplay] = useState('https://ci-en.dlsite.com/');
   const pointsWebviewRef = useRef<any>(null);
+  const pendingPointsUrlRef = useRef<string | null>(null);
   const [pointsUrl, setPointsUrl] = useState('https://www.ptpt-dianshu.com/');
   const [pointsUrlDisplay, setPointsUrlDisplay] = useState('https://www.ptpt-dianshu.com/');
+
+  const effectiveR18 = settings ? settings.r18Enabled : cachedR18;
+  const effectiveLocale = settings?.locale ?? cachedLocale;
 
   const currentNavEntry = navStack.entries[navStack.index] || navStack.entries[0];
   const activeTab: TabKey = currentNavEntry.tab;
   activeTabRef.current = activeTab;
-  storeSiteRef.current = (settings?.r18Enabled ?? true) ? 'maniax' : 'home';
+  storeSiteRef.current = effectiveR18 ? 'maniax' : 'home';
   const currentStoreRoute: StoreRoute =
     currentNavEntry.tab === 'store' ? currentNavEntry.storeRoute : lastStoreRoute;
 
@@ -199,13 +274,15 @@ function MainApp() {
     } else if (entry.tab === 'points') {
       setPointsUrl(entry.url);
       setPointsUrlDisplay(entry.url);
+      pendingPointsUrlRef.current = entry.url;
       if (pointsWebviewRef.current?.loadURL) {
         try {
           if (pointsWebviewRef.current.getURL?.() !== entry.url) {
             pointsWebviewRef.current.loadURL(entry.url);
           }
+          pendingPointsUrlRef.current = null;
         } catch {
-          // Webview not ready yet
+          // Will apply on dom-ready
         }
       }
     }
@@ -230,6 +307,10 @@ function MainApp() {
     } else if (tab === 'cien') {
       pushNav({ tab: 'cien', url: cienUrlDisplay || cienHomeUrl });
     } else if (tab === 'library') {
+      if (workId) {
+        setSelectedWorkId(workId);
+        setLibraryViewMode('detail');
+      }
       pushNav({ tab: 'library', workId: workId ?? (selectedWorkId || undefined) });
     } else if (tab === 'points') {
       pushNav({ tab: 'points', url: pointsUrl });
@@ -255,13 +336,25 @@ function MainApp() {
 
   useEffect(() => {
     (async () => {
-      const [s, list, login, profile] = await Promise.all([
+      const [s, list, login, profile, savedCols, dlHist] = await Promise.all([
         window.dlsiteApi.getSettings(),
         window.dlsiteApi.listWorks(),
         window.dlsiteApi.getLoginStatus(),
-        window.dlsiteApi.getUserProfile()
+        window.dlsiteApi.getUserProfile(),
+        window.dlsiteApi.getCollections().catch(() => [] as LibraryCollection[]),
+        window.dlsiteApi.getDownloadHistory().catch(() => [] as DownloadHistoryItem[])
       ]);
       setSettings(s);
+      setCollections(savedCols);
+      setDownloadHistory(dlHist);
+      setCachedR18(s.r18Enabled);
+      setCachedLocale(s.locale);
+      try {
+        window.localStorage.setItem('dlsite_last_r18_enabled', String(s.r18Enabled));
+        window.localStorage.setItem('dlsite_last_locale', s.locale);
+      } catch {
+        // Ignore storage errors
+      }
       setWorks(list);
       setLoginStatus(login);
       setUserProfile(profile);
@@ -287,6 +380,9 @@ function MainApp() {
 
     const offProgress = window.dlsiteApi.onDownloadProgress((ev) => {
       setProgressMap((prev) => ({ ...prev, [ev.workId]: ev }));
+      if (ev.stage === 'done' || ev.stage === 'error') {
+        void window.dlsiteApi.getDownloadHistory().then(setDownloadHistory).catch(() => {});
+      }
     });
 
     const offWork = window.dlsiteApi.onWorkUpdated((updated) => {
@@ -344,9 +440,105 @@ function MainApp() {
     window.dlsiteApi.getSaveVaultInfo(selectedWork.workId).then(setVaultInfo);
   }, [selectedWork?.workId, selectedWork?.status, selectedWork?.saveSourcePath, selectedWork?.saveLastSyncedAt]);
 
+  useEffect(() => {
+    if (!typeDropdownOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (typeDropdownRef.current && !typeDropdownRef.current.contains(e.target as Node)) {
+        setTypeDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [typeDropdownOpen]);
+
+  const getWorkCategory = (w: WorkRecord): LibraryCategory => {
+    if (w.libraryCategory === 'dlsite' || w.libraryCategory === 'trial_cien' || w.libraryCategory === 'local') {
+      return w.libraryCategory;
+    }
+    const id = w.workId.toUpperCase();
+    if (id.startsWith('LOCAL_')) return 'local';
+    if (id.startsWith('TRIAL_') || id.startsWith('CIEN_')) return 'trial_cien';
+    return 'dlsite';
+  };
+
+  const workTypeCounts = useMemo(() => {
+    const counts: Record<WorkType, number> = { game: 0, voice: 0, comic: 0, cg: 0, other: 0 };
+    for (const w of works) {
+      counts[w.workType] = (counts[w.workType] || 0) + 1;
+    }
+    return counts;
+  }, [works]);
+
+  const toggleWorkType = (t: WorkType) => {
+    setSelectedTypes((prev) => {
+      if (prev.includes(t)) {
+        const next = prev.filter((x) => x !== t);
+        return next.length === 0 ? ['game', 'voice', 'comic', 'cg', 'other'] : next;
+      }
+      return [...prev, t];
+    });
+  };
+
+  const typeDropdownLabel = useMemo(() => {
+    if (selectedTypes.length === 5 || selectedTypes.length === 0) return '全部作品';
+    const order: WorkType[] = ['game', 'voice', 'comic', 'cg', 'other'];
+    const labels = order.filter((t) => selectedTypes.includes(t)).map((t) => WORK_TYPE_LABELS[t]);
+    if (labels.length <= 2) return labels.join('、');
+    return `${labels.slice(0, 2).join('、')} +${labels.length - 2}`;
+  }, [selectedTypes]);
+
+function getSortTitleKey(rawTitle: string): string {
+  const nfkc = (rawTitle || '').normalize('NFKC').trim();
+  const withoutBrackets = nfkc
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(/^[\s\-_~!！?？。、,.·・:：;；'"“”‘’「」『』《》<>【】\[\]()（）]+/, '')
+    .trim();
+  const base =
+    withoutBrackets ||
+    nfkc
+      .replace(/^[\s\-_~!！?？。、,.·・:：;；'"“”‘’「」『』《》<>【】\[\]()（）]+/, '')
+      .trim();
+  return base;
+}
+
+function katakanaToHiragana(str: string): string {
+  return str.replace(/[\u30A1-\u30F6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+}
+
+function getTitleScriptRank(key: string): number {
+  if (!key) return 4;
+  const ch = key[0];
+  if (/^[a-zA-Z]/.test(ch)) return 0; // a-z
+  if (/^[\u3040-\u309F\u30A0-\u30FF]/.test(ch)) return 1; // 日语平假名 / 片假名
+  if (/^[\u4E00-\u9FFF\u3400-\u4DBF]/.test(ch)) return 2; // 汉语 / 汉字
+  return 3; // 数字及其他符号
+}
+
+function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
+  const ka = getSortTitleKey(a.title || a.workId);
+  const kb = getSortTitleKey(b.title || b.workId);
+  const ra = getTitleScriptRank(ka);
+  const rb = getTitleScriptRank(kb);
+  if (ra !== rb) return ra - rb;
+  if (ra === 0) {
+    return ka.localeCompare(kb, 'en', { sensitivity: 'base', numeric: true });
+  }
+  if (ra === 1) {
+    return katakanaToHiragana(ka).localeCompare(katakanaToHiragana(kb), 'ja', {
+      sensitivity: 'base',
+      numeric: true
+    });
+  }
+  if (ra === 2) {
+    return ka.localeCompare(kb, 'zh-CN', { sensitivity: 'base', numeric: true });
+  }
+  return ka.localeCompare(kb, 'zh-CN', { sensitivity: 'base', numeric: true });
+}
+
   const filteredWorks = useMemo(() => {
-    return works.filter((w) => {
-      if (typeFilter !== 'all' && w.workType !== typeFilter) return false;
+    const typeSet = new Set(selectedTypes);
+    const list = works.filter((w) => {
+      if (typeSet.size > 0 && typeSet.size < 5 && !typeSet.has(w.workType)) return false;
       if (onlyInstalled && w.status !== 'installed') return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -358,7 +550,159 @@ function MainApp() {
       }
       return true;
     });
-  }, [works, typeFilter, onlyInstalled, searchQuery]);
+    if (sortByRecent) {
+      return [...list].sort((a, b) => {
+        const ta = a.lastPlayedAt || a.installedAt || a.remoteUpdatedAt || a.createdAt || '';
+        const tb = b.lastPlayedAt || b.installedAt || b.remoteUpdatedAt || b.createdAt || '';
+        return tb.localeCompare(ta);
+      });
+    }
+    return [...list].sort(compareWorksByInitial);
+  }, [works, selectedTypes, onlyInstalled, searchQuery, sortByRecent]);
+
+  const groupedFilteredWorks = useMemo(() => {
+    const groups: Record<LibraryCategory, WorkRecord[]> = {
+      dlsite: [],
+      trial_cien: [],
+      local: []
+    };
+    for (const w of filteredWorks) {
+      groups[getWorkCategory(w)].push(w);
+    }
+    return groups;
+  }, [filteredWorks]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  const persistCollections = async (next: LibraryCollection[]) => {
+    setCollections(next);
+    try {
+      await window.dlsiteApi.saveCollections(next);
+    } catch {
+      // Ignore persist errors
+    }
+  };
+
+  const toggleWorkInCollection = (collectionId: string, workId: string) => {
+    const upper = workId.toUpperCase();
+    const targetCol = collections.find((c) => c.id === collectionId);
+    if (!targetCol) return;
+    const exists = targetCol.workIds.includes(upper);
+    const next = collections.map((c) =>
+      c.id !== collectionId
+        ? c
+        : {
+            ...c,
+            workIds: exists ? c.workIds.filter((id) => id !== upper) : [...c.workIds, upper]
+          }
+    );
+    void persistCollections(next);
+    showToast(exists ? `已从「${targetCol.name}」移出` : `已加入收藏夹「${targetCol.name}」`);
+  };
+
+  const handleCreateCollection = () => {
+    const name = newCollectionName.trim();
+    if (!name) {
+      showToast('请输入分类收藏夹名称');
+      return;
+    }
+    const attach = newCollectionModal.attachWorkId?.toUpperCase();
+    const created: LibraryCollection = {
+      id: `col_${Date.now().toString(36)}`,
+      name,
+      workIds: attach ? [attach] : [],
+      createdAt: new Date().toISOString()
+    };
+    const next = [...collections, created];
+    void persistCollections(next);
+    setActiveHomeCollectionId(created.id);
+    setNewCollectionName('');
+    setNewCollectionModal({ open: false });
+    showToast(attach ? `已创建收藏夹「${name}」并加入该作品` : `已创建分类收藏夹「${name}」`);
+  };
+
+  const handleDeleteCollection = (collectionId: string) => {
+    const col = collections.find((c) => c.id === collectionId);
+    const next = collections.filter((c) => c.id !== collectionId);
+    void persistCollections(next);
+    if (activeHomeCollectionId === collectionId) setActiveHomeCollectionId('');
+    if (col) showToast(`已删除分类收藏夹「${col.name}」`);
+  };
+
+  const openWorkContextMenu = (e: React.MouseEvent, work: WorkRecord) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuW = 236;
+    const menuH = 260 + Math.min(collections.length, 6) * 30;
+    const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 12));
+    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 12));
+    setCtxMenu({ x, y, work });
+  };
+
+  const handleConfirmRemoveFromLibrary = async () => {
+    if (!removeModalTarget) return;
+    const target = removeModalTarget;
+    setRemoveModalTarget(null);
+    await window.dlsiteApi.removeWorkFromLibrary(target.workId, removeDeleteFiles, false);
+    const upper = target.workId.toUpperCase();
+    const cleanedCols = collections.map((c) => ({
+      ...c,
+      workIds: c.workIds.filter((id) => id !== upper)
+    }));
+    void persistCollections(cleanedCols);
+    if (selectedWorkId === target.workId) {
+      setSelectedWorkId('');
+      setLibraryViewMode('home');
+    }
+    await refreshLibrary();
+    showToast(removeDeleteFiles ? `已从库中移除并删除本地文件：${target.title}` : `已从库中移除：${target.title}`);
+  };
+
+  const openImportModal = (category: 'trial_cien' | 'local') => {
+    setImportModalCategory(category);
+    setImportFolder('');
+    setImportTitle('');
+    setImportWorkType('game');
+    setImportRjId('');
+  };
+
+  const handleConfirmImportLocal = async () => {
+    if (!importModalCategory || !importFolder.trim()) {
+      showToast('请先选择作品所在文件夹');
+      return;
+    }
+    setImportingLocal(true);
+    try {
+      const added = await window.dlsiteApi.importLocalWork({
+        category: importModalCategory,
+        folderPath: importFolder.trim(),
+        title: importTitle.trim() || undefined,
+        workType: importWorkType,
+        rjId: importRjId.trim() || undefined
+      });
+      await refreshLibrary();
+      setSelectedWorkId(added.workId);
+      setLibraryViewMode('detail');
+      setImportModalCategory(null);
+      showToast(`已导入：${added.title}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingLocal(false);
+    }
+  };
 
   const refreshUpgrades = async () => {
     setLoadingUpgrades(true);
@@ -480,13 +824,45 @@ function MainApp() {
   const handleSaveSettings = async (patch: Partial<AppSettings>) => {
     const updated = await window.dlsiteApi.saveSettings(patch);
     setSettings(updated);
+    setCachedR18(updated.r18Enabled);
+    setCachedLocale(updated.locale);
+    try {
+      window.localStorage.setItem('dlsite_last_r18_enabled', String(updated.r18Enabled));
+      window.localStorage.setItem('dlsite_last_locale', updated.locale);
+    } catch {
+      // Ignore storage errors
+    }
     showToast('设置已保存并生效');
   };
 
-  const storeSite = settings?.r18Enabled === false ? 'home' : 'maniax';
-  const cienHomeUrl =
-    settings?.r18Enabled === false ? 'https://ci-en.net/' : 'https://ci-en.dlsite.com/';
-  const webviewKey = `${settings?.r18Enabled ?? true}-${settings?.locale ?? 'zh-cn'}`;
+  const storeSite = effectiveR18 ? 'maniax' : 'home';
+  const cienHomeUrl = effectiveR18 ? 'https://ci-en.dlsite.com/' : 'https://ci-en.net/';
+  const webviewKey = `${effectiveR18}-${effectiveLocale}`;
+
+  const activeDownloads = useMemo(
+    () =>
+      Object.values(progressMap).filter(
+        (ev) => ev.stage === 'downloading' || ev.stage === 'extracting'
+      ),
+    [progressMap]
+  );
+
+  const installedTrialWorkIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const w of works) {
+      if (w.workId.startsWith('TRIAL_') && w.status === 'installed') {
+        ids.add(w.workId.slice('TRIAL_'.length).toUpperCase());
+      }
+    }
+    return ids;
+  }, [works]);
+
+  const formatFileBytes = (bytes?: number) => {
+    if (!bytes || bytes <= 0) return '';
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  };
 
   const ownedWorkIds = useMemo(() => new Set(works.map((w) => w.workId)), [works]);
 
@@ -553,7 +929,21 @@ function MainApp() {
         // Not ready
       }
     };
+    const onPointsDomReady = () => {
+      if (pendingPointsUrlRef.current && pEl?.loadURL) {
+        const target = pendingPointsUrlRef.current;
+        pendingPointsUrlRef.current = null;
+        try {
+          if (pEl.getURL?.() !== target) {
+            pEl.loadURL(target);
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    };
     if (pEl) {
+      pEl.addEventListener('dom-ready', onPointsDomReady);
       pEl.addEventListener('did-navigate', syncPoints);
       pEl.addEventListener('did-navigate-in-page', syncPoints);
       pEl.addEventListener('did-finish-load', syncPoints);
@@ -567,6 +957,7 @@ function MainApp() {
         el.removeEventListener('did-finish-load', syncCien);
       }
       if (pEl) {
+        pEl.removeEventListener('dom-ready', onPointsDomReady);
         pEl.removeEventListener('did-navigate', syncPoints);
         pEl.removeEventListener('did-navigate-in-page', syncPoints);
         pEl.removeEventListener('did-finish-load', syncPoints);
@@ -653,7 +1044,7 @@ function MainApp() {
   };
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${bellOpen ? 'bell-open' : ''}`}>
       {/* Steam-style Unified Frameless Header */}
       <header className="steam-header">
         {/* Row 1: Ultra-slim utility bar (left: logout/settings, right: bell/user/window controls) */}
@@ -686,9 +1077,17 @@ function MainApp() {
             {/* Version Update Notification Bell */}
             <div className="bell-wrap">
               <button
+                ref={bellBtnRef}
                 className={`steam-bell-btn ${bellOpen ? 'active' : ''}`}
                 onClick={() => {
                   const next = !bellOpen;
+                  if (next && bellBtnRef.current) {
+                    const rect = bellBtnRef.current.getBoundingClientRect();
+                    setBellPos({
+                      top: Math.round(rect.bottom + 8),
+                      right: Math.max(12, Math.round(window.innerWidth - rect.right))
+                    });
+                  }
                   setBellOpen(next);
                   if (next) void refreshUpgrades();
                 }}
@@ -697,65 +1096,6 @@ function MainApp() {
                 <Bell size={14} />
                 {upgrades.length > 0 && <span className="bell-badge">{upgrades.length}</span>}
               </button>
-
-              {bellOpen && (
-                <div className="bell-popover">
-                  <div className="bell-popover-head">
-                    <span>版本更新通知</span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        disabled={loadingUpgrades}
-                        onClick={refreshUpgrades}
-                      >
-                        <RefreshCw size={12} className={loadingUpgrades ? 'spin' : ''} />
-                      </button>
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        onClick={() =>
-                          window.dlsiteApi.openExternal('https://www.dlsite.com/home/mypage/upgrade')
-                        }
-                        title="打开官方更新页"
-                      >
-                        <ExternalLink size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="bell-popover-list">
-                    {loadingUpgrades && upgrades.length === 0 ? (
-                      <div className="bell-empty">正在获取更新通知...</div>
-                    ) : upgrades.length === 0 ? (
-                      <div className="bell-empty">暂无版本更新通知</div>
-                    ) : (
-                      upgrades.map((u) => (
-                        <div
-                          key={u.workId}
-                          className="bell-item"
-                          onClick={() => {
-                            setBellOpen(false);
-                            setActiveTab('library', u.workId);
-                          }}
-                        >
-                          {u.coverUrl ? (
-                            <img className="bell-item-thumb" src={u.coverUrl} alt={u.title} />
-                          ) : (
-                            <div className="bell-item-thumb" />
-                          )}
-                          <div className="bell-item-info">
-                            <div className="bell-item-title">{u.title}</div>
-                            <div className="bell-item-meta">
-                              <span>{u.workId}</span>
-                              {u.updatedAt && <span>· {u.updatedAt.slice(0, 10)}</span>}
-                              {u.isInstalled && <span style={{ color: '#e5a93c' }}>· 已安装</span>}
-                            </div>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
 
             {/* Points Balance Chip (click -> buy points page) */}
@@ -775,7 +1115,10 @@ function MainApp() {
             {/* User Avatar & Name (click -> MyPage) */}
             <button
               className={`user-profile-chip clickable ${activeTab === 'mypage' ? 'active' : ''}`}
-              onClick={() => setActiveTab('mypage')}
+              onClick={() => {
+                setMyPageSubView('home');
+                setActiveTab('mypage');
+              }}
               title={`进入 ${userProfile.displayName} 的个人主页`}
             >
               {userProfile.avatarUrl ? (
@@ -853,25 +1196,6 @@ function MainApp() {
               商店
             </button>
             <button
-              className={`steam-tab ${activeTab === 'cien' ? 'active' : ''}`}
-              onClick={() => {
-                if (activeTab === 'cien') {
-                  cienWebviewRef.current?.loadURL?.(cienHomeUrl);
-                } else {
-                  setActiveTab('cien');
-                }
-              }}
-            >
-              Ci-en
-            </button>
-            <button
-              className={`steam-tab ${activeTab === 'library' ? 'active' : ''}`}
-              onClick={() => setActiveTab('library')}
-            >
-              库
-              <span className="steam-tab-count">{works.length}</span>
-            </button>
-            <button
               className={`steam-tab ${activeTab === 'wishlist' ? 'active' : ''}`}
               onClick={() => setActiveTab('wishlist')}
             >
@@ -884,10 +1208,44 @@ function MainApp() {
               购物车
             </button>
             <button
+              className={`steam-tab ${activeTab === 'cien' ? 'active' : ''}`}
+              onClick={() => {
+                if (activeTab === 'cien') {
+                  cienWebviewRef.current?.loadURL?.(cienHomeUrl);
+                } else {
+                  setActiveTab('cien');
+                }
+              }}
+            >
+              Ci-en
+            </button>
+            <button
               className={`steam-tab ${activeTab === 'mypage' ? 'active' : ''}`}
-              onClick={() => setActiveTab('mypage')}
+              onClick={() => {
+                setMyPageSubView('home');
+                setActiveTab('mypage');
+              }}
             >
               主页
+            </button>
+            <button
+              className={`steam-tab ${activeTab === 'downloads' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('downloads');
+                void window.dlsiteApi.getDownloadHistory().then(setDownloadHistory).catch(() => {});
+              }}
+            >
+              下载
+              {activeDownloads.length > 0 && (
+                <span className="steam-tab-count active-dl">{activeDownloads.length}</span>
+              )}
+            </button>
+            <button
+              className={`steam-tab ${activeTab === 'library' ? 'active' : ''}`}
+              onClick={() => setActiveTab('library')}
+            >
+              库
+              <span className="steam-tab-count">{works.length}</span>
             </button>
           </nav>
         </div>
@@ -918,11 +1276,12 @@ function MainApp() {
         >
           <StoreView
             site={storeSite}
-            locale={settings?.locale}
-            r18Enabled={settings?.r18Enabled ?? true}
+            locale={effectiveLocale}
+            r18Enabled={effectiveR18}
             route={currentStoreRoute}
             reloadToken={storeReloadToken}
             ownedWorkIds={ownedWorkIds}
+            installedTrialWorkIds={installedTrialWorkIds}
             onNavigate={navigateStore}
             onOpenInLibrary={(workId) => {
               setActiveTab('library', workId);
@@ -953,10 +1312,16 @@ function MainApp() {
         {activeTab === 'mypage' && (
           <MyPageView
             profile={userProfile}
+            subView={myPageSubView}
+            onChangeSubView={setMyPageSubView}
+            upgrades={upgrades}
+            loadingUpgrades={loadingUpgrades}
+            onRefreshUpgrades={() => void refreshUpgrades()}
             onOpenLibrary={() => setActiveTab('library')}
+            onOpenLibraryWork={(id) => setActiveTab('library', id)}
             onOpenWishlist={() => setActiveTab('wishlist')}
             onOpenUpgrades={() => {
-              setBellOpen(true);
+              setMyPageSubView('upgrade');
               void refreshUpgrades();
             }}
             onOpenPointsPage={(url) => openAccountWebUrl(url)}
@@ -982,73 +1347,268 @@ function MainApp() {
             key={`points-${webviewKey}`}
             className="official-webview"
             src={pointsUrl}
+            {...({ allowpopups: 'true' } as any)}
           />
         </section>
 
-        {/* 3. LIBRARY TAB */}
+        {/* 2.8 DOWNLOADS MANAGER */}
+        {activeTab === 'downloads' && (
+          <section className="downloads-view">
+            <div className="downloads-inner">
+              <div className="downloads-header">
+                <h2>下载管理</h2>
+                {downloadHistory.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const next = await window.dlsiteApi.clearDownloadHistory();
+                      setDownloadHistory(next);
+                      showToast('已清空下载历史记录');
+                    }}
+                  >
+                    <Trash2 size={13} /> 清空历史记录
+                  </button>
+                )}
+              </div>
+
+              <div className="downloads-section">
+                <div className="downloads-section-title">
+                  正在下载 ({activeDownloads.length})
+                </div>
+                {activeDownloads.length === 0 ? (
+                  <div className="downloads-empty">当前没有正在进行的下载任务</div>
+                ) : (
+                  <div className="downloads-task-list">
+                    {activeDownloads.map((ev) => {
+                      const work = works.find((w) => w.workId === ev.workId);
+                      return (
+                        <div key={ev.workId} className="dl-task-card">
+                          {work?.coverUrl ? (
+                            <img className="dl-task-thumb" src={work.coverUrl} alt={work.title} />
+                          ) : (
+                            <div className="dl-task-thumb" />
+                          )}
+                          <div className="dl-task-body">
+                            <div className="dl-task-title-row">
+                              <span className="dl-task-title">{work?.title || ev.workId}</span>
+                              <span className="dl-task-pct">
+                                {ev.percent > 0 ? `${ev.percent}%` : ev.stage === 'extracting' ? '解压中' : '进行中'}
+                              </span>
+                            </div>
+                            <div className="dl-progress-track">
+                              <div
+                                className="dl-progress-fill"
+                                style={{ width: `${Math.max(4, Math.min(100, ev.percent || 10))}%` }}
+                              />
+                            </div>
+                            <div className="dl-task-meta">
+                              <span>{ev.message}</span>
+                              {ev.receivedBytes !== undefined && ev.receivedBytes > 0 && (
+                                <span>
+                                  {formatFileBytes(ev.receivedBytes)}
+                                  {ev.totalBytes ? ` / ${formatFileBytes(ev.totalBytes)}` : ''}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="downloads-section">
+                <div className="downloads-section-title">
+                  历史记录 ({downloadHistory.length})
+                </div>
+                {downloadHistory.length === 0 ? (
+                  <div className="downloads-empty">暂无下载历史记录</div>
+                ) : (
+                  <div className="downloads-history-list">
+                    {downloadHistory.map((item) => {
+                      const sourceLabel =
+                        item.source === 'cien'
+                          ? 'Ci-en'
+                          : item.source === 'trial'
+                            ? '体验版'
+                            : 'DLsite';
+                      return (
+                        <div key={item.id} className="dl-history-row">
+                          {item.coverUrl ? (
+                            <img className="dl-task-thumb" src={item.coverUrl} alt={item.title} />
+                          ) : (
+                            <div className="dl-task-thumb" />
+                          )}
+                          <div className="dl-history-info">
+                            <div className="dl-history-title">{item.title}</div>
+                            <div className="dl-history-meta">
+                              <span className="dl-source-pill">{sourceLabel}</span>
+                              <span
+                                className={`dl-status-pill ${item.status === 'completed' ? 'ok' : 'err'}`}
+                              >
+                                {item.status === 'completed' ? '已完成' : '失败'}
+                              </span>
+                              {item.totalBytes ? <span>{formatFileBytes(item.totalBytes)}</span> : null}
+                              <span>{item.timestamp.replace('T', ' ').slice(0, 16)}</span>
+                            </div>
+                            {item.status === 'error' && item.message && (
+                              <div className="dl-history-err">{item.message}</div>
+                            )}
+                          </div>
+                          <div className="dl-history-actions">
+                            {works.some((w) => w.workId === item.workId) && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => setActiveTab('library', item.workId)}
+                              >
+                                查看
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              title="删除此条记录"
+                              onClick={async () => {
+                                const next = await window.dlsiteApi.deleteDownloadHistoryItem(item.id);
+                                setDownloadHistory(next);
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* 3. LIBRARY TAB (Steam-style 3-section Library) */}
         {activeTab === 'library' && (
           <section className="library-wrap">
             <aside className="library-sidebar">
-              <div className="sidebar-controls">
-                <input
-                  className="search-input"
-                  placeholder="搜索作品名 / RJ号 / 社团..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-
-                <div className="filter-row">
-                  {(['all', 'game', 'voice', 'comic', 'cg'] as const).map((t) => (
-                    <button
-                      key={t}
-                      className={`filter-chip ${typeFilter === t ? 'active' : ''}`}
-                      onClick={() => setTypeFilter(t)}
-                    >
-                      {t === 'all' ? '全部' : WORK_TYPE_LABELS[t]}
-                    </button>
-                  ))}
+              <div className="sidebar-controls steam-lib-controls">
+                {/* Row 1: Steam-style 主页 + Grid Button */}
+                <div className="lib-home-row">
                   <button
-                    className={`filter-chip ${onlyInstalled ? 'active' : ''}`}
+                    type="button"
+                    className={`lib-home-btn ${libraryViewMode === 'home' ? 'active' : ''}`}
+                    onClick={() => setLibraryViewMode('home')}
+                  >
+                    <span>主页</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`lib-grid-btn ${libraryViewMode === 'home' ? 'active' : ''}`}
+                    title="三区总览"
+                    onClick={() => {
+                      setLibraryViewMode('home');
+                      setExpandedHomeSections({ dlsite: true, trial_cien: true, local: true });
+                    }}
+                  >
+                    <LayoutGrid size={16} />
+                  </button>
+                </div>
+
+                {/* Row 2: Steam-style Work-Type Multi-Select Dropdown + Recent & Installed Icon Toggles */}
+                <div className="lib-filter-bar">
+                  <div className="lib-type-dropdown-wrap" ref={typeDropdownRef}>
+                    <button
+                      type="button"
+                      className={`lib-type-trigger ${typeDropdownOpen ? 'open' : ''}`}
+                      onClick={() => setTypeDropdownOpen((v) => !v)}
+                    >
+                      <span className="lib-type-trigger-text">{typeDropdownLabel}</span>
+                      <ChevronDown size={15} />
+                    </button>
+
+                    {typeDropdownOpen && (
+                      <div className="lib-type-popover">
+                        {(['game', 'voice', 'comic', 'cg', 'other'] as WorkType[]).map((t) => {
+                          const checked = selectedTypes.includes(t);
+                          return (
+                            <label key={t} className="lib-type-option">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleWorkType(t)}
+                              />
+                              <span className="lib-type-opt-name">{WORK_TYPE_LABELS[t]}</span>
+                              <span className="lib-type-opt-count">({workTypeCounts[t] || 0})</span>
+                            </label>
+                          );
+                        })}
+                        <div className="lib-type-divider" />
+                        <label className="lib-type-option">
+                          <input
+                            type="checkbox"
+                            checked={groupByCollections}
+                            onChange={(e) => setGroupByCollections(e.target.checked)}
+                          />
+                          <span className="lib-type-opt-name">按收藏夹分组</span>
+                        </label>
+                        <label className="lib-type-option">
+                          <input
+                            type="checkbox"
+                            checked={groupByCategory}
+                            onChange={(e) => setGroupByCategory(e.target.checked)}
+                          />
+                          <span className="lib-type-opt-name">按来源分组</span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`lib-icon-toggle ${sortByRecent ? 'active' : ''}`}
+                    title="按最近活动排序"
+                    onClick={() => setSortByRecent((v) => !v)}
+                  >
+                    <Clock size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`lib-icon-toggle ${onlyInstalled ? 'active' : ''}`}
+                    title="仅显示已安装（准备就绪）"
                     onClick={() => setOnlyInstalled((v) => !v)}
                   >
-                    仅已安装
+                    <PlayCircle size={16} />
                   </button>
                 </div>
 
-                <div className="sidebar-actions">
-                  <input
-                    className="search-input"
-                    style={{ height: 30 }}
-                    placeholder="输入 RJ 号入库..."
-                    value={addIdInput}
-                    onChange={(e) => setAddIdInput(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && handleAddById()}
-                  />
+                {/* Row 3: Search + Quick Actions */}
+                <div className="lib-search-row">
+                  <div className="lib-search-box">
+                    <Search size={13} />
+                    <input
+                      placeholder="按名称、RJ号或社团筛选..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </div>
                   <button
-                    className="btn btn-secondary btn-sm"
-                    disabled={busy || !addIdInput.trim()}
-                    onClick={() => handleAddById()}
-                  >
-                    添加
-                  </button>
-                </div>
-
-                <div className="sidebar-actions">
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    style={{ flex: 1, justifyContent: 'center' }}
+                    type="button"
+                    className="lib-mini-action"
                     disabled={busy}
+                    title="同步 DLsite 已购库"
                     onClick={handleSyncOwned}
                   >
-                    <RefreshCw size={13} /> 同步已购
+                    <RefreshCw size={14} className={busy ? 'spin' : ''} />
                   </button>
                   <button
-                    className="btn btn-secondary btn-sm"
-                    style={{ flex: 1, justifyContent: 'center' }}
-                    disabled={busy}
-                    onClick={handleCheckAllUpdates}
+                    type="button"
+                    className="lib-mini-action"
+                    title="导入本地作品"
+                    onClick={() => openImportModal('local')}
                   >
-                    <Download size={13} /> 查全部更新
+                    <Plus size={15} />
                   </button>
                 </div>
               </div>
@@ -1056,42 +1616,498 @@ function MainApp() {
               <div className="work-list">
                 {filteredWorks.length === 0 ? (
                   <div className="empty-state" style={{ padding: 20 }}>
-                    <div style={{ fontSize: 13 }}>库里还没有作品</div>
+                    <div style={{ fontSize: 13 }}>没有符合条件的作品</div>
                     <div style={{ fontSize: 12 }}>
-                      可点上方「同步已购」、输入 RJ 号，或在设置中扫描本地目录
+                      可切换上方筛选类型，或在主页同步已购 / 导入本地作品
                     </div>
                   </div>
                 ) : (
-                  filteredWorks.map((w) => (
-                    <div
-                      key={w.workId}
-                      className={`work-item ${selectedWorkId === w.workId ? 'active' : ''}`}
-                      onClick={() => setSelectedWorkId(w.workId)}
-                    >
-                      {w.coverUrl ? (
-                        <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
-                      ) : (
-                        <div className="work-item-thumb" />
-                      )}
-                      <div className="work-item-info">
-                        <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
-                          {w.title}
-                        </div>
-                        <div className="work-item-meta">
-                          {w.status === 'installed' && <span className="dot-installed" />}
-                          {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
-                          <span>{w.workId}</span>
-                          <span>· {WORK_TYPE_LABELS[w.workType]}</span>
-                        </div>
-                      </div>
-                    </div>
-                  ))
+                  <>
+                    {groupByCollections && collections.length > 0 && (
+                      <>
+                        {collections.map((col) => {
+                          const idSet = new Set(col.workIds);
+                          const list = filteredWorks.filter((w) => idSet.has(w.workId.toUpperCase()));
+                          const collapsed = Boolean(collapsedCollections[col.id]);
+                          return (
+                            <div key={col.id} className="lib-group">
+                              <button
+                                type="button"
+                                className="lib-group-header lib-group-collection"
+                                onClick={() =>
+                                  setCollapsedCollections((prev) => ({ ...prev, [col.id]: !prev[col.id] }))
+                                }
+                              >
+                                {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                <Star size={12} color="#d48806" fill="#d48806" />
+                                <span className="lib-group-name">{col.name}</span>
+                                <span className="lib-group-count">({list.length})</span>
+                              </button>
+                              {!collapsed &&
+                                list.map((w) => (
+                                  <div
+                                    key={`${col.id}-${w.workId}`}
+                                    className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
+                                    onClick={() => {
+                                      setSelectedWorkId(w.workId);
+                                      setLibraryViewMode('detail');
+                                    }}
+                                    onContextMenu={(e) => openWorkContextMenu(e, w)}
+                                  >
+                                    {w.coverUrl ? (
+                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
+                                    ) : (
+                                      <div className="work-item-thumb" />
+                                    )}
+                                    <div className="work-item-info">
+                                      <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
+                                        {w.title}
+                                      </div>
+                                      <div className="work-item-meta">
+                                        {w.status === 'installed' && <span className="dot-installed" />}
+                                        {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
+                                        <span>{w.workId}</span>
+                                        <span>· {WORK_TYPE_LABELS[w.workType]}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                            </div>
+                          );
+                        })}
+                      </>
+                    )}
+
+                    {groupByCategory
+                      ? (
+                          [
+                            { key: 'dlsite' as LibraryCategory, label: 'DLsite 库存' },
+                            { key: 'trial_cien' as LibraryCategory, label: '体验版 / Ci-en 支援者版' },
+                            { key: 'local' as LibraryCategory, label: '本地导入作品' }
+                          ]
+                        ).map((grp) => {
+                          const list = groupedFilteredWorks[grp.key];
+                          const collapsed = collapsedGroups[grp.key];
+                          return (
+                            <div key={grp.key} className="lib-group">
+                              <button
+                                type="button"
+                                className="lib-group-header"
+                                onClick={() =>
+                                  setCollapsedGroups((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                                }
+                              >
+                                {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                <span className="lib-group-name">{grp.label}</span>
+                                <span className="lib-group-count">({list.length})</span>
+                              </button>
+                              {!collapsed &&
+                                list.map((w) => (
+                                  <div
+                                    key={w.workId}
+                                    className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
+                                    onClick={() => {
+                                      setSelectedWorkId(w.workId);
+                                      setLibraryViewMode('detail');
+                                    }}
+                                    onContextMenu={(e) => openWorkContextMenu(e, w)}
+                                  >
+                                    {w.coverUrl ? (
+                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
+                                    ) : (
+                                      <div className="work-item-thumb" />
+                                    )}
+                                    <div className="work-item-info">
+                                      <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
+                                        {w.title}
+                                      </div>
+                                      <div className="work-item-meta">
+                                        {w.status === 'installed' && <span className="dot-installed" />}
+                                        {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
+                                        <span>{w.workId}</span>
+                                        <span>· {WORK_TYPE_LABELS[w.workType]}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                            </div>
+                          );
+                        })
+                      : filteredWorks.map((w) => (
+                          <div
+                            key={w.workId}
+                            className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
+                            onClick={() => {
+                              setSelectedWorkId(w.workId);
+                              setLibraryViewMode('detail');
+                            }}
+                            onContextMenu={(e) => openWorkContextMenu(e, w)}
+                          >
+                            {w.coverUrl ? (
+                              <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
+                            ) : (
+                              <div className="work-item-thumb" />
+                            )}
+                            <div className="work-item-info">
+                              <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
+                                {w.title}
+                              </div>
+                              <div className="work-item-meta">
+                                {w.status === 'installed' && <span className="dot-installed" />}
+                                {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
+                                <span>{w.workId}</span>
+                                <span>· {WORK_TYPE_LABELS[w.workType]}</span>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                  </>
                 )}
               </div>
             </aside>
 
             <div className="detail-pane">
-              {!selectedWork ? (
+              {libraryViewMode === 'home' ? (
+                <div className="lib-home-view">
+                  {/* Custom Collections Strip */}
+                  <div className="lib-shelf-section lib-collections-section">
+                    <div className="lib-shelf-header">
+                      <div className="lib-shelf-title-wrap">
+                        <Star size={16} color="#d48806" fill="#d48806" />
+                        <h2 className="lib-shelf-title">自定义分类收藏夹</h2>
+                        <span className="lib-shelf-badge">{collections.length}</span>
+                      </div>
+                      <div className="lib-shelf-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => {
+                            setNewCollectionName('');
+                            setNewCollectionModal({ open: true });
+                          }}
+                        >
+                          <Plus size={13} /> 新建分类收藏夹
+                        </button>
+                      </div>
+                    </div>
+
+                    {collections.length === 0 ? (
+                      <div className="lib-shelf-empty">
+                        <span>创建自定义分类收藏夹后，在任意作品上点击右键即可快速归类管理。</span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="lib-col-pills">
+                          {collections.map((col) => {
+                            const active = activeHomeCollectionId === col.id;
+                            return (
+                              <div
+                                key={col.id}
+                                className={`lib-col-pill ${active ? 'active' : ''}`}
+                                onClick={() => setActiveHomeCollectionId(active ? '' : col.id)}
+                              >
+                                <span className="lib-col-pill-name">{col.name}</span>
+                                <span className="lib-col-pill-count">{col.workIds.length}</span>
+                                <button
+                                  type="button"
+                                  className="lib-col-pill-del"
+                                  title={`删除收藏夹「${col.name}」`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteCollection(col.id);
+                                  }}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {activeHomeCollectionId && (() => {
+                          const activeCol = collections.find((c) => c.id === activeHomeCollectionId);
+                          if (!activeCol) return null;
+                          const idSet = new Set(activeCol.workIds);
+                          const colWorks = filteredWorks.filter((w) => idSet.has(w.workId.toUpperCase()));
+                          return colWorks.length === 0 ? (
+                            <div className="lib-shelf-empty">
+                              <span>收藏夹「{activeCol.name}」中暂时没有符合当前筛选的作品，右键任意作品即可添加进来。</span>
+                            </div>
+                          ) : (
+                            <div className="lib-shelf-grid">
+                              {colWorks.map((w) => (
+                                <div
+                                  key={`col-card-${w.workId}`}
+                                  className="lib-shelf-card"
+                                  onClick={() => {
+                                    setSelectedWorkId(w.workId);
+                                    setLibraryViewMode('detail');
+                                  }}
+                                  onContextMenu={(e) => openWorkContextMenu(e, w)}
+                                >
+                                  <div className="lib-shelf-cover-wrap">
+                                    {w.coverUrl ? (
+                                      <img className="lib-shelf-cover" src={w.coverUrl} alt={w.title} loading="lazy" />
+                                    ) : (
+                                      <div className="lib-shelf-cover lib-shelf-cover-empty">{w.workId}</div>
+                                    )}
+                                    {w.status === 'installed' && (
+                                      <span className="lib-shelf-pill installed">已安装</span>
+                                    )}
+                                  </div>
+                                  <div className="lib-shelf-card-title" title={w.title}>
+                                    {w.title}
+                                  </div>
+                                  <div className="lib-shelf-card-meta">
+                                    <span>{WORK_TYPE_LABELS[w.workType]}</span>
+                                    <span>· {w.workId}</span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Section 1: DLsite 库存 */}
+                  <div className="lib-shelf-section">
+                    <div className="lib-shelf-header">
+                      <div className="lib-shelf-title-wrap">
+                        <h2 className="lib-shelf-title">DLsite 库存</h2>
+                        <span className="lib-shelf-badge">{groupedFilteredWorks.dlsite.length}</span>
+                      </div>
+                      <div className="lib-shelf-actions">
+                        <div className="lib-inline-add">
+                          <input
+                            className="search-input"
+                            style={{ height: 30, width: 150 }}
+                            placeholder="输入 RJ 号入库..."
+                            value={addIdInput}
+                            onChange={(e) => setAddIdInput(e.target.value)}
+                            onKeyDown={(e) => e.key === 'Enter' && handleAddById()}
+                          />
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            disabled={busy || !addIdInput.trim()}
+                            onClick={() => handleAddById()}
+                          >
+                            添加
+                          </button>
+                        </div>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          disabled={busy}
+                          onClick={handleSyncOwned}
+                        >
+                          <RefreshCw size={13} className={busy ? 'spin' : ''} /> 同步已购
+                        </button>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          disabled={busy}
+                          onClick={handleCheckAllUpdates}
+                        >
+                          <Download size={13} /> 查全部更新
+                        </button>
+                      </div>
+                    </div>
+
+                    {groupedFilteredWorks.dlsite.length === 0 ? (
+                      <div className="lib-shelf-empty">
+                        当前筛选下没有 DLsite 库存作品，可点击右上角「同步已购」或调整左侧筛选条件。
+                      </div>
+                    ) : (
+                      <>
+                        <div className="lib-shelf-grid">
+                          {(expandedHomeSections.dlsite
+                            ? groupedFilteredWorks.dlsite
+                            : groupedFilteredWorks.dlsite.slice(0, 12)
+                          ).map((w) => (
+                            <div
+                              key={w.workId}
+                              className="lib-shelf-card"
+                              onClick={() => {
+                                setSelectedWorkId(w.workId);
+                                setLibraryViewMode('detail');
+                              }}
+                              onContextMenu={(e) => openWorkContextMenu(e, w)}
+                            >
+                              <div className="lib-shelf-cover-wrap">
+                                {w.coverUrl ? (
+                                  <img className="lib-shelf-cover" src={w.coverUrl} alt={w.title} loading="lazy" />
+                                ) : (
+                                  <div className="lib-shelf-cover lib-shelf-cover-empty">{w.workId}</div>
+                                )}
+                                {w.status === 'installed' && (
+                                  <span className="lib-shelf-pill installed">已安装</span>
+                                )}
+                                {w.hasUpdate && (
+                                  <span className="lib-shelf-pill update">有更新</span>
+                                )}
+                              </div>
+                              <div className="lib-shelf-card-title" title={w.title}>
+                                {w.title}
+                              </div>
+                              <div className="lib-shelf-card-meta">
+                                <span>{WORK_TYPE_LABELS[w.workType]}</span>
+                                <span>· {w.workId}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        {groupedFilteredWorks.dlsite.length > 12 && (
+                          <div className="lib-shelf-more">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() =>
+                                setExpandedHomeSections((prev) => ({ ...prev, dlsite: !prev.dlsite }))
+                              }
+                            >
+                              {expandedHomeSections.dlsite
+                                ? '收起部分'
+                                : `展开全部 ${groupedFilteredWorks.dlsite.length} 部作品`}
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Section 2: 体验版 & Ci-en 支援者版 */}
+                  <div className="lib-shelf-section">
+                    <div className="lib-shelf-header">
+                      <div className="lib-shelf-title-wrap">
+                        <h2 className="lib-shelf-title">体验版 / Ci-en 支援者版</h2>
+                        <span className="lib-shelf-badge">{groupedFilteredWorks.trial_cien.length}</span>
+                      </div>
+                      <div className="lib-shelf-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => openImportModal('trial_cien')}
+                        >
+                          <FolderPlus size={13} /> 导入体验版 / Ci-en
+                        </button>
+                      </div>
+                    </div>
+
+                    {groupedFilteredWorks.trial_cien.length === 0 ? (
+                      <div className="lib-shelf-empty">
+                        <span>这里用来管理下载的免费体验版以及从 Ci-en 下载的支援者版内容。</span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => openImportModal('trial_cien')}
+                        >
+                          <Plus size={13} /> 添加体验版 / Ci-en 文件夹
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="lib-shelf-grid">
+                        {groupedFilteredWorks.trial_cien.map((w) => (
+                          <div
+                            key={w.workId}
+                            className="lib-shelf-card"
+                            onClick={() => {
+                              setSelectedWorkId(w.workId);
+                              setLibraryViewMode('detail');
+                            }}
+                            onContextMenu={(e) => openWorkContextMenu(e, w)}
+                          >
+                            <div className="lib-shelf-cover-wrap">
+                              {w.coverUrl ? (
+                                <img className="lib-shelf-cover" src={w.coverUrl} alt={w.title} loading="lazy" />
+                              ) : (
+                                <div className="lib-shelf-cover lib-shelf-cover-empty">体验 / Ci-en</div>
+                              )}
+                              <span className="lib-shelf-pill trial">
+                                {w.status === 'downloading'
+                                  ? '下载中'
+                                  : w.status === 'extracting'
+                                    ? '解压中'
+                                    : w.status === 'installed'
+                                      ? '体验 / Ci-en'
+                                      : '未安装'}
+                              </span>
+                            </div>
+                            <div className="lib-shelf-card-title" title={w.title}>
+                              {w.title}
+                            </div>
+                            <div className="lib-shelf-card-meta">
+                              <span>{WORK_TYPE_LABELS[w.workType]}</span>
+                              <span>· {w.circleName || w.workId}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Section 3: 本地导入的非库中内容 */}
+                  <div className="lib-shelf-section">
+                    <div className="lib-shelf-header">
+                      <div className="lib-shelf-title-wrap">
+                        <h2 className="lib-shelf-title">本地导入作品</h2>
+                        <span className="lib-shelf-badge">{groupedFilteredWorks.local.length}</span>
+                      </div>
+                      <div className="lib-shelf-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => openImportModal('local')}
+                        >
+                          <FolderPlus size={13} /> 导入本地作品
+                        </button>
+                      </div>
+                    </div>
+
+                    {groupedFilteredWorks.local.length === 0 ? (
+                      <div className="lib-shelf-empty">
+                        <span>这里用来收纳本地导入、不在 DLsite 库存中的游戏、音声或其他作品。</span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => openImportModal('local')}
+                        >
+                          <Plus size={13} /> 选择本地文件夹导入
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="lib-shelf-grid">
+                        {groupedFilteredWorks.local.map((w) => (
+                          <div
+                            key={w.workId}
+                            className="lib-shelf-card"
+                            onClick={() => {
+                              setSelectedWorkId(w.workId);
+                              setLibraryViewMode('detail');
+                            }}
+                            onContextMenu={(e) => openWorkContextMenu(e, w)}
+                          >
+                            <div className="lib-shelf-cover-wrap">
+                              {w.coverUrl ? (
+                                <img className="lib-shelf-cover" src={w.coverUrl} alt={w.title} loading="lazy" />
+                              ) : (
+                                <div className="lib-shelf-cover lib-shelf-cover-empty">本地导入</div>
+                              )}
+                              <span className="lib-shelf-pill local">本地</span>
+                            </div>
+                            <div className="lib-shelf-card-title" title={w.title}>
+                              {w.title}
+                            </div>
+                            <div className="lib-shelf-card-meta">
+                              <span>{WORK_TYPE_LABELS[w.workType]}</span>
+                              <span>· {w.circleName || '本地导入'}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : !selectedWork ? (
                 <div className="empty-state">
                   <Gamepad2 size={44} />
                   <div>从左侧选择一部作品查看详情</div>
@@ -1160,7 +2176,7 @@ function MainApp() {
                         className="btn btn-primary"
                         onClick={() => handleInstallOrUpdate(selectedWork, false)}
                       >
-                        <Download size={15} /> 从 DLsite 下载安装
+                        <Download size={15} /> 下载
                       </button>
                     )}
 
@@ -1340,6 +2356,7 @@ function MainApp() {
           <CollectionView
             kind="cart"
             locale={settings?.locale}
+            r18Enabled={effectiveR18}
             onOpenLibraryWork={(id) => {
               setActiveTab('library', id);
             }}
@@ -1347,6 +2364,13 @@ function MainApp() {
               navigateStore({ kind: 'work', work });
             }}
             onNotify={showToast}
+            onCheckoutComplete={() => {
+              window.dlsiteApi.getUserProfile().then(setUserProfile).catch(() => {});
+              window.dlsiteApi
+                .syncOwnedLibrary()
+                .then(() => refreshLibrary())
+                .catch(() => {});
+            }}
           />
         )}
 
@@ -1472,11 +2496,11 @@ function MainApp() {
                 <Gamepad2 size={16} /> 转区与解压工具
               </h3>
               <div className="form-group">
-                <span className="form-label">Locale Emulator 路径（选择 LEProc.exe）</span>
+                <span className="form-label">Locale Emulator 路径（可选，留空则使用内置 LEProc.exe）</span>
                 <div className="input-row">
                   <input
                     className="text-input"
-                    placeholder="例如：D:\Tools\Locale.Emulator\LEProc.exe"
+                    placeholder="留空默认使用软件内置 Locale Emulator 2.5.0.1"
                     value={settings.localeEmulatorPath}
                     onChange={(e) => setSettings({ ...settings, localeEmulatorPath: e.target.value })}
                   />
@@ -1553,6 +2577,351 @@ function MainApp() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Import Trial / Ci-en / Local Work Modal */}
+      {importModalCategory && (
+        <div className="modal-backdrop" onClick={() => !importingLocal && setImportModalCategory(null)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h2 className="modal-title">
+              {importModalCategory === 'trial_cien' ? '导入体验版 / Ci-en 支援者版' : '导入本地作品'}
+            </h2>
+            <p className="modal-desc">
+              {importModalCategory === 'trial_cien'
+                ? '选择已下载的体验版或 Ci-en 支援者版文件夹，导入后会显示在「体验版 / Ci-en 支援者版」分区中。'
+                : '选择本地未在 DLsite 库存中的作品目录，导入后会显示在「本地导入作品」分区中。'}
+            </p>
+
+            <div className="form-group">
+              <span className="form-label">作品文件夹路径</span>
+              <div className="input-row">
+                <input
+                  className="text-input"
+                  placeholder="选择本地文件夹..."
+                  value={importFolder}
+                  onChange={(e) => setImportFolder(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={async () => {
+                    const dir = await window.dlsiteApi.pickFolder('选择作品所在文件夹');
+                    if (dir) {
+                      setImportFolder(dir);
+                      if (!importTitle.trim()) {
+                        const base = dir.split(/[\\/]/).filter(Boolean).pop() || '';
+                        setImportTitle(base);
+                      }
+                    }
+                  }}
+                >
+                  选择文件夹
+                </button>
+              </div>
+            </div>
+
+            <div className="form-group">
+              <span className="form-label">作品名称（留空则自动使用文件夹名）</span>
+              <input
+                className="text-input"
+                placeholder="输入作品标题..."
+                value={importTitle}
+                onChange={(e) => setImportTitle(e.target.value)}
+              />
+            </div>
+
+            <div className="form-group">
+              <span className="form-label">作品类型</span>
+              <select
+                className="text-input"
+                value={importWorkType}
+                onChange={(e) => setImportWorkType(e.target.value as WorkType)}
+              >
+                <option value="game">游戏</option>
+                <option value="voice">音声</option>
+                <option value="comic">漫画</option>
+                <option value="cg">CG·插画</option>
+                <option value="other">其他</option>
+              </select>
+            </div>
+
+            {importModalCategory === 'trial_cien' && (
+              <div className="form-group">
+                <span className="form-label">关联 RJ 号（可选，填写后自动拉取封面与社团信息）</span>
+                <input
+                  className="text-input"
+                  placeholder="例如 RJ01234567（选填）"
+                  value={importRjId}
+                  onChange={(e) => setImportRjId(e.target.value)}
+                />
+              </div>
+            )}
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={importingLocal}
+                onClick={() => setImportModalCategory(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={importingLocal || !importFolder.trim()}
+                onClick={() => void handleConfirmImportLocal()}
+              >
+                {importingLocal ? '导入中...' : '确认导入'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Library Work Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          className="lib-ctx-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="lib-ctx-header" title={ctxMenu.work.title}>
+            {ctxMenu.work.title}
+          </div>
+
+          <button
+            type="button"
+            className="lib-ctx-item"
+            disabled={!ctxMenu.work.installDir}
+            onClick={() => {
+              const dir = ctxMenu.work.installDir;
+              setCtxMenu(null);
+              if (dir) void window.dlsiteApi.openPath(dir);
+            }}
+          >
+            <FolderOpen size={14} />
+            <span>打开目标文件夹</span>
+          </button>
+
+          <button
+            type="button"
+            className="lib-ctx-item"
+            disabled={!ctxMenu.work.installDir && !ctxMenu.work.exePath}
+            onClick={async () => {
+              const wid = ctxMenu.work.workId;
+              setCtxMenu(null);
+              const res = await window.dlsiteApi.createDesktopShortcut(wid);
+              showToast(res.message);
+            }}
+          >
+            <ExternalLink size={14} />
+            <span>在桌面创建快捷方式</span>
+          </button>
+
+          {(ctxMenu.work.isOwned || Boolean(ctxMenu.work.downloadUrl)) && (
+            <button
+              type="button"
+              className="lib-ctx-item"
+              onClick={() => {
+                const targetWork = ctxMenu.work;
+                setCtxMenu(null);
+                setSelectedWorkId(targetWork.workId);
+                setLibraryViewMode('detail');
+                void handleInstallOrUpdate(targetWork);
+              }}
+            >
+              <Download size={14} />
+              <span>{ctxMenu.work.status === 'installed' ? '重新下载 / 更新' : '下载并安装'}</span>
+            </button>
+          )}
+
+          <div className="lib-ctx-divider" />
+          <div className="lib-ctx-label">添加到分类收藏夹</div>
+          {collections.map((col) => {
+            const inCol = col.workIds.includes(ctxMenu.work.workId.toUpperCase());
+            return (
+              <button
+                key={col.id}
+                type="button"
+                className="lib-ctx-item"
+                onClick={() => {
+                  toggleWorkInCollection(col.id, ctxMenu.work.workId);
+                  setCtxMenu(null);
+                }}
+              >
+                <span className={`lib-ctx-check ${inCol ? 'checked' : ''}`}>{inCol ? '✓' : ''}</span>
+                <span className="lib-ctx-col-name">{col.name}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className="lib-ctx-item"
+            onClick={() => {
+              const wid = ctxMenu.work.workId;
+              setCtxMenu(null);
+              setNewCollectionName('');
+              setNewCollectionModal({ open: true, attachWorkId: wid });
+            }}
+          >
+            <Plus size={14} />
+            <span>新建分类收藏夹并加入...</span>
+          </button>
+
+          {(ctxMenu.work.libraryCategory || 'dlsite') !== 'dlsite' && (
+            <>
+              <div className="lib-ctx-divider" />
+              <button
+                type="button"
+                className="lib-ctx-item danger"
+                onClick={() => {
+                  const target = ctxMenu.work;
+                  setCtxMenu(null);
+                  setRemoveDeleteFiles(false);
+                  setRemoveModalTarget(target);
+                }}
+              >
+                <Trash2 size={14} />
+                <span>从库中移除...</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* New Custom Collection Modal */}
+      {newCollectionModal.open && (
+        <div className="modal-backdrop" onClick={() => setNewCollectionModal({ open: false })}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h2 className="modal-title">新建分类收藏夹</h2>
+            <p className="modal-desc">给你的库收藏夹起个名字，例如「正在游玩」「精选音声」「待推RPG」。</p>
+            <div className="form-group">
+              <span className="form-label">收藏夹名称</span>
+              <input
+                className="text-input"
+                autoFocus
+                placeholder="输入分类名称..."
+                value={newCollectionName}
+                onChange={(e) => setNewCollectionName(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleCreateCollection()}
+              />
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setNewCollectionModal({ open: false })}
+              >
+                取消
+              </button>
+              <button type="button" className="btn btn-primary" onClick={handleCreateCollection}>
+                确认创建
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Remove From Library Modal */}
+      {removeModalTarget && (
+        <div className="modal-backdrop" onClick={() => setRemoveModalTarget(null)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h2 className="modal-title">从库中移除《{removeModalTarget.title}》？</h2>
+            <p className="modal-desc">
+              移除后该作品将不再显示在库列表中。如果以后还想重新下载体验版或已购作品，可再次下载或同步。
+            </p>
+            {removeModalTarget.installDir && (
+              <label className="modal-checkbox-box">
+                <input
+                  type="checkbox"
+                  checked={removeDeleteFiles}
+                  onChange={(e) => setRemoveDeleteFiles(e.target.checked)}
+                />
+                <span>
+                  <strong>同时删除本地已安装文件</strong>
+                  <br />
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {removeModalTarget.installDir}
+                  </span>
+                </span>
+              </label>
+            )}
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary" onClick={() => setRemoveModalTarget(null)}>
+                取消
+              </button>
+              <button type="button" className="btn btn-danger" onClick={() => void handleConfirmRemoveFromLibrary()}>
+                确认移除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Version Update Notification Bell Popover (portal-like fixed overlay outside header drag region) */}
+      {bellOpen && (
+        <>
+          <div className="bell-backdrop" onClick={() => setBellOpen(false)} />
+          <div
+            className="bell-popover no-drag"
+            style={{ top: bellPos.top, right: bellPos.right }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bell-popover-head no-drag">
+              <span>版本更新通知</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm no-drag"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setBellOpen(false);
+                    setMyPageSubView('upgrade');
+                    setActiveTab('mypage');
+                    void refreshUpgrades();
+                  }}
+                  title="查看版本更新信息"
+                >
+                  <ExternalLink size={12} />
+                </button>
+              </div>
+            </div>
+
+            <div className="bell-popover-list">
+              {loadingUpgrades && upgrades.length === 0 ? (
+                <div className="bell-empty">正在获取更新通知...</div>
+              ) : upgrades.length === 0 ? (
+                <div className="bell-empty">暂无版本更新通知</div>
+              ) : (
+                upgrades.map((u) => (
+                  <div
+                    key={u.workId}
+                    className="bell-item"
+                    onClick={() => {
+                      setBellOpen(false);
+                      setActiveTab('library', u.workId);
+                    }}
+                  >
+                    {u.coverUrl ? (
+                      <img className="bell-item-thumb" src={u.coverUrl} alt={u.title} />
+                    ) : (
+                      <div className="bell-item-thumb" />
+                    )}
+                    <div className="bell-item-info">
+                      <div className="bell-item-title">{u.title}</div>
+                      <div className="bell-item-meta">
+                        <span>{u.workId}</span>
+                        {u.updatedAt && <span>· {u.updatedAt.slice(0, 10)}</span>}
+                        {u.isInstalled && <span style={{ color: '#e5a93c' }}>· 已安装</span>}
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </>
       )}
 
       {toast && <div className="toast">{toast}</div>}
