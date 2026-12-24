@@ -191,6 +191,7 @@ export interface UserProfile {
   loggedIn: boolean;
   displayName: string;
   avatarUrl: string;
+  points?: number;
 }
 
 export interface UpgradeNotification {

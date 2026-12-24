@@ -22,34 +22,79 @@ async function fetchAuthedHtml(url: string): Promise<string> {
 export async function getUserProfile(): Promise<UserProfile> {
   const status = await getLoginStatus();
   if (!status.loggedIn) {
-    return { loggedIn: false, displayName: '未登录', avatarUrl: '' };
+    return { loggedIn: false, displayName: '未登录', avatarUrl: '', points: undefined };
   }
 
   let displayName = 'DLsite 用户';
   let avatarUrl = '';
+  let points: number | undefined;
 
   try {
-    const html = await fetchAuthedHtml('https://www.dlsite.com/home/mypage');
-    const nameMatch =
-      html.match(/class="[^"]*(?:account_name|user_name|mypage_name|nickname)[^"]*"[^>]*>([^<]{1,40})</i) ||
-      html.match(/"customer_id"\s*:\s*"([^"]{1,40})"/i) ||
-      html.match(/欢迎[，,\s]*([^<\n]{1,30})/) ||
-      html.match(/([^\s<>]{1,30})さん/);
+    const [mypageHtml, pointRes] = await Promise.all([
+      fetchAuthedHtml('https://www.dlsite.com/home/mypage'),
+      session.defaultSession
+        .fetch('https://www.dlsite.com/home/load/point', {
+          credentials: 'include',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+          }
+        })
+        .then((r) => (r.ok ? r.text() : ''))
+        .catch(() => '')
+    ]);
 
-    if (nameMatch?.[1]) {
-      const cleaned = nameMatch[1].replace(/\s+/g, ' ').trim();
-      if (cleaned) displayName = cleaned;
+    if (pointRes) {
+      try {
+        const parsed = JSON.parse(pointRes) as Record<string, unknown>;
+        const rawPt = parsed.point ?? parsed.user_point ?? parsed.total_point ?? parsed.points;
+        if (rawPt !== undefined && !Number.isNaN(Number(rawPt))) {
+          points = Number(rawPt);
+        }
+      } catch {
+        const ptMatch = pointRes.match(/([0-9,]+)\s*pt/i);
+        if (ptMatch?.[1]) {
+          points = Number(ptMatch[1].replace(/,/g, ''));
+        }
+      }
     }
 
-    const avatarMatch = html.match(/class="[^"]*(?:avatar|user_icon|account_icon)[^"]*"[^>]*src="([^"]+)"/i);
-    if (avatarMatch?.[1]) {
-      avatarUrl = avatarMatch[1].startsWith('//') ? `https:${avatarMatch[1]}` : avatarMatch[1];
+    if (mypageHtml) {
+      const nameMatch =
+        mypageHtml.match(
+          /class="[^"]*(?:account_name|user_name|mypage_name|nickname)[^"]*"[^>]*>([^<]{1,40})</i
+        ) ||
+        mypageHtml.match(/"customer_id"\s*:\s*"([^"]{1,40})"/i) ||
+        mypageHtml.match(/欢迎[，,\s]*([^<\n]{1,30})/) ||
+        mypageHtml.match(/([^\s<>]{1,30})さん/);
+
+      if (nameMatch?.[1]) {
+        const cleaned = nameMatch[1].replace(/\s+/g, ' ').trim();
+        if (cleaned) displayName = cleaned;
+      }
+
+      const avatarMatch = mypageHtml.match(
+        /class="[^"]*(?:avatar|user_icon|account_icon)[^"]*"[^>]*src="([^"]+)"/i
+      );
+      if (avatarMatch?.[1]) {
+        avatarUrl = avatarMatch[1].startsWith('//') ? `https:${avatarMatch[1]}` : avatarMatch[1];
+      }
+
+      if (points === undefined) {
+        const htmlPtMatch =
+          mypageHtml.match(/点数[\s\S]{0,60}?([0-9,]+)\s*(?:<[^>]+>\s*)*pt/i) ||
+          mypageHtml.match(/class="[^"]*point[^"]*"[^>]*>\s*([0-9,]+)\s*(?:pt)?/i) ||
+          mypageHtml.match(/"point"\s*:\s*(\d+)/i);
+        if (htmlPtMatch?.[1]) {
+          points = Number(htmlPtMatch[1].replace(/,/g, ''));
+        }
+      }
     }
   } catch {
-    // Keep fallback name
+    // Keep fallback profile
   }
 
-  return { loggedIn: true, displayName, avatarUrl };
+  return { loggedIn: true, displayName, avatarUrl, points };
 }
 
 export async function fetchUpgradeNotifications(): Promise<UpgradeNotification[]> {

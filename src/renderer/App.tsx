@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Bell,
+  Coins,
   Download,
   ExternalLink,
   FolderOpen,
@@ -40,9 +41,10 @@ import type {
 } from '../shared/types';
 import CollectionView from './CollectionView';
 import LoginGate from './LoginGate';
+import MyPageView from './MyPageView';
 import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
 
-type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'settings';
+type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'mypage' | 'points' | 'settings';
 
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
@@ -129,6 +131,17 @@ function MainApp() {
     canGoForward: boolean;
   }>({
     url: 'https://ci-en.dlsite.com/',
+    canGoBack: false,
+    canGoForward: false
+  });
+  const pointsWebviewRef = useRef<any>(null);
+  const [pointsUrl, setPointsUrl] = useState('https://www.dlsite.com/home/mypage/user/buy/point');
+  const [pointsNav, setPointsNav] = useState<{
+    url: string;
+    canGoBack: boolean;
+    canGoForward: boolean;
+  }>({
+    url: 'https://www.dlsite.com/home/mypage/user/buy/point',
     canGoBack: false,
     canGoForward: false
   });
@@ -389,38 +402,84 @@ function MainApp() {
     el.addEventListener('did-navigate', sync);
     el.addEventListener('did-navigate-in-page', sync);
     el.addEventListener('did-finish-load', sync);
+    const offPoints = (() => {
+      const pEl = pointsWebviewRef.current;
+      if (!pEl) return () => {};
+      const syncP = () => {
+        try {
+          setPointsNav({
+            url: pEl.getURL?.() || pointsUrl,
+            canGoBack: Boolean(pEl.canGoBack?.()),
+            canGoForward: Boolean(pEl.canGoForward?.())
+          });
+        } catch {
+          // Not ready
+        }
+      };
+      pEl.addEventListener('did-navigate', syncP);
+      pEl.addEventListener('did-navigate-in-page', syncP);
+      pEl.addEventListener('did-finish-load', syncP);
+      return () => {
+        pEl.removeEventListener('did-navigate', syncP);
+        pEl.removeEventListener('did-navigate-in-page', syncP);
+        pEl.removeEventListener('did-finish-load', syncP);
+      };
+    })();
+
     return () => {
       el.removeEventListener('did-navigate', sync);
       el.removeEventListener('did-navigate-in-page', sync);
       el.removeEventListener('did-finish-load', sync);
+      offPoints();
     };
-  }, [webviewKey, cienHomeUrl]);
+  }, [webviewKey, cienHomeUrl, pointsUrl]);
 
-  const isNavTab = activeTab === 'store' || activeTab === 'cien';
+  const openAccountWebUrl = (url = 'https://www.dlsite.com/home/mypage/user/buy/point') => {
+    setPointsUrl(url);
+    setPointsNav((prev) => ({ ...prev, url }));
+    setActiveTab('points');
+    if (pointsWebviewRef.current?.loadURL) {
+      try {
+        pointsWebviewRef.current.loadURL(url);
+      } catch {
+        // Fallback to src prop
+      }
+    }
+  };
+
+  const isNavTab = activeTab === 'store' || activeTab === 'cien' || activeTab === 'points';
   const canGoBack =
     activeTab === 'store'
       ? storeHistoryIdx > 0
       : activeTab === 'cien'
         ? cienNav.canGoBack
-        : false;
+        : activeTab === 'points'
+          ? pointsNav.canGoBack
+          : false;
   const canGoForward =
     activeTab === 'store'
       ? storeHistoryIdx < storeHistory.length - 1
       : activeTab === 'cien'
         ? cienNav.canGoForward
-        : false;
+        : activeTab === 'points'
+          ? pointsNav.canGoForward
+          : false;
   const activeUrlDisplay =
     activeTab === 'store'
       ? getStoreRouteUrl(storeSite, currentStoreRoute)
       : activeTab === 'cien'
         ? cienNav.url || cienHomeUrl
-        : '';
+        : activeTab === 'points'
+          ? pointsNav.url || pointsUrl
+          : '';
 
   const handleNavBack = () => {
     if (activeTab === 'store' && storeHistoryIdx > 0) {
       setStoreHistoryIdx((i) => Math.max(0, i - 1));
     } else if (activeTab === 'cien') {
       cienWebviewRef.current?.goBack?.();
+    } else if (activeTab === 'points') {
+      pointsWebviewRef.current?.goBack?.();
     }
   };
 
@@ -429,6 +488,8 @@ function MainApp() {
       setStoreHistoryIdx((i) => Math.min(storeHistory.length - 1, i + 1));
     } else if (activeTab === 'cien') {
       cienWebviewRef.current?.goForward?.();
+    } else if (activeTab === 'points') {
+      pointsWebviewRef.current?.goForward?.();
     }
   };
 
@@ -437,6 +498,8 @@ function MainApp() {
       setStoreReloadToken((t) => t + 1);
     } else if (activeTab === 'cien') {
       cienWebviewRef.current?.reload?.();
+    } else if (activeTab === 'points') {
+      pointsWebviewRef.current?.reload?.();
     }
   };
 
@@ -547,8 +610,26 @@ function MainApp() {
               )}
             </div>
 
-            {/* User Avatar & Name */}
-            <div className="user-profile-chip" title={userProfile.displayName}>
+            {/* Points Balance Chip (click -> buy points page) */}
+            <button
+              className={`steam-points-chip ${activeTab === 'points' ? 'active' : ''}`}
+              onClick={() => openAccountWebUrl('https://www.dlsite.com/home/mypage/user/buy/point')}
+              title="购买点数 / 查看点数"
+            >
+              <Coins size={13} />
+              <span>
+                {userProfile.points !== undefined
+                  ? `${userProfile.points.toLocaleString('en-US')} pt`
+                  : '-- pt'}
+              </span>
+            </button>
+
+            {/* User Avatar & Name (click -> MyPage) */}
+            <button
+              className={`user-profile-chip clickable ${activeTab === 'mypage' ? 'active' : ''}`}
+              onClick={() => setActiveTab('mypage')}
+              title={`进入 ${userProfile.displayName} 的个人主页`}
+            >
               {userProfile.avatarUrl ? (
                 <img className="user-avatar" src={userProfile.avatarUrl} alt={userProfile.displayName} />
               ) : (
@@ -557,7 +638,7 @@ function MainApp() {
                 </span>
               )}
               <span className="user-name">{userProfile.displayName}</span>
-            </div>
+            </button>
 
             <div className="win-controls steam-win-controls">
               <button
@@ -707,6 +788,42 @@ function MainApp() {
             key={`cien-${webviewKey}`}
             className="official-webview"
             src={cienHomeUrl}
+          />
+        </section>
+
+        {/* 2.5 USER MYPAGE DASHBOARD */}
+        {activeTab === 'mypage' && (
+          <MyPageView
+            profile={userProfile}
+            onOpenLibrary={() => setActiveTab('library')}
+            onOpenWishlist={() => setActiveTab('wishlist')}
+            onOpenUpgrades={() => {
+              setBellOpen(true);
+              void refreshUpgrades();
+            }}
+            onOpenPointsPage={(url) => openAccountWebUrl(url)}
+            onRefreshProfile={() => {
+              window.dlsiteApi
+                .getUserProfile()
+                .then((p) => {
+                  setUserProfile(p);
+                  showToast('已刷新账户信息与点数');
+                })
+                .catch(() => {});
+            }}
+          />
+        )}
+
+        {/* 2.6 POINTS PURCHASE & ACCOUNT SUB-PAGE */}
+        <section
+          className="official-web-pane"
+          style={{ display: activeTab === 'points' ? 'flex' : 'none' }}
+        >
+          <webview
+            ref={pointsWebviewRef}
+            key={`points-${webviewKey}`}
+            className="official-webview"
+            src={pointsUrl}
           />
         </section>
 

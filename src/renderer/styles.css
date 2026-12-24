@@ -3056,3 +3056,299 @@ body,
 .dl-detail-cart-btn:hover:not(:disabled) {
   background: #ffe374;
 }
+
+
+/* ===== Top-Right Bell Visibility, Points Chip & MyPage View ===== */
+.steam-row-top {
+  height: 36px;
+}
+
+.steam-top-right {
+  height: 36px;
+  gap: 8px;
+}
+
+.steam-win-controls {
+  height: 36px;
+}
+
+.steam-bell-btn {
+  width: 30px;
+  height: 26px;
+  padding: 0;
+  color: #e2ecf5;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+}
+
+.steam-bell-btn:hover,
+.steam-bell-btn.active {
+  color: #ffffff;
+  background: rgba(102, 192, 244, 0.22);
+  border-color: rgba(102, 192, 244, 0.5);
+}
+
+.steam-bell-btn .bell-badge {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #e5a93c;
+  color: #111;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+}
+
+.steam-points-chip {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(76, 184, 100, 0.35);
+  background: rgba(55, 180, 100, 0.14);
+  color: #7ee29f;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.steam-points-chip:hover,
+.steam-points-chip.active {
+  background: rgba(55, 180, 100, 0.26);
+  border-color: #53d17d;
+  color: #ffffff;
+}
+
+.user-profile-chip.clickable {
+  height: 26px;
+  padding: 0 10px 0 4px;
+  cursor: pointer;
+  color: inherit;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.user-profile-chip.clickable:hover,
+.user-profile-chip.clickable.active {
+  background: rgba(102, 192, 244, 0.18);
+  border-color: rgba(102, 192, 244, 0.5);
+}
+
+.user-profile-chip.clickable .user-avatar,
+.user-profile-chip.clickable .user-avatar-fallback {
+  width: 20px;
+  height: 20px;
+}
+
+/* Native MyPage Dashboard (matching DLsite mypage layout) */
+.mypage-shell {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: #1b2838;
+  color: #e6eef5;
+  padding: 22px 26px 36px;
+}
+
+.mypage-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.mypage-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-radius: 8px;
+  background: #162130;
+  border: 1px solid #26394e;
+}
+
+.mypage-user-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.mypage-avatar,
+.mypage-avatar-fallback {
+  width: 46px;
+  height: 46px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.mypage-avatar-fallback {
+  background: linear-gradient(135deg, #2fb8ff, #1a73e8);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mypage-username {
+  font-size: 18px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.mypage-sub {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12.5px;
+  color: #8ea8c2;
+}
+
+.mypage-point-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(83, 209, 125, 0.4);
+  background: rgba(55, 180, 100, 0.16);
+  color: #7ee29f;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mypage-point-pill:hover {
+  background: rgba(55, 180, 100, 0.28);
+  color: #ffffff;
+}
+
+.mypage-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mypage-columns {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 26px;
+  align-items: start;
+}
+
+.mypage-col {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.mypage-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mypage-section-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #eef5fc;
+  padding-left: 10px;
+  border-left: 4px solid #4d7ea8;
+  line-height: 1.25;
+}
+
+.mypage-card-row {
+  display: grid;
+  gap: 12px;
+}
+
+.mypage-card-row.cols-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.mypage-card-row.cols-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.mypage-card {
+  padding: 0;
+  border: 1px solid #26394e;
+  border-radius: 7px;
+  background: #162130;
+  color: #e6eef5;
+  overflow: hidden;
+  cursor: pointer;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s;
+}
+
+.mypage-card:hover {
+  transform: translateY(-2px);
+  border-color: #66c0f4;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+.mypage-card-banner {
+  height: 70px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mypage-card-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+
+.mypage-card-banner.tone-blue { background: #7ab3ef; color: #1660d4; }
+.mypage-card-banner.tone-sky { background: #b9dbf8; color: #1f78d1; }
+.mypage-card-banner.tone-green { background: #b4dfbc; color: #2b8a3e; }
+.mypage-card-banner.tone-amber { background: #fae1b8; color: #e09100; }
+.mypage-card-banner.tone-pink { background: #f2b4c6; color: #d6285b; }
+.mypage-card-banner.tone-gold { background: #f8e5b2; color: #d48806; }
+.mypage-card-banner.tone-olive { background: #dcd79b; color: #b58900; }
+.mypage-card-banner.tone-peach { background: #f7dbd7; color: #d96b6b; }
+.mypage-card-banner.tone-yellow { background: #faf1c3; color: #d49b00; }
+.mypage-card-banner.tone-orange { background: #f9d5a2; color: #e07000; }
+.mypage-card-banner.tone-rose { background: #fbd4db; color: #d9385a; }
+.mypage-card-banner.tone-coral { background: #f7cfd7; color: #c93b5a; }
+.mypage-card-banner.tone-magenta { background: #f6b3cb; color: #d81b60; }
+.mypage-card-banner.tone-berry { background: #f4a4c4; color: #c2185b; }
+
+.mypage-card-body {
+  padding: 11px 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mypage-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.mypage-card-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #8fa8c2;
+}
