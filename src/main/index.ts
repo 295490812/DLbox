@@ -205,7 +205,7 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      webviewTag: false
+      webviewTag: true
     }
   });
 

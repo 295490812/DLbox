@@ -34,10 +34,8 @@ import type {
   WorkRecord,
   WorkType
 } from '../shared/types';
-import CienView from './CienView';
 import CollectionView from './CollectionView';
 import LoginGate from './LoginGate';
-import StoreView from './StoreView';
 
 type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'settings';
 
@@ -332,6 +330,12 @@ function MainApp() {
     showToast('设置已保存并生效');
   };
 
+  const storeHomeUrl =
+    settings?.r18Enabled === false ? 'https://www.dlsite.com/home/' : 'https://www.dlsite.com/maniax/';
+  const cienHomeUrl =
+    settings?.r18Enabled === false ? 'https://ci-en.net/' : 'https://ci-en.dlsite.com/';
+  const webviewKey = `${settings?.r18Enabled ?? true}-${settings?.locale ?? 'zh-cn'}`;
+
   return (
     <div className="app-shell">
       {/* Unified Frameless Steam-style Top Bar */}
@@ -514,22 +518,29 @@ function MainApp() {
       </header>
 
       <main className="main-area">
-        {/* 1. NATIVE STORE TAB */}
-        {activeTab === 'store' && (
-          <StoreView
-            r18Enabled={settings?.r18Enabled ?? true}
-            locale={settings?.locale ?? 'zh-cn'}
-            onAddWork={handleAddById}
-            onOpenLibraryWork={(id) => {
-              setSelectedWorkId(id);
-              setActiveTab('library');
-            }}
-            onNotify={showToast}
+        {/* 1. OFFICIAL STORE PAGE (SEAMLESS EDGE-TO-EDGE) */}
+        <section
+          className="official-web-pane"
+          style={{ display: activeTab === 'store' ? 'flex' : 'none' }}
+        >
+          <webview
+            key={`store-${webviewKey}`}
+            className="official-webview"
+            src={storeHomeUrl}
           />
-        )}
+        </section>
 
-        {/* 2. NATIVE CI-EN TAB */}
-        {activeTab === 'cien' && <CienView r18Enabled={settings?.r18Enabled ?? true} />}
+        {/* 2. OFFICIAL CI-EN PAGE (SEAMLESS EDGE-TO-EDGE) */}
+        <section
+          className="official-web-pane"
+          style={{ display: activeTab === 'cien' ? 'flex' : 'none' }}
+        >
+          <webview
+            key={`cien-${webviewKey}`}
+            className="official-webview"
+            src={cienHomeUrl}
+          />
+        </section>
 
         {/* 3. LIBRARY TAB */}
         {activeTab === 'library' && (
