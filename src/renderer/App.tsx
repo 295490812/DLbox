@@ -40,6 +40,7 @@ import type {
 } from '../shared/types';
 import CollectionView from './CollectionView';
 import LoginGate from './LoginGate';
+import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
 
 type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'settings';
 
@@ -117,15 +118,19 @@ function MainApp() {
   const [uninstallTarget, setUninstallTarget] = useState<WorkRecord | null>(null);
   const [deleteSavesChecked, setDeleteSavesChecked] = useState(false);
 
-  // Steam-style navigation state for Store & Ci-en webviews
-  const storeWebviewRef = useRef<any>(null);
+  // Native Store navigation history stack + Ci-en webview navigation state
+  const [storeHistory, setStoreHistory] = useState<StoreRoute[]>([{ kind: 'top' }]);
+  const [storeHistoryIdx, setStoreHistoryIdx] = useState(0);
+  const [storeReloadToken, setStoreReloadToken] = useState(0);
   const cienWebviewRef = useRef<any>(null);
-  const [navState, setNavState] = useState<{
-    store: { url: string; canGoBack: boolean; canGoForward: boolean };
-    cien: { url: string; canGoBack: boolean; canGoForward: boolean };
+  const [cienNav, setCienNav] = useState<{
+    url: string;
+    canGoBack: boolean;
+    canGoForward: boolean;
   }>({
-    store: { url: 'https://www.dlsite.com/maniax/', canGoBack: false, canGoForward: false },
-    cien: { url: 'https://ci-en.dlsite.com/', canGoBack: false, canGoForward: false }
+    url: 'https://ci-en.dlsite.com/',
+    canGoBack: false,
+    canGoForward: false
   });
 
   const showToast = (msg: string) => {
@@ -345,50 +350,95 @@ function MainApp() {
     showToast('设置已保存并生效');
   };
 
-  const storeHomeUrl =
-    settings?.r18Enabled === false ? 'https://www.dlsite.com/home/' : 'https://www.dlsite.com/maniax/';
+  const storeSite = settings?.r18Enabled === false ? 'home' : 'maniax';
   const cienHomeUrl =
     settings?.r18Enabled === false ? 'https://ci-en.net/' : 'https://ci-en.dlsite.com/';
   const webviewKey = `${settings?.r18Enabled ?? true}-${settings?.locale ?? 'zh-cn'}`;
 
-  useEffect(() => {
-    const bindWebview = (el: any, key: 'store' | 'cien') => {
-      if (!el) return () => {};
-      const sync = () => {
-        try {
-          setNavState((prev) => ({
-            ...prev,
-            [key]: {
-              url: el.getURL?.() || prev[key].url,
-              canGoBack: Boolean(el.canGoBack?.()),
-              canGoForward: Boolean(el.canGoForward?.())
-            }
-          }));
-        } catch {
-          // Webview not ready yet
-        }
-      };
-      el.addEventListener('did-navigate', sync);
-      el.addEventListener('did-navigate-in-page', sync);
-      el.addEventListener('did-finish-load', sync);
-      return () => {
-        el.removeEventListener('did-navigate', sync);
-        el.removeEventListener('did-navigate-in-page', sync);
-        el.removeEventListener('did-finish-load', sync);
-      };
-    };
+  const currentStoreRoute = storeHistory[storeHistoryIdx] || { kind: 'top' };
+  const ownedWorkIds = useMemo(() => new Set(works.map((w) => w.workId)), [works]);
 
-    const offStore = bindWebview(storeWebviewRef.current, 'store');
-    const offCien = bindWebview(cienWebviewRef.current, 'cien');
-    return () => {
-      offStore();
-      offCien();
-    };
+  const navigateStore = (next: StoreRoute) => {
+    setStoreHistory((prev) => {
+      const sliced = prev.slice(0, storeHistoryIdx + 1);
+      return [...sliced, next];
+    });
+    setStoreHistoryIdx((idx) => idx + 1);
+  };
+
+  useEffect(() => {
+    setStoreHistory([{ kind: 'top' }]);
+    setStoreHistoryIdx(0);
+    setStoreReloadToken((t) => t + 1);
   }, [webviewKey]);
 
-  const isWebTab = activeTab === 'store' || activeTab === 'cien';
-  const activeWebview = activeTab === 'store' ? storeWebviewRef.current : activeTab === 'cien' ? cienWebviewRef.current : null;
-  const activeNav = activeTab === 'store' ? navState.store : activeTab === 'cien' ? navState.cien : null;
+  useEffect(() => {
+    const el = cienWebviewRef.current;
+    if (!el) return;
+    const sync = () => {
+      try {
+        setCienNav({
+          url: el.getURL?.() || cienHomeUrl,
+          canGoBack: Boolean(el.canGoBack?.()),
+          canGoForward: Boolean(el.canGoForward?.())
+        });
+      } catch {
+        // Webview not ready yet
+      }
+    };
+    el.addEventListener('did-navigate', sync);
+    el.addEventListener('did-navigate-in-page', sync);
+    el.addEventListener('did-finish-load', sync);
+    return () => {
+      el.removeEventListener('did-navigate', sync);
+      el.removeEventListener('did-navigate-in-page', sync);
+      el.removeEventListener('did-finish-load', sync);
+    };
+  }, [webviewKey, cienHomeUrl]);
+
+  const isNavTab = activeTab === 'store' || activeTab === 'cien';
+  const canGoBack =
+    activeTab === 'store'
+      ? storeHistoryIdx > 0
+      : activeTab === 'cien'
+        ? cienNav.canGoBack
+        : false;
+  const canGoForward =
+    activeTab === 'store'
+      ? storeHistoryIdx < storeHistory.length - 1
+      : activeTab === 'cien'
+        ? cienNav.canGoForward
+        : false;
+  const activeUrlDisplay =
+    activeTab === 'store'
+      ? getStoreRouteUrl(storeSite, currentStoreRoute)
+      : activeTab === 'cien'
+        ? cienNav.url || cienHomeUrl
+        : '';
+
+  const handleNavBack = () => {
+    if (activeTab === 'store' && storeHistoryIdx > 0) {
+      setStoreHistoryIdx((i) => Math.max(0, i - 1));
+    } else if (activeTab === 'cien') {
+      cienWebviewRef.current?.goBack?.();
+    }
+  };
+
+  const handleNavForward = () => {
+    if (activeTab === 'store' && storeHistoryIdx < storeHistory.length - 1) {
+      setStoreHistoryIdx((i) => Math.min(storeHistory.length - 1, i + 1));
+    } else if (activeTab === 'cien') {
+      cienWebviewRef.current?.goForward?.();
+    }
+  };
+
+  const handleNavReload = () => {
+    if (activeTab === 'store') {
+      setStoreReloadToken((t) => t + 1);
+    } else if (activeTab === 'cien') {
+      cienWebviewRef.current?.reload?.();
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -540,16 +590,16 @@ function MainApp() {
           <div className="steam-nav-arrows no-drag">
             <button
               className="steam-arrow-btn"
-              disabled={!activeNav?.canGoBack}
-              onClick={() => activeWebview?.goBack?.()}
+              disabled={!canGoBack}
+              onClick={handleNavBack}
               title="后退"
             >
               <ArrowLeft size={18} />
             </button>
             <button
               className="steam-arrow-btn"
-              disabled={!activeNav?.canGoForward}
-              onClick={() => activeWebview?.goForward?.()}
+              disabled={!canGoForward}
+              onClick={handleNavForward}
               title="前进"
             >
               <ArrowRight size={18} />
@@ -561,7 +611,11 @@ function MainApp() {
               className={`steam-tab ${activeTab === 'store' ? 'active' : ''}`}
               onClick={() => {
                 if (activeTab === 'store') {
-                  storeWebviewRef.current?.loadURL?.(storeHomeUrl);
+                  if (currentStoreRoute.kind !== 'top') {
+                    navigateStore({ kind: 'top' });
+                  } else {
+                    setStoreReloadToken((t) => t + 1);
+                  }
                 } else {
                   setActiveTab('store');
                 }
@@ -604,34 +658,40 @@ function MainApp() {
         </div>
 
         {/* Row 3: Steam-style subtle reload + lock + URL line (shown on Store & Ci-en) */}
-        {isWebTab && (
+        {isNavTab && (
           <div className="steam-row-url">
             <button
               className="steam-url-reload"
-              onClick={() => activeWebview?.reload?.()}
+              onClick={handleNavReload}
               title="刷新页面"
             >
               <RotateCw size={12} />
             </button>
             <Lock size={11} className="steam-url-lock" />
-            <span className="steam-url-text" title={activeNav?.url || ''}>
-              {activeNav?.url || (activeTab === 'store' ? storeHomeUrl : cienHomeUrl)}
+            <span className="steam-url-text" title={activeUrlDisplay}>
+              {activeUrlDisplay}
             </span>
           </div>
         )}
       </header>
 
       <main className="main-area">
-        {/* 1. OFFICIAL STORE PAGE (SEAMLESS EDGE-TO-EDGE) */}
+        {/* 1. NATIVE DLSITE-STYLE STORE */}
         <section
           className="official-web-pane"
           style={{ display: activeTab === 'store' ? 'flex' : 'none' }}
         >
-          <webview
-            ref={storeWebviewRef}
-            key={`store-${webviewKey}`}
-            className="official-webview"
-            src={storeHomeUrl}
+          <StoreView
+            site={storeSite}
+            route={currentStoreRoute}
+            reloadToken={storeReloadToken}
+            ownedWorkIds={ownedWorkIds}
+            onNavigate={navigateStore}
+            onOpenInLibrary={(workId) => {
+              setSelectedWorkId(workId);
+              setActiveTab('library');
+            }}
+            onAddWorkToLibrary={handleAddById}
           />
         </section>
 

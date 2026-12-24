@@ -107,7 +107,7 @@ export interface LoginResult {
 }
 
 export type StoreSite = 'maniax' | 'home';
-export type StoreFeedMode = 'ranking' | 'new' | 'sale' | 'search';
+export type StoreFeedMode = 'ranking' | 'new' | 'sale' | 'game' | 'voice' | 'comic' | 'cg' | 'cn' | 'search';
 
 export interface StoreWorkItem {
   workId: string;
@@ -116,6 +116,7 @@ export interface StoreWorkItem {
   workType: WorkType;
   dlsiteTypeCode: string;
   coverUrl: string;
+  sampleImages: string[];
   productUrl: string;
   price: number;
   officialPrice: number;
@@ -124,6 +125,12 @@ export interface StoreWorkItem {
   summary: string;
   remoteUpdatedAt: string;
   isOwned: boolean;
+}
+
+export interface StoreHomeData {
+  ranking: StoreWorkItem[];
+  newest: StoreWorkItem[];
+  sale: StoreWorkItem[];
 }
 
 export type CienFeedMode = 'following' | 'ranking' | 'search';
@@ -183,6 +190,7 @@ export interface DlsiteClientApi {
   syncOwnedLibrary: () => Promise<{ added: number; updated: number; total: number; message: string }>;
 
   // Native Store & Ci-en & Account views
+  fetchStoreHome: (site: StoreSite) => Promise<StoreHomeData>;
   fetchStoreFeed: (site: StoreSite, mode: StoreFeedMode, query?: string) => Promise<StoreWorkItem[]>;
   fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
   getUserProfile: () => Promise<UserProfile>;

@@ -1,5 +1,5 @@
 import { session } from 'electron';
-import type { AppLocale, StoreFeedMode, StoreSite, StoreWorkItem } from '../shared/types';
+import type { AppLocale, StoreFeedMode, StoreHomeData, StoreSite, StoreWorkItem } from '../shared/types';
 import { getSettings, getWork } from './db';
 import { mapDlsiteTypeToWorkType } from './dlsite';
 
@@ -14,16 +14,13 @@ export function getAcceptLanguageHeader(locale?: AppLocale): string {
   return 'zh-CN,zh;q=0.9,ja;q=0.8';
 }
 
-export function clearStoreCache(): void {
-  workCache.clear();
-}
-
 interface ProductJsonItem {
   workno?: string;
   work_name?: string;
   maker_name?: string;
   work_type?: string;
   image_main?: { url?: string };
+  image_samples?: { url?: string }[];
   genres?: { name?: string }[];
   price?: number;
   official_price?: number;
@@ -34,6 +31,10 @@ interface ProductJsonItem {
 
 const workCache = new Map<string, { item: StoreWorkItem; fetchedAt: number }>();
 const CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function clearStoreCache(): void {
+  workCache.clear();
+}
 
 export async function ensureAdultCookie(): Promise<void> {
   await session.defaultSession.cookies
@@ -52,12 +53,13 @@ function buildFeedUrl(site: StoreSite, mode: StoreFeedMode, query?: string): str
   if (mode === 'search' && query?.trim()) {
     return `${base}/fsr/=/keyword/${encodeURIComponent(query.trim())}/order/trend`;
   }
-  if (mode === 'new') {
-    return `${base}/new`;
-  }
-  if (mode === 'sale') {
-    return `${base}/fsr/=/is_sale/1/order/trend`;
-  }
+  if (mode === 'new') return `${base}/new`;
+  if (mode === 'sale') return `${base}/fsr/=/is_sale/1/order/trend`;
+  if (mode === 'game') return `${base}/fsr/=/work_type_category%5B0%5D/game/order/trend`;
+  if (mode === 'voice') return `${base}/fsr/=/work_type_category%5B0%5D/audio/order/trend`;
+  if (mode === 'comic') return `${base}/fsr/=/work_type_category%5B0%5D/manga/order/trend`;
+  if (mode === 'cg') return `${base}/fsr/=/work_type_category%5B0%5D/illust/order/trend`;
+  if (mode === 'cn') return `${base}/fsr/=/options%5B0%5D/CHI_HANS/order/trend`;
   return `${base}/ranking/day`;
 }
 
@@ -95,6 +97,15 @@ export async function fetchSingleProduct(
 
       let coverUrl = p.image_main?.url || '';
       if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+
+      const sampleImages = Array.isArray(p.image_samples)
+        ? p.image_samples
+            .map((img) => img?.url || '')
+            .filter(Boolean)
+            .map((u) => (u.startsWith('//') ? `https:${u}` : u))
+            .slice(0, 8)
+        : [];
+
       const price = Number(p.price || 0);
       const officialPrice = Number(p.official_price || price);
       const discountRate =
@@ -109,6 +120,7 @@ export async function fetchSingleProduct(
         workType: mapDlsiteTypeToWorkType(p.work_type || ''),
         dlsiteTypeCode: p.work_type || '',
         coverUrl,
+        sampleImages,
         productUrl: `https://www.dlsite.com/${s}/work/=/product_id/${id}.html`,
         price,
         officialPrice,
@@ -182,7 +194,8 @@ export function extractProductIdsFromHtml(html: string, limit = 24): string[] {
 export async function fetchStoreFeed(
   site: StoreSite,
   mode: StoreFeedMode,
-  query?: string
+  query?: string,
+  limit = 24
 ): Promise<StoreWorkItem[]> {
   if (site === 'maniax') {
     await ensureAdultCookie();
@@ -201,12 +214,12 @@ export async function fetchStoreFeed(
   }
 
   const html = await res.text();
-  const workIds = extractProductIdsFromHtml(html, 24);
+  const workIds = extractProductIdsFromHtml(html, limit);
 
   if (workIds.length === 0) {
     const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
     const pageTitle = titleMatch ? titleMatch[1].trim() : '无标题';
-    throw new Error(`页面未解析到作品编号 (URL: ${res.url || url}, 标题: ${pageTitle})`);
+    throw new Error(`页面未解析到作品编号 (标题: ${pageTitle})`);
   }
 
   const items = await hydrateWorkIds(workIds, site, 6);
@@ -215,4 +228,13 @@ export async function fetchStoreFeed(
   }
 
   return items;
+}
+
+export async function fetchStoreHome(site: StoreSite): Promise<StoreHomeData> {
+  const [ranking, newest, sale] = await Promise.all([
+    fetchStoreFeed(site, 'ranking', undefined, 10).catch(() => []),
+    fetchStoreFeed(site, 'new', undefined, 8).catch(() => []),
+    fetchStoreFeed(site, 'sale', undefined, 8).catch(() => [])
+  ]);
+  return { ranking, newest, sale };
 }

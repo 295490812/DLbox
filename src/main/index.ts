@@ -26,7 +26,7 @@ import {
   logoutDlsite,
   syncOwnedLibrary
 } from './dlsite';
-import { clearStoreCache, fetchStoreFeed } from './store';
+import { clearStoreCache, fetchStoreFeed, fetchStoreHome } from './store';
 import {
   installOrUpdateWork,
   removeWorkCompletely,
@@ -325,6 +325,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('dlsite:syncOwned', () => syncOwnedLibrary());
+  ipcMain.handle('store:home', (_e, site: StoreSite) => fetchStoreHome(site));
   ipcMain.handle('store:feed', (_e, site: StoreSite, mode: StoreFeedMode, query?: string) =>
     fetchStoreFeed(site, mode, query)
   );

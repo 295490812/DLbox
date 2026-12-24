@@ -20,6 +20,7 @@ const api: DlsiteClientApi = {
   toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeCurrentWindow: () => ipcRenderer.invoke('window:closeCurrent'),
   syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
+  fetchStoreHome: (site) => ipcRenderer.invoke('store:home', site),
   fetchStoreFeed: (site, mode, query) => ipcRenderer.invoke('store:feed', site, mode, query),
   fetchCienFeed: (mode, query) => ipcRenderer.invoke('cien:feed', mode, query),
   getUserProfile: () => ipcRenderer.invoke('account:profile'),
