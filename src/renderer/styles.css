@@ -2902,3 +2902,157 @@ body,
   justify-content: center;
   gap: 8px;
 }
+
+
+/* ===== DLsite Card Metadata & Hover Cart/Wishlist Actions ===== */
+.dl-card {
+  position: relative;
+}
+
+.dl-card-price-red {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #ff5b52;
+}
+
+.dl-card-sales {
+  font-size: 11.5px;
+  color: #8fa8c2;
+  line-height: 1.3;
+}
+
+.dl-card-rating-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: #8fa8c2;
+}
+
+.dl-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.dl-star-filled {
+  color: #fbc600;
+}
+
+.dl-star-empty {
+  color: #4f647a;
+}
+
+.dl-card-rate-num {
+  color: #9cb4cc;
+}
+
+.dl-card-review-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: #66c0f4;
+  margin-left: 3px;
+}
+
+.dl-card-discount-bar {
+  margin-top: 4px;
+  width: 100%;
+  padding: 4px 0;
+  border-radius: 3px;
+  background: #d93025;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.4px;
+}
+
+.dl-card-hover-actions {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 8px;
+  background: rgba(20, 30, 43, 0.96);
+  border-top: 1px solid #2d445d;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.dl-card:hover .dl-card-hover-actions,
+.dl-card:focus-within .dl-card-hover-actions {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.dl-hover-cart-btn {
+  flex: 1;
+  height: 30px;
+  border: 1px solid #d7a900;
+  border-radius: 3px;
+  background: #ffd849;
+  color: #1f1900;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: background 0.12s;
+}
+
+.dl-hover-cart-btn:hover:not(:disabled) {
+  background: #ffe374;
+}
+
+.dl-hover-cart-btn.done {
+  background: #4c6b22;
+  border-color: #6b9631;
+  color: #e9ffbe;
+}
+
+.dl-hover-wish-btn {
+  width: 32px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 1px solid #354c66;
+  border-radius: 3px;
+  background: #1e2d3f;
+  color: #c5d6e8;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+
+.dl-hover-wish-btn:hover:not(:disabled) {
+  border-color: #fbc600;
+  color: #fbc600;
+  background: #263a50;
+}
+
+.dl-hover-wish-btn.done {
+  border-color: #fbc600;
+  color: #fbc600;
+  background: rgba(251, 198, 0, 0.14);
+}
+
+.dl-detail-cart-btn {
+  background: #ffd849;
+  color: #1f1900;
+  font-weight: 700;
+  border: 1px solid #d7a900;
+}
+
+.dl-detail-cart-btn:hover:not(:disabled) {
+  background: #ffe374;
+}

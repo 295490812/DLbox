@@ -28,6 +28,8 @@ const api: DlsiteClientApi = {
   fetchUpgradeNotifications: () => ipcRenderer.invoke('account:upgrades'),
   fetchWishlist: () => ipcRenderer.invoke('account:wishlist'),
   fetchCart: () => ipcRenderer.invoke('account:cart'),
+  addToCart: (workId, site) => ipcRenderer.invoke('account:addToCart', workId, site),
+  addToWishlist: (workId, site) => ipcRenderer.invoke('account:addToWishlist', workId, site),
   addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
 

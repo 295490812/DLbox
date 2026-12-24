@@ -683,6 +683,7 @@ function MainApp() {
         >
           <StoreView
             site={storeSite}
+            locale={settings?.locale}
             route={currentStoreRoute}
             reloadToken={storeReloadToken}
             ownedWorkIds={ownedWorkIds}
@@ -692,6 +693,7 @@ function MainApp() {
               setActiveTab('library');
             }}
             onAddWorkToLibrary={handleAddById}
+            onNotify={showToast}
           />
         </section>
 

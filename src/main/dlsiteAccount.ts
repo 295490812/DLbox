@@ -1,5 +1,5 @@
 import { session } from 'electron';
-import type { StoreWorkItem, UpgradeNotification, UserProfile } from '../shared/types';
+import type { StoreSite, StoreWorkItem, UpgradeNotification, UserProfile } from '../shared/types';
 import { getWork } from './db';
 import { getLoginStatus } from './dlsite';
 import { ensureAdultCookie, extractProductIdsFromHtml, hydrateWorkIds } from './store';
@@ -148,4 +148,62 @@ export async function fetchCart(): Promise<StoreWorkItem[]> {
   }
 
   return hydrateWorkIds(ids.slice(0, 30), 'maniax', 6);
+}
+
+export async function addToCart(
+  workId: string,
+  site: StoreSite = 'maniax'
+): Promise<{ ok: boolean; message: string }> {
+  await ensureAdultCookie();
+  const id = workId.toUpperCase();
+  const url = `https://www.dlsite.com/${site}/cart/=/mode/cart_in/product_id/${id}`;
+  try {
+    const res = await session.defaultSession.fetch(url, {
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+      }
+    });
+    if (res.ok) {
+      return { ok: true, message: `已将 ${id} 加入购物车` };
+    }
+    return { ok: false, message: `加入购物车失败 (HTTP ${res.status})` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `加入购物车失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
+export async function addToWishlist(
+  workId: string,
+  site: StoreSite = 'maniax'
+): Promise<{ ok: boolean; message: string }> {
+  const status = await getLoginStatus();
+  if (!status.loggedIn) {
+    return { ok: false, message: '请先登录 DLsite 账号后再收藏作品' };
+  }
+  await ensureAdultCookie();
+  const id = workId.toUpperCase();
+  const url = `https://www.dlsite.com/${site}/mypage/wishlist/=/product_id/${id}.html`;
+  try {
+    const res = await session.defaultSession.fetch(url, {
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+      }
+    });
+    if (res.ok && !res.url.includes('/regist/user') && !res.url.includes('login.dlsite.com')) {
+      return { ok: true, message: `已收藏 ${id}` };
+    }
+    return { ok: false, message: '收藏失败，请确认登录状态有效' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `收藏失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
 }

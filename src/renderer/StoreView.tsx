@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Calendar,
+  Check,
   ChevronRight,
   ExternalLink,
   Film,
@@ -13,13 +14,17 @@ import {
   Library,
   Loader2,
   Megaphone,
+  MessageSquareText,
   Plus,
   Search,
+  ShoppingCart,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Tag
 } from 'lucide-react';
 import type {
+  AppLocale,
   StoreAiFilter,
   StoreFeedMode,
   StoreFloor,
@@ -91,12 +96,14 @@ export function getStoreRouteUrl(site: StoreSite, route: StoreRoute): string {
 
 interface StoreViewProps {
   site: StoreSite;
+  locale?: AppLocale;
   route: StoreRoute;
   reloadToken: number;
   ownedWorkIds: Set<string>;
   onNavigate: (next: StoreRoute) => void;
   onOpenInLibrary: (workId: string) => void;
   onAddWorkToLibrary: (workId: string) => Promise<void>;
+  onNotify?: (msg: string) => void;
 }
 
 const FLOOR_TABS: { key: StoreFloor; label: string }[] = [
@@ -153,19 +160,50 @@ const TYPE_BADGE: Record<WorkType, string> = {
   other: '作品'
 };
 
-function formatYen(price: number): string {
-  if (!price || price <= 0) return '免费 / 见详情';
-  return `¥${price.toLocaleString('ja-JP')}`;
+function formatPrice(item: StoreWorkItem, locale?: AppLocale): { current: string; original: string } {
+  const useRmb = (!locale || locale === 'zh-cn') && item.priceCny && item.priceCny > 0;
+  if (useRmb) {
+    const current = `${item.priceCny!.toFixed(2)} RMB`;
+    const original =
+      item.discountRate > 0 && item.officialPriceCny && item.officialPriceCny > item.priceCny!
+        ? `${item.officialPriceCny.toFixed(2)} RMB`
+        : '';
+    return { current, original };
+  }
+  const current = !item.price || item.price <= 0 ? '免费' : `¥${item.price.toLocaleString('ja-JP')}`;
+  const original =
+    item.discountRate > 0 && item.officialPrice > item.price
+      ? `¥${item.officialPrice.toLocaleString('ja-JP')}`
+      : '';
+  return { current, original };
+}
+
+function renderStars(avg = 0) {
+  const filled = Math.round(avg);
+  return (
+    <span className="dl-stars" aria-label={`评分 ${avg.toFixed(2)}`}>
+      {[1, 2, 3, 4, 5].map((idx) => (
+        <Star
+          key={idx}
+          size={13}
+          className={idx <= filled ? 'dl-star-filled' : 'dl-star-empty'}
+          fill={idx <= filled ? '#fbc600' : 'none'}
+        />
+      ))}
+    </span>
+  );
 }
 
 export default function StoreView({
   site,
+  locale = 'zh-cn',
   route,
   reloadToken,
   ownedWorkIds,
   onNavigate,
   onOpenInLibrary,
-  onAddWorkToLibrary
+  onAddWorkToLibrary,
+  onNotify
 }: StoreViewProps) {
   const activeFloor: StoreFloor = route.floor || 'doujin';
 
@@ -189,6 +227,9 @@ export default function StoreView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [addingId, setAddingId] = useState('');
+  const [cartedIds, setCartedIds] = useState<Set<string>>(() => new Set());
+  const [wishedIds, setWishedIds] = useState<Set<string>>(() => new Set());
+  const [busyActionKey, setBusyActionKey] = useState('');
   const [activeImage, setActiveImage] = useState('');
 
   useEffect(() => {
@@ -362,8 +403,45 @@ export default function StoreView({
     }
   };
 
+  const handleAddToCart = async (e: React.MouseEvent, workId: string) => {
+    e.stopPropagation();
+    const key = `cart:${workId}`;
+    if (busyActionKey === key) return;
+    setBusyActionKey(key);
+    try {
+      const res = await window.dlsiteApi.addToCart(workId, site);
+      if (res.ok) {
+        setCartedIds((prev) => new Set(prev).add(workId));
+      }
+      onNotify?.(res.message);
+    } finally {
+      setBusyActionKey('');
+    }
+  };
+
+  const handleAddToWishlist = async (e: React.MouseEvent, workId: string) => {
+    e.stopPropagation();
+    const key = `wish:${workId}`;
+    if (busyActionKey === key) return;
+    setBusyActionKey(key);
+    try {
+      const res = await window.dlsiteApi.addToWishlist(workId, site);
+      if (res.ok) {
+        setWishedIds((prev) => new Set(prev).add(workId));
+      }
+      onNotify?.(res.message);
+    } finally {
+      setBusyActionKey('');
+    }
+  };
+
   const renderCard = (item: StoreWorkItem, rankIndex?: number) => {
     const owned = item.isOwned || ownedWorkIds.has(item.workId);
+    const inCart = cartedIds.has(item.workId);
+    const inWish = wishedIds.has(item.workId);
+    const { current, original } = formatPrice(item, locale);
+    const hasStats = (item.rateCount ?? 0) > 0 || (item.reviewCount ?? 0) > 0;
+
     return (
       <div
         key={item.workId}
@@ -381,12 +459,9 @@ export default function StoreView({
               #{rankIndex + 1}
             </span>
           )}
-          {item.discountRate > 0 && (
-            <span className="dl-discount-badge">{item.discountRate}% OFF</span>
-          )}
           {owned && <span className="dl-owned-badge">已入库</span>}
-          <span className="dl-type-badge">{TYPE_BADGE[item.workType]}</span>
         </div>
+
         <div className="dl-card-body">
           <div className="dl-card-title" title={item.title}>
             {item.title}
@@ -394,12 +469,59 @@ export default function StoreView({
           <div className="dl-card-circle" title={item.circleName}>
             {item.circleName || item.workId}
           </div>
+
           <div className="dl-card-price-row">
-            <span className="dl-card-price">{formatYen(item.price)}</span>
-            {item.discountRate > 0 && item.officialPrice > item.price && (
-              <span className="dl-card-old-price">{formatYen(item.officialPrice)}</span>
-            )}
+            <span className="dl-card-price-red">{current}</span>
+            {original && <span className="dl-card-old-price">{original}</span>}
           </div>
+
+          {typeof item.dlCount === 'number' && item.dlCount > 0 && (
+            <div className="dl-card-sales">售出数: {item.dlCount.toLocaleString('en-US')}</div>
+          )}
+
+          {hasStats && (
+            <div className="dl-card-rating-row">
+              {renderStars(item.rateAverage || 0)}
+              <span className="dl-card-rate-num">({item.rateCount ?? 0})</span>
+              {(item.reviewCount ?? 0) > 0 && (
+                <span className="dl-card-review-num">
+                  <MessageSquareText size={12} /> ({item.reviewCount})
+                </span>
+              )}
+            </div>
+          )}
+
+          {item.discountRate > 0 && (
+            <div className="dl-card-discount-bar">{item.discountRate}%OFF</div>
+          )}
+        </div>
+
+        {/* Hover footer: Add to Cart + Wishlist Star */}
+        <div className="dl-card-hover-actions" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className={`dl-hover-cart-btn ${inCart ? 'done' : ''}`}
+            disabled={busyActionKey === `cart:${item.workId}`}
+            onClick={(e) => void handleAddToCart(e, item.workId)}
+          >
+            {busyActionKey === `cart:${item.workId}` ? (
+              <Loader2 size={13} className="spin" />
+            ) : inCart ? (
+              <Check size={13} />
+            ) : (
+              <ShoppingCart size={13} />
+            )}
+            <span>{inCart ? '已加入购物车' : '加入购物车'}</span>
+          </button>
+          <button
+            type="button"
+            className={`dl-hover-wish-btn ${inWish ? 'done' : ''}`}
+            disabled={busyActionKey === `wish:${item.workId}`}
+            onClick={(e) => void handleAddToWishlist(e, item.workId)}
+            title={inWish ? '已收藏' : '加入收藏夹'}
+          >
+            <Star size={15} fill={inWish ? '#fbc600' : 'none'} />
+          </button>
         </div>
       </div>
     );
@@ -702,10 +824,12 @@ export default function StoreView({
                   )}
 
                   <div className="dl-detail-price-box">
-                    <div className="dl-detail-price-main">{formatYen(route.work.price)}</div>
-                    {route.work.discountRate > 0 && route.work.officialPrice > route.work.price && (
+                    <div className="dl-detail-price-main">
+                      {formatPrice(route.work, locale).current}
+                    </div>
+                    {formatPrice(route.work, locale).original && (
                       <div className="dl-detail-price-old">
-                        原价 {formatYen(route.work.officialPrice)}
+                        原价 {formatPrice(route.work, locale).original}
                       </div>
                     )}
                   </div>
@@ -719,25 +843,46 @@ export default function StoreView({
                         <Library size={15} /> 在库中查看 / 安装
                       </button>
                     ) : (
-                      <button
-                        className="btn btn-primary"
-                        disabled={addingId === route.work.workId}
-                        onClick={() => void handleAdd(route.work.workId)}
-                      >
-                        {addingId === route.work.workId ? (
-                          <Loader2 size={15} className="spin" />
-                        ) : (
-                          <Plus size={15} />
-                        )}
-                        加入我的库
-                      </button>
+                      <>
+                        <button
+                          className="btn dl-detail-cart-btn"
+                          disabled={busyActionKey === `cart:${route.work.workId}`}
+                          onClick={(e) => void handleAddToCart(e, route.work.workId)}
+                        >
+                          <ShoppingCart size={15} />
+                          {cartedIds.has(route.work.workId) ? '已加入购物车' : '加入购物车'}
+                        </button>
+                        <button
+                          className="btn btn-secondary"
+                          disabled={busyActionKey === `wish:${route.work.workId}`}
+                          onClick={(e) => void handleAddToWishlist(e, route.work.workId)}
+                        >
+                          <Star
+                            size={14}
+                            fill={wishedIds.has(route.work.workId) ? '#fbc600' : 'none'}
+                          />
+                          {wishedIds.has(route.work.workId) ? '已收藏' : '收藏'}
+                        </button>
+                        <button
+                          className="btn btn-primary"
+                          disabled={addingId === route.work.workId}
+                          onClick={() => void handleAdd(route.work.workId)}
+                        >
+                          {addingId === route.work.workId ? (
+                            <Loader2 size={15} className="spin" />
+                          ) : (
+                            <Plus size={15} />
+                          )}
+                          加入我的库
+                        </button>
+                      </>
                     )}
 
                     <button
                       className="btn btn-secondary"
                       onClick={() => window.dlsiteApi.openExternal(route.work.productUrl)}
                     >
-                      <ExternalLink size={14} /> 在浏览器中购买
+                      <ExternalLink size={14} /> 在浏览器中打开
                     </button>
                   </div>
 
@@ -785,7 +930,7 @@ export default function StoreView({
                         <h2>{homeData.ranking[0].title}</h2>
                         <div className="dl-spotlight-meta">
                           <span>{homeData.ranking[0].circleName}</span>
-                          <span>{formatYen(homeData.ranking[0].price)}</span>
+                          <span>{formatPrice(homeData.ranking[0], locale).current}</span>
                         </div>
                       </div>
                     </div>
@@ -803,7 +948,9 @@ export default function StoreView({
                           <div className="dl-spotlight-mini-info">
                             <span className="dl-rank-inline">#{idx + 2}</span>
                             <div className="dl-spotlight-mini-title">{item.title}</div>
-                            <div className="dl-spotlight-mini-price">{formatYen(item.price)}</div>
+                            <div className="dl-spotlight-mini-price">
+                              {formatPrice(item, locale).current}
+                            </div>
                           </div>
                         </div>
                       ))}

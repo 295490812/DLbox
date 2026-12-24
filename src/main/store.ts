@@ -32,9 +32,21 @@ interface ProductJsonItem {
   genres?: { name?: string }[];
   price?: number;
   official_price?: number;
+  locale_price?: Record<string, number>;
+  locale_official_price?: Record<string, number>;
   intro_s?: string;
   update_date?: string;
   regist_date?: string;
+}
+
+interface InfoAjaxEntry {
+  dl_count?: number;
+  rate_average_2dp?: number;
+  rate_count?: number;
+  review_count?: number;
+  price?: number;
+  official_price?: number;
+  discount_rate?: number;
 }
 
 const workCache = new Map<string, { item: StoreWorkItem; fetchedAt: number }>();
@@ -229,6 +241,8 @@ export async function fetchSingleProduct(
 
       const price = Number(p.price || 0);
       const officialPrice = Number(p.official_price || price);
+      const priceCny = Number(p.locale_price?.zh_CN || 0) || undefined;
+      const officialPriceCny = Number(p.locale_official_price?.zh_CN || 0) || undefined;
       const discountRate =
         officialPrice > price && officialPrice > 0
           ? Math.round(((officialPrice - price) / officialPrice) * 100)
@@ -245,6 +259,8 @@ export async function fetchSingleProduct(
         productUrl: `https://www.dlsite.com/${s}/work/=/product_id/${id}.html`,
         price,
         officialPrice,
+        priceCny,
+        officialPriceCny,
         discountRate,
         tags: Array.isArray(p.genres)
           ? p.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
@@ -262,6 +278,28 @@ export async function fetchSingleProduct(
   }
 
   return null;
+}
+
+async function fetchBatchInfoAjax(
+  workIds: string[],
+  slug: string
+): Promise<Record<string, InfoAjaxEntry>> {
+  if (workIds.length === 0) return {};
+  try {
+    const url = `https://www.dlsite.com/${slug}/product/info/ajax?product_id=${workIds.join(',')}`;
+    const res = await session.defaultSession.fetch(url, {
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': getAcceptLanguageHeader()
+      }
+    });
+    if (!res.ok) return {};
+    const json = (await res.json()) as Record<string, InfoAjaxEntry>;
+    return json && typeof json === 'object' ? json : {};
+  } catch {
+    return {};
+  }
 }
 
 export async function hydrateWorkIds(
@@ -285,8 +323,32 @@ export async function hydrateWorkIds(
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(concurrency, workIds.length) }, () => worker()));
-  return workIds.map((id) => itemMap.get(id)).filter((x): x is StoreWorkItem => Boolean(x));
+  const [, statsMap] = await Promise.all([
+    Promise.all(Array.from({ length: Math.min(concurrency, workIds.length) }, () => worker())),
+    fetchBatchInfoAjax(workIds, floorSlug || site)
+  ]);
+
+  return workIds
+    .map((id) => {
+      const base = itemMap.get(id);
+      if (!base) return null;
+      const stat = statsMap[id];
+      if (!stat) return base;
+      const nextDiscount =
+        typeof stat.discount_rate === 'number' && stat.discount_rate > 0
+          ? stat.discount_rate
+          : base.discountRate;
+      return {
+        ...base,
+        discountRate: nextDiscount,
+        dlCount: typeof stat.dl_count === 'number' ? stat.dl_count : base.dlCount,
+        rateAverage:
+          typeof stat.rate_average_2dp === 'number' ? stat.rate_average_2dp : base.rateAverage,
+        rateCount: typeof stat.rate_count === 'number' ? stat.rate_count : base.rateCount,
+        reviewCount: typeof stat.review_count === 'number' ? stat.review_count : base.reviewCount
+      };
+    })
+    .filter((x): x is StoreWorkItem => Boolean(x));
 }
 
 export function extractProductIdsFromHtml(html: string, limit = 30): string[] {

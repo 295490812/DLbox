@@ -149,7 +149,13 @@ export interface StoreWorkItem {
   productUrl: string;
   price: number;
   officialPrice: number;
+  priceCny?: number;
+  officialPriceCny?: number;
   discountRate: number;
+  dlCount?: number;
+  rateAverage?: number;
+  rateCount?: number;
+  reviewCount?: number;
   tags: string[];
   summary: string;
   remoteUpdatedAt: string;
@@ -231,6 +237,8 @@ export interface DlsiteClientApi {
   fetchUpgradeNotifications: () => Promise<UpgradeNotification[]>;
   fetchWishlist: () => Promise<StoreWorkItem[]>;
   fetchCart: () => Promise<StoreWorkItem[]>;
+  addToCart: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
+  addToWishlist: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
   addWorkById: (workId: string) => Promise<WorkRecord>;
   scanLocalLibrary: (folderPath?: string) => Promise<{ imported: number; updated: number; message: string }>;
 

@@ -14,6 +14,8 @@ import type {
 import { getSettings, getWork, initDatabase, listWorks, saveSettings, upsertWork } from './db';
 import { fetchCienFeed } from './cien';
 import {
+  addToCart,
+  addToWishlist,
   fetchCart,
   fetchUpgradeNotifications,
   fetchWishlist,
@@ -340,6 +342,12 @@ function registerIpcHandlers(): void {
   ipcMain.handle('account:upgrades', () => fetchUpgradeNotifications());
   ipcMain.handle('account:wishlist', () => fetchWishlist());
   ipcMain.handle('account:cart', () => fetchCart());
+  ipcMain.handle('account:addToCart', (_e, workId: string, site: StoreSite) =>
+    addToCart(workId, site)
+  );
+  ipcMain.handle('account:addToWishlist', (_e, workId: string, site: StoreSite) =>
+    addToWishlist(workId, site)
+  );
 
   ipcMain.handle('dlsite:addById', async (_e, workId: string) => {
     const meta = await fetchWorkMetadata(workId);
