@@ -1728,3 +1728,209 @@ body,
   border: none;
   background: #ffffff;
 }
+
+/* Steam-exact 3-Row Header (Menu Row + Back/Forward Tabs Row + Subtle URL Row) */
+.steam-header {
+  background: #171a21;
+  border-bottom: 1px solid #0e1116;
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.steam-row-top {
+  height: 30px;
+  padding-left: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  -webkit-app-region: drag;
+}
+
+.steam-menu-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.steam-menu-item {
+  background: transparent;
+  border: none;
+  color: #8f98a0;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.steam-menu-item:hover,
+.steam-menu-item.active {
+  color: #eef4fa;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.steam-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+}
+
+.steam-bell-btn {
+  position: relative;
+  background: transparent;
+  border: none;
+  color: #9ba5b0;
+  padding: 4px 7px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.steam-bell-btn:hover,
+.steam-bell-btn.active {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.steam-win-controls {
+  height: 30px;
+  margin-left: 2px;
+}
+
+.steam-win-controls .win-ctrl-btn {
+  width: 38px;
+}
+
+.steam-row-nav {
+  height: 38px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  -webkit-app-region: drag;
+}
+
+.steam-nav-arrows {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.steam-arrow-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #c5cfd9;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.steam-arrow-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+.steam-arrow-btn:disabled {
+  color: #4b5563;
+  cursor: default;
+}
+
+.steam-tabs {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  height: 100%;
+}
+
+.steam-tab {
+  position: relative;
+  height: 100%;
+  background: transparent;
+  border: none;
+  color: #c6d4df;
+  font-size: 16px;
+  font-weight: 700;
+  padding: 0 2px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: color 0.15s;
+}
+
+.steam-tab:hover {
+  color: #ffffff;
+}
+
+.steam-tab.active {
+  color: #1a9fff;
+}
+
+.steam-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  height: 3px;
+  border-radius: 2px;
+  background: #1a9fff;
+}
+
+.steam-tab-count {
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(102, 192, 244, 0.16);
+  color: #66c0f4;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.steam-row-url {
+  height: 24px;
+  padding: 0 14px 4px 16px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #74818e;
+  font-size: 12px;
+}
+
+.steam-url-reload {
+  background: transparent;
+  border: none;
+  color: #8f98a0;
+  padding: 2px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.steam-url-reload:hover {
+  color: #eef4fa;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.steam-url-lock {
+  color: #74818e;
+  flex-shrink: 0;
+}
+
+.steam-url-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #74818e;
+}

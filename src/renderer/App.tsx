@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Bell,
   Download,
   ExternalLink,
@@ -8,11 +10,13 @@ import {
   Globe,
   HardDrive,
   Heart,
+  Lock,
   LogIn,
   LogOut,
   Minus,
   Play,
   RefreshCw,
+  RotateCw,
   Save,
   Settings as SettingsIcon,
   ShoppingCart,
@@ -112,6 +116,17 @@ function MainApp() {
   // Uninstall confirmation modal
   const [uninstallTarget, setUninstallTarget] = useState<WorkRecord | null>(null);
   const [deleteSavesChecked, setDeleteSavesChecked] = useState(false);
+
+  // Steam-style navigation state for Store & Ci-en webviews
+  const storeWebviewRef = useRef<any>(null);
+  const cienWebviewRef = useRef<any>(null);
+  const [navState, setNavState] = useState<{
+    store: { url: string; canGoBack: boolean; canGoForward: boolean };
+    cien: { url: string; canGoBack: boolean; canGoForward: boolean };
+  }>({
+    store: { url: 'https://www.dlsite.com/maniax/', canGoBack: false, canGoForward: false },
+    cien: { url: 'https://ci-en.dlsite.com/', canGoBack: false, canGoForward: false }
+  });
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -336,185 +351,274 @@ function MainApp() {
     settings?.r18Enabled === false ? 'https://ci-en.net/' : 'https://ci-en.dlsite.com/';
   const webviewKey = `${settings?.r18Enabled ?? true}-${settings?.locale ?? 'zh-cn'}`;
 
+  useEffect(() => {
+    const bindWebview = (el: any, key: 'store' | 'cien') => {
+      if (!el) return () => {};
+      const sync = () => {
+        try {
+          setNavState((prev) => ({
+            ...prev,
+            [key]: {
+              url: el.getURL?.() || prev[key].url,
+              canGoBack: Boolean(el.canGoBack?.()),
+              canGoForward: Boolean(el.canGoForward?.())
+            }
+          }));
+        } catch {
+          // Webview not ready yet
+        }
+      };
+      el.addEventListener('did-navigate', sync);
+      el.addEventListener('did-navigate-in-page', sync);
+      el.addEventListener('did-finish-load', sync);
+      return () => {
+        el.removeEventListener('did-navigate', sync);
+        el.removeEventListener('did-navigate-in-page', sync);
+        el.removeEventListener('did-finish-load', sync);
+      };
+    };
+
+    const offStore = bindWebview(storeWebviewRef.current, 'store');
+    const offCien = bindWebview(cienWebviewRef.current, 'cien');
+    return () => {
+      offStore();
+      offCien();
+    };
+  }, [webviewKey]);
+
+  const isWebTab = activeTab === 'store' || activeTab === 'cien';
+  const activeWebview = activeTab === 'store' ? storeWebviewRef.current : activeTab === 'cien' ? cienWebviewRef.current : null;
+  const activeNav = activeTab === 'store' ? navState.store : activeTab === 'cien' ? navState.cien : null;
+
   return (
     <div className="app-shell">
-      {/* Unified Frameless Steam-style Top Bar */}
-      <header className="topbar frameless-topbar">
-        <div className="topbar-left no-drag">
-          <div className="topbar-left-utils">
+      {/* Steam-style Unified Frameless Header */}
+      <header className="steam-header">
+        {/* Row 1: Ultra-slim utility bar (left: logout/settings, right: bell/user/window controls) */}
+        <div className="steam-row-top">
+          <div className="steam-menu-left no-drag">
             <button
-              className="topbar-account-btn"
+              className="steam-menu-item"
               onClick={() => window.dlsiteApi.logout()}
               title={loginStatus.loggedIn ? '退出登录 / 切换账号' : '登录 DLsite 账号'}
             >
               {loginStatus.loggedIn ? (
                 <>
-                  <LogOut size={13} /> 退出登录
+                  <LogOut size={12} /> 退出登录
                 </>
               ) : (
                 <>
-                  <LogIn size={13} /> 登录
+                  <LogIn size={12} /> 登录
                 </>
               )}
             </button>
-
             <button
-              className={`topbar-account-btn ${activeTab === 'settings' ? 'active' : ''}`}
+              className={`steam-menu-item ${activeTab === 'settings' ? 'active' : ''}`}
               onClick={() => setActiveTab('settings')}
-              title="设置"
             >
-              <SettingsIcon size={13} /> 设置
+              <SettingsIcon size={12} /> 设置
             </button>
           </div>
 
-          <nav className="nav-tabs">
+          <div className="steam-top-right no-drag">
+            {/* Version Update Notification Bell */}
+            <div className="bell-wrap">
+              <button
+                className={`steam-bell-btn ${bellOpen ? 'active' : ''}`}
+                onClick={() => {
+                  const next = !bellOpen;
+                  setBellOpen(next);
+                  if (next) void refreshUpgrades();
+                }}
+                title="版本更新通知"
+              >
+                <Bell size={14} />
+                {upgrades.length > 0 && <span className="bell-badge">{upgrades.length}</span>}
+              </button>
+
+              {bellOpen && (
+                <div className="bell-popover">
+                  <div className="bell-popover-head">
+                    <span>版本更新通知</span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        disabled={loadingUpgrades}
+                        onClick={refreshUpgrades}
+                      >
+                        <RefreshCw size={12} className={loadingUpgrades ? 'spin' : ''} />
+                      </button>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          window.dlsiteApi.openExternal('https://www.dlsite.com/home/mypage/upgrade')
+                        }
+                        title="打开官方更新页"
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="bell-popover-list">
+                    {loadingUpgrades && upgrades.length === 0 ? (
+                      <div className="bell-empty">正在获取更新通知...</div>
+                    ) : upgrades.length === 0 ? (
+                      <div className="bell-empty">暂无版本更新通知</div>
+                    ) : (
+                      upgrades.map((u) => (
+                        <div
+                          key={u.workId}
+                          className="bell-item"
+                          onClick={() => {
+                            setBellOpen(false);
+                            setSelectedWorkId(u.workId);
+                            setActiveTab('library');
+                          }}
+                        >
+                          {u.coverUrl ? (
+                            <img className="bell-item-thumb" src={u.coverUrl} alt={u.title} />
+                          ) : (
+                            <div className="bell-item-thumb" />
+                          )}
+                          <div className="bell-item-info">
+                            <div className="bell-item-title">{u.title}</div>
+                            <div className="bell-item-meta">
+                              <span>{u.workId}</span>
+                              {u.updatedAt && <span>· {u.updatedAt.slice(0, 10)}</span>}
+                              {u.isInstalled && <span style={{ color: '#e5a93c' }}>· 已安装</span>}
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* User Avatar & Name */}
+            <div className="user-profile-chip" title={userProfile.displayName}>
+              {userProfile.avatarUrl ? (
+                <img className="user-avatar" src={userProfile.avatarUrl} alt={userProfile.displayName} />
+              ) : (
+                <span className="user-avatar-fallback">
+                  <User size={12} />
+                </span>
+              )}
+              <span className="user-name">{userProfile.displayName}</span>
+            </div>
+
+            <div className="win-controls steam-win-controls">
+              <button
+                className="win-ctrl-btn"
+                onClick={() => window.dlsiteApi.minimizeWindow()}
+                title="最小化"
+              >
+                <Minus size={13} />
+              </button>
+              <button
+                className="win-ctrl-btn"
+                onClick={() => window.dlsiteApi.toggleMaximizeWindow()}
+                title="最大化 / 还原"
+              >
+                <Square size={11} />
+              </button>
+              <button
+                className="win-ctrl-btn close"
+                onClick={() => window.dlsiteApi.closeCurrentWindow()}
+                title="关闭"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Row 2: Steam Back/Forward + Main Tabs */}
+        <div className="steam-row-nav">
+          <div className="steam-nav-arrows no-drag">
             <button
-              className={`nav-tab ${activeTab === 'store' ? 'active' : ''}`}
-              onClick={() => setActiveTab('store')}
+              className="steam-arrow-btn"
+              disabled={!activeNav?.canGoBack}
+              onClick={() => activeWebview?.goBack?.()}
+              title="后退"
             >
-              <Store size={15} /> 商店
+              <ArrowLeft size={18} />
             </button>
             <button
-              className={`nav-tab ${activeTab === 'cien' ? 'active' : ''}`}
-              onClick={() => setActiveTab('cien')}
+              className="steam-arrow-btn"
+              disabled={!activeNav?.canGoForward}
+              onClick={() => activeWebview?.goForward?.()}
+              title="前进"
             >
-              <Heart size={15} /> Ci-en
+              <ArrowRight size={18} />
+            </button>
+          </div>
+
+          <nav className="steam-tabs no-drag">
+            <button
+              className={`steam-tab ${activeTab === 'store' ? 'active' : ''}`}
+              onClick={() => {
+                if (activeTab === 'store') {
+                  storeWebviewRef.current?.loadURL?.(storeHomeUrl);
+                } else {
+                  setActiveTab('store');
+                }
+              }}
+            >
+              商店
             </button>
             <button
-              className={`nav-tab ${activeTab === 'library' ? 'active' : ''}`}
+              className={`steam-tab ${activeTab === 'cien' ? 'active' : ''}`}
+              onClick={() => {
+                if (activeTab === 'cien') {
+                  cienWebviewRef.current?.loadURL?.(cienHomeUrl);
+                } else {
+                  setActiveTab('cien');
+                }
+              }}
+            >
+              Ci-en
+            </button>
+            <button
+              className={`steam-tab ${activeTab === 'library' ? 'active' : ''}`}
               onClick={() => setActiveTab('library')}
             >
-              <Gamepad2 size={15} /> 库
-              <span className="nav-badge">{works.length}</span>
+              库
+              <span className="steam-tab-count">{works.length}</span>
             </button>
             <button
-              className={`nav-tab ${activeTab === 'wishlist' ? 'active' : ''}`}
+              className={`steam-tab ${activeTab === 'wishlist' ? 'active' : ''}`}
               onClick={() => setActiveTab('wishlist')}
             >
-              <Star size={15} /> 收藏
+              收藏
             </button>
             <button
-              className={`nav-tab ${activeTab === 'cart' ? 'active' : ''}`}
+              className={`steam-tab ${activeTab === 'cart' ? 'active' : ''}`}
               onClick={() => setActiveTab('cart')}
             >
-              <ShoppingCart size={15} /> 购物车
+              购物车
             </button>
           </nav>
         </div>
 
-        <div className="topbar-right no-drag">
-          {/* Version Update Notification Bell */}
-          <div className="bell-wrap">
+        {/* Row 3: Steam-style subtle reload + lock + URL line (shown on Store & Ci-en) */}
+        {isWebTab && (
+          <div className="steam-row-url">
             <button
-              className={`topbar-icon-btn ${bellOpen ? 'active' : ''}`}
-              onClick={() => {
-                const next = !bellOpen;
-                setBellOpen(next);
-                if (next) void refreshUpgrades();
-              }}
-              title="版本更新通知"
+              className="steam-url-reload"
+              onClick={() => activeWebview?.reload?.()}
+              title="刷新页面"
             >
-              <Bell size={16} />
-              {upgrades.length > 0 && <span className="bell-badge">{upgrades.length}</span>}
+              <RotateCw size={12} />
             </button>
-
-            {bellOpen && (
-              <div className="bell-popover">
-                <div className="bell-popover-head">
-                  <span>版本更新通知</span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      disabled={loadingUpgrades}
-                      onClick={refreshUpgrades}
-                    >
-                      <RefreshCw size={12} className={loadingUpgrades ? 'spin' : ''} />
-                    </button>
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      onClick={() =>
-                        window.dlsiteApi.openExternal('https://www.dlsite.com/home/mypage/upgrade')
-                      }
-                      title="打开官方更新页"
-                    >
-                      <ExternalLink size={12} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="bell-popover-list">
-                  {loadingUpgrades && upgrades.length === 0 ? (
-                    <div className="bell-empty">正在获取更新通知...</div>
-                  ) : upgrades.length === 0 ? (
-                    <div className="bell-empty">暂无版本更新通知</div>
-                  ) : (
-                    upgrades.map((u) => (
-                      <div
-                        key={u.workId}
-                        className="bell-item"
-                        onClick={() => {
-                          setBellOpen(false);
-                          setSelectedWorkId(u.workId);
-                          setActiveTab('library');
-                        }}
-                      >
-                        {u.coverUrl ? (
-                          <img className="bell-item-thumb" src={u.coverUrl} alt={u.title} />
-                        ) : (
-                          <div className="bell-item-thumb" />
-                        )}
-                        <div className="bell-item-info">
-                          <div className="bell-item-title">{u.title}</div>
-                          <div className="bell-item-meta">
-                            <span>{u.workId}</span>
-                            {u.updatedAt && <span>· {u.updatedAt.slice(0, 10)}</span>}
-                            {u.isInstalled && <span style={{ color: '#e5a93c' }}>· 已安装</span>}
-                          </div>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
+            <Lock size={11} className="steam-url-lock" />
+            <span className="steam-url-text" title={activeNav?.url || ''}>
+              {activeNav?.url || (activeTab === 'store' ? storeHomeUrl : cienHomeUrl)}
+            </span>
           </div>
-
-          {/* User Avatar & Name */}
-          <div className="user-profile-chip" title={userProfile.displayName}>
-            {userProfile.avatarUrl ? (
-              <img className="user-avatar" src={userProfile.avatarUrl} alt={userProfile.displayName} />
-            ) : (
-              <span className="user-avatar-fallback">
-                <User size={13} />
-              </span>
-            )}
-            <span className="user-name">{userProfile.displayName}</span>
-          </div>
-
-          <div className="win-controls">
-            <button
-              className="win-ctrl-btn"
-              onClick={() => window.dlsiteApi.minimizeWindow()}
-              title="最小化"
-            >
-              <Minus size={14} />
-            </button>
-            <button
-              className="win-ctrl-btn"
-              onClick={() => window.dlsiteApi.toggleMaximizeWindow()}
-              title="最大化 / 还原"
-            >
-              <Square size={12} />
-            </button>
-            <button
-              className="win-ctrl-btn close"
-              onClick={() => window.dlsiteApi.closeCurrentWindow()}
-              title="关闭"
-            >
-              <X size={15} />
-            </button>
-          </div>
-        </div>
+        )}
       </header>
 
       <main className="main-area">
@@ -524,6 +628,7 @@ function MainApp() {
           style={{ display: activeTab === 'store' ? 'flex' : 'none' }}
         >
           <webview
+            ref={storeWebviewRef}
             key={`store-${webviewKey}`}
             className="official-webview"
             src={storeHomeUrl}
@@ -536,6 +641,7 @@ function MainApp() {
           style={{ display: activeTab === 'cien' ? 'flex' : 'none' }}
         >
           <webview
+            ref={cienWebviewRef}
             key={`cien-${webviewKey}`}
             className="official-webview"
             src={cienHomeUrl}
