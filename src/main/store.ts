@@ -1,5 +1,13 @@
 import { session } from 'electron';
-import type { AppLocale, StoreFeedMode, StoreHomeData, StoreSite, StoreWorkItem } from '../shared/types';
+import type {
+  AppLocale,
+  StoreFeedMode,
+  StoreFloor,
+  StoreHomeData,
+  StoreSearchFilters,
+  StoreSite,
+  StoreWorkItem
+} from '../shared/types';
 import { getSettings, getWork } from './db';
 import { mapDlsiteTypeToWorkType } from './dlsite';
 
@@ -48,27 +56,131 @@ export async function ensureAdultCookie(): Promise<void> {
     .catch(() => {});
 }
 
-function buildFeedUrl(site: StoreSite, mode: StoreFeedMode, query?: string): string {
-  const base = `https://www.dlsite.com/${site}`;
-  if (mode === 'search' && query?.trim()) {
-    return `${base}/fsr/=/keyword/${encodeURIComponent(query.trim())}/order/trend`;
+export function resolveFloorSlug(site: StoreSite, floor: StoreFloor = 'doujin'): string {
+  if (floor === 'pro') return site === 'maniax' ? 'pro' : 'soft';
+  if (floor === 'appx') return site === 'maniax' ? 'appx' : 'app';
+  if (floor === 'ai') return site === 'maniax' ? 'ai' : 'home';
+  return site;
+}
+
+function mapScopeToCategory(scope?: StoreSearchFilters['scope']): string {
+  switch (scope) {
+    case 'game':
+      return 'game';
+    case 'video':
+      return 'movie';
+    case 'voice':
+      return 'audio';
+    case 'comic':
+      return 'manga';
+    case 'cg':
+      return 'illust';
+    case 'tool':
+      return 'etc';
+    default:
+      return '';
   }
-  if (mode === 'new') return `${base}/new`;
-  if (mode === 'sale') return `${base}/fsr/=/is_sale/1/order/trend`;
-  if (mode === 'game') return `${base}/fsr/=/work_type_category%5B0%5D/game/order/trend`;
-  if (mode === 'voice') return `${base}/fsr/=/work_type_category%5B0%5D/audio/order/trend`;
-  if (mode === 'comic') return `${base}/fsr/=/work_type_category%5B0%5D/manga/order/trend`;
-  if (mode === 'cg') return `${base}/fsr/=/work_type_category%5B0%5D/illust/order/trend`;
-  if (mode === 'cn') return `${base}/fsr/=/options%5B0%5D/CHI_HANS/order/trend`;
-  return `${base}/ranking/day`;
+}
+
+function buildFeedUrl(
+  site: StoreSite,
+  mode: StoreFeedMode,
+  query?: string,
+  filters?: StoreSearchFilters
+): string {
+  const floor = filters?.floor || 'doujin';
+  const slug = resolveFloorSlug(site, floor);
+  const base = `https://www.dlsite.com/${slug}`;
+  const page = filters?.page && filters.page > 1 ? filters.page : 1;
+  const order = filters?.order || 'trend';
+
+  const hasCustomFilter = Boolean(
+    filters?.isSale ||
+      filters?.cnOnly ||
+      (filters?.aiFilter && filters.aiFilter !== 'all') ||
+      (filters?.scope && filters.scope !== 'all') ||
+      (filters?.priceMin && filters.priceMin > 0) ||
+      (filters?.priceMax && filters.priceMax > 0) ||
+      (filters?.order && filters.order !== 'trend') ||
+      page > 1
+  );
+
+  // Fast direct routes for page 1 with no extra filters
+  if (!hasCustomFilter && floor !== 'voice' && floor !== 'tool' && floor !== 'netgame') {
+    if (mode === 'ranking') return `${base}/ranking/day`;
+    if (mode === 'new' || mode === 'calendar') return `${base}/new`;
+    if (mode === 'announce') return `${base}/announce/list`;
+  }
+
+  // Build DLsite FSR query segments
+  const segs: string[] = [];
+
+  if (query?.trim()) {
+    segs.push(`keyword/${encodeURIComponent(query.trim())}`);
+  }
+
+  // Category filter from mode, scope, or floor
+  let cat = mapScopeToCategory(filters?.scope);
+  if (!cat) {
+    if (mode === 'game' || floor === 'netgame') cat = 'game';
+    else if (mode === 'video') cat = 'movie';
+    else if (mode === 'voice' || floor === 'voice') cat = 'audio';
+    else if (mode === 'comic') cat = 'manga';
+    else if (mode === 'cg') cat = 'illust';
+    else if (floor === 'tool') cat = 'etc';
+  }
+  if (cat) {
+    segs.push(`work_type_category%5B0%5D/${cat}`);
+  }
+
+  if (mode === 'sale' || filters?.isSale) {
+    segs.push('is_sale/1');
+  }
+
+  if (mode === 'announce') {
+    segs.push('is_reserve/1');
+  }
+
+  let optIdx = 0;
+  if (mode === 'cn' || filters?.cnOnly) {
+    segs.push(`options%5B${optIdx++}%5D/CHI_HANS`);
+  }
+  if ((floor === 'ai' && slug === 'home') || filters?.aiFilter === 'only_ai') {
+    segs.push(`options%5B${optIdx++}%5D/AIP`);
+  }
+  if (filters?.aiFilter === 'exclude_ai') {
+    segs.push('without_ai/1');
+  }
+
+  if (filters?.priceMin && filters.priceMin > 0) {
+    segs.push(`price_low/${Math.floor(filters.priceMin)}`);
+  }
+  if (filters?.priceMax && filters.priceMax > 0) {
+    segs.push(`price_high/${Math.floor(filters.priceMax)}`);
+  }
+
+  const effectiveOrder =
+    mode === 'new' || mode === 'calendar' || mode === 'announce'
+      ? filters?.order || 'release_d'
+      : mode === 'ranking'
+        ? filters?.order || 'dl_d'
+        : order;
+  segs.push(`order/${effectiveOrder}`);
+
+  if (page > 1) {
+    segs.push(`page/${page}`);
+  }
+
+  return `${base}/fsr/=/${segs.join('/')}`;
 }
 
 export async function fetchSingleProduct(
   site: StoreSite,
-  workId: string
+  workId: string,
+  floorSlug?: string
 ): Promise<StoreWorkItem | null> {
   const id = workId.toUpperCase();
-  const cacheKey = `${site}:${id}`;
+  const cacheKey = `${floorSlug || site}:${id}`;
   const cached = workCache.get(cacheKey);
   const existing = getWork(id);
   const isOwned = Boolean(existing?.isOwned || existing?.status === 'installed');
@@ -77,9 +189,18 @@ export async function fetchSingleProduct(
     return { ...cached.item, isOwned };
   }
 
-  const sitesToTry: StoreSite[] = site === 'maniax' ? ['maniax', 'home'] : ['home', 'maniax'];
+  const candidates = new Set<string>();
+  if (floorSlug) candidates.add(floorSlug);
+  if (id.startsWith('VJ')) {
+    candidates.add(site === 'maniax' ? 'pro' : 'soft');
+    candidates.add('pro');
+    candidates.add('soft');
+  }
+  candidates.add(site);
+  candidates.add(site === 'maniax' ? 'home' : 'maniax');
+  candidates.add('ai');
 
-  for (const s of sitesToTry) {
+  for (const s of candidates) {
     const apiUrl = `https://www.dlsite.com/${s}/api/=/product.json?workno=${id}`;
     try {
       const apiRes = await session.defaultSession.fetch(apiUrl, {
@@ -136,7 +257,7 @@ export async function fetchSingleProduct(
       workCache.set(cacheKey, { item, fetchedAt: Date.now() });
       return item;
     } catch {
-      // Try fallback site
+      // Try next floor candidate
     }
   }
 
@@ -146,7 +267,8 @@ export async function fetchSingleProduct(
 export async function hydrateWorkIds(
   workIds: string[],
   site: StoreSite = 'maniax',
-  concurrency = 6
+  concurrency = 8,
+  floorSlug?: string
 ): Promise<StoreWorkItem[]> {
   if (workIds.length === 0) return [];
   const itemMap = new Map<string, StoreWorkItem>();
@@ -156,7 +278,7 @@ export async function hydrateWorkIds(
     while (cursor < workIds.length) {
       const idx = cursor++;
       const id = workIds[idx];
-      const item = await fetchSingleProduct(site, id);
+      const item = await fetchSingleProduct(site, id, floorSlug);
       if (item) {
         itemMap.set(id, item);
       }
@@ -167,7 +289,7 @@ export async function hydrateWorkIds(
   return workIds.map((id) => itemMap.get(id)).filter((x): x is StoreWorkItem => Boolean(x));
 }
 
-export function extractProductIdsFromHtml(html: string, limit = 24): string[] {
+export function extractProductIdsFromHtml(html: string, limit = 30): string[] {
   const workIds: string[] = [];
   const seen = new Set<string>();
 
@@ -195,13 +317,15 @@ export async function fetchStoreFeed(
   site: StoreSite,
   mode: StoreFeedMode,
   query?: string,
-  limit = 24
+  filters?: StoreSearchFilters,
+  limit = 30
 ): Promise<StoreWorkItem[]> {
   if (site === 'maniax') {
     await ensureAdultCookie();
   }
 
-  const url = buildFeedUrl(site, mode, query);
+  const floorSlug = resolveFloorSlug(site, filters?.floor || 'doujin');
+  const url = buildFeedUrl(site, mode, query, filters);
   const res = await session.defaultSession.fetch(url, {
     credentials: 'include',
     headers: {
@@ -217,24 +341,22 @@ export async function fetchStoreFeed(
   const workIds = extractProductIdsFromHtml(html, limit);
 
   if (workIds.length === 0) {
-    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
-    const pageTitle = titleMatch ? titleMatch[1].trim() : '无标题';
-    throw new Error(`页面未解析到作品编号 (标题: ${pageTitle})`);
+    return [];
   }
 
-  const items = await hydrateWorkIds(workIds, site, 6);
-  if (items.length === 0) {
-    throw new Error(`已发现 ${workIds.length} 部作品，但拉取详情接口失败，请检查本地代理连接`);
-  }
-
+  const items = await hydrateWorkIds(workIds, site, 8, floorSlug);
   return items;
 }
 
-export async function fetchStoreHome(site: StoreSite): Promise<StoreHomeData> {
+export async function fetchStoreHome(
+  site: StoreSite,
+  floor: StoreFloor = 'doujin'
+): Promise<StoreHomeData> {
+  const baseFilters: StoreSearchFilters = { floor };
   const [ranking, newest, sale] = await Promise.all([
-    fetchStoreFeed(site, 'ranking', undefined, 10).catch(() => []),
-    fetchStoreFeed(site, 'new', undefined, 8).catch(() => []),
-    fetchStoreFeed(site, 'sale', undefined, 8).catch(() => [])
+    fetchStoreFeed(site, 'ranking', undefined, baseFilters, 12).catch(() => []),
+    fetchStoreFeed(site, 'new', undefined, baseFilters, 12).catch(() => []),
+    fetchStoreFeed(site, 'sale', undefined, baseFilters, 12).catch(() => [])
   ]);
   return { ranking, newest, sale };
 }

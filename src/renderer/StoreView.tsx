@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
+  Calendar,
   ChevronRight,
   ExternalLink,
+  Film,
   Flame,
   Gamepad2,
   Headphones,
@@ -9,42 +12,70 @@ import {
   Languages,
   Library,
   Loader2,
+  Megaphone,
   Plus,
   Search,
+  SlidersHorizontal,
   Sparkles,
-  Tag,
-  BookOpen
+  Tag
 } from 'lucide-react';
 import type {
+  StoreAiFilter,
   StoreFeedMode,
+  StoreFloor,
   StoreHomeData,
+  StoreSearchFilters,
+  StoreSearchScope,
   StoreSite,
+  StoreSortOrder,
   StoreWorkItem,
   WorkType
 } from '../shared/types';
 
 export type StoreRoute =
-  | { kind: 'top' }
-  | { kind: 'category'; mode: Exclude<StoreFeedMode, 'search'>; label: string }
-  | { kind: 'search'; query: string }
-  | { kind: 'work'; work: StoreWorkItem };
+  | { kind: 'top'; floor?: StoreFloor }
+  | {
+      kind: 'category';
+      floor?: StoreFloor;
+      mode: Exclude<StoreFeedMode, 'search'>;
+      label: string;
+      filters?: StoreSearchFilters;
+    }
+  | { kind: 'search'; floor?: StoreFloor; query: string; filters?: StoreSearchFilters }
+  | { kind: 'work'; floor?: StoreFloor; work: StoreWorkItem };
+
+function getFloorUrlSlug(site: StoreSite, floor: StoreFloor = 'doujin'): string {
+  if (floor === 'pro') return site === 'maniax' ? 'pro' : 'soft';
+  if (floor === 'appx') return site === 'maniax' ? 'appx' : 'app';
+  if (floor === 'ai') return site === 'maniax' ? 'ai' : 'home';
+  return site;
+}
 
 export function getStoreRouteUrl(site: StoreSite, route: StoreRoute): string {
-  const base = `https://www.dlsite.com/${site}`;
+  const slug = getFloorUrlSlug(site, route.floor || 'doujin');
+  const base = `https://www.dlsite.com/${slug}`;
   if (route.kind === 'top') return `${base}/`;
-  if (route.kind === 'work') return route.work.productUrl || `${base}/work/=/product_id/${route.work.workId}.html`;
+  if (route.kind === 'work') {
+    return route.work.productUrl || `${base}/work/=/product_id/${route.work.workId}.html`;
+  }
   if (route.kind === 'search') {
-    return `${base}/fsr/=/keyword/${encodeURIComponent(route.query)}`;
+    const q = route.query ? `/keyword/${encodeURIComponent(route.query)}` : '';
+    return `${base}/fsr/=${q}/order/${route.filters?.order || 'trend'}`;
   }
   switch (route.mode) {
     case 'ranking':
       return `${base}/ranking/day`;
     case 'new':
+    case 'calendar':
       return `${base}/new`;
+    case 'announce':
+      return `${base}/announce/list`;
     case 'sale':
       return `${base}/fsr/=/is_sale/1/order/trend`;
     case 'game':
       return `${base}/fsr/=/work_type_category[0]/game/order/trend`;
+    case 'video':
+      return `${base}/fsr/=/work_type_category[0]/movie/order/trend`;
     case 'voice':
       return `${base}/fsr/=/work_type_category[0]/audio/order/trend`;
     case 'comic':
@@ -68,35 +99,50 @@ interface StoreViewProps {
   onAddWorkToLibrary: (workId: string) => Promise<void>;
 }
 
-const CATEGORY_TABS: {
+const FLOOR_TABS: { key: StoreFloor; label: string }[] = [
+  { key: 'doujin', label: '同人' },
+  { key: 'pro', label: 'PC软件' },
+  { key: 'appx', label: '手机游戏' },
+  { key: 'voice', label: '语音·音声' },
+  { key: 'tool', label: '制作软件·素材' },
+  { key: 'ai', label: 'AI生成' },
+  { key: 'netgame', label: '网络游戏' }
+];
+
+const SUB_TABS: {
   key: 'top' | Exclude<StoreFeedMode, 'search'>;
   label: string;
   icon?: React.ReactNode;
 }[] = [
   { key: 'top', label: 'TOP' },
   { key: 'game', label: '游戏', icon: <Gamepad2 size={13} /> },
-  { key: 'voice', label: '语音·ASMR', icon: <Headphones size={13} /> },
+  { key: 'video', label: '视频', icon: <Film size={13} /> },
+  { key: 'voice', label: '音声·ASMR', icon: <Headphones size={13} /> },
   { key: 'comic', label: '漫画', icon: <BookOpen size={13} /> },
   { key: 'cg', label: 'CG·插画', icon: <ImageIcon size={13} /> },
   { key: 'ranking', label: '排行榜', icon: <Flame size={13} /> },
-  { key: 'new', label: '最新发售', icon: <Sparkles size={13} /> },
-  { key: 'sale', label: '特惠折扣', icon: <Tag size={13} /> },
+  { key: 'announce', label: '发售预告作品', icon: <Megaphone size={13} /> },
+  { key: 'calendar', label: '发售日历', icon: <Calendar size={13} /> },
   { key: 'cn', label: '中文作品', icon: <Languages size={13} /> }
 ];
 
-const POPULAR_TAGS = [
-  'RPG',
-  'ADV',
-  'SLG',
-  'ACT',
-  'ASMR',
-  '中文',
-  '像素',
-  '纯爱',
-  'Live2D',
-  '全动态',
-  '治愈',
-  '奇幻'
+const SCOPE_OPTIONS: { value: StoreSearchScope; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'game', label: '游戏' },
+  { value: 'video', label: '视频' },
+  { value: 'voice', label: '音声·ASMR' },
+  { value: 'comic', label: '漫画' },
+  { value: 'cg', label: 'CG·插画' },
+  { value: 'tool', label: '工具·素材' }
+];
+
+const ORDER_OPTIONS: { value: StoreSortOrder; label: string }[] = [
+  { value: 'trend', label: '人气趋势' },
+  { value: 'dl_d', label: '销量最高' },
+  { value: 'release_d', label: '最新发售' },
+  { value: 'rate_d', label: '评分最高' },
+  { value: 'price_a', label: '价格从低到高' },
+  { value: 'price_d', label: '价格从高到低' }
 ];
 
 const TYPE_BADGE: Record<WorkType, string> = {
@@ -121,10 +167,26 @@ export default function StoreView({
   onOpenInLibrary,
   onAddWorkToLibrary
 }: StoreViewProps) {
+  const activeFloor: StoreFloor = route.floor || 'doujin';
+
+  // Search & Advanced filter state
   const [searchInput, setSearchInput] = useState('');
+  const [scope, setScope] = useState<StoreSearchScope>('all');
+  const [order, setOrder] = useState<StoreSortOrder>('trend');
+  const [isSale, setIsSale] = useState(false);
+  const [cnOnly, setCnOnly] = useState(false);
+  const [aiFilter, setAiFilter] = useState<StoreAiFilter>('all');
+  const [priceMin, setPriceMin] = useState('');
+  const [priceMax, setPriceMax] = useState('');
+  const [filterPanelOpen, setFilterPanelOpen] = useState(false);
+
+  // Feed & pagination state
   const [homeData, setHomeData] = useState<StoreHomeData | null>(null);
   const [listItems, setListItems] = useState<StoreWorkItem[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [addingId, setAddingId] = useState('');
   const [activeImage, setActiveImage] = useState('');
@@ -132,11 +194,32 @@ export default function StoreView({
   useEffect(() => {
     if (route.kind === 'search') {
       setSearchInput(route.query);
+      setScope(route.filters?.scope || 'all');
+      setOrder(route.filters?.order || 'trend');
+      setIsSale(Boolean(route.filters?.isSale));
+      setCnOnly(Boolean(route.filters?.cnOnly));
+      setAiFilter(route.filters?.aiFilter || 'all');
+      setPriceMin(route.filters?.priceMin ? String(route.filters.priceMin) : '');
+      setPriceMax(route.filters?.priceMax ? String(route.filters.priceMax) : '');
+    } else if (route.kind === 'category' && route.filters) {
+      setOrder(route.filters.order || 'trend');
     }
     if (route.kind === 'work') {
       setActiveImage(route.work.coverUrl);
     }
   }, [route]);
+
+  const activeFilterCount = useMemo(() => {
+    let count = 0;
+    if (scope !== 'all') count++;
+    if (order !== 'trend') count++;
+    if (isSale) count++;
+    if (cnOnly) count++;
+    if (aiFilter !== 'all') count++;
+    if (priceMin.trim()) count++;
+    if (priceMax.trim()) count++;
+    return count;
+  }, [scope, order, isSale, cnOnly, aiFilter, priceMin, priceMax]);
 
   useEffect(() => {
     let cancelled = false;
@@ -146,19 +229,36 @@ export default function StoreView({
       return;
     }
 
+    setPage(1);
+    setHasMore(true);
+
     (async () => {
       setLoading(true);
       setError('');
       try {
         if (route.kind === 'top') {
-          const data = await window.dlsiteApi.fetchStoreHome(site);
+          const data = await window.dlsiteApi.fetchStoreHome(site, activeFloor);
           if (!cancelled) setHomeData(data);
         } else if (route.kind === 'category') {
-          const items = await window.dlsiteApi.fetchStoreFeed(site, route.mode);
-          if (!cancelled) setListItems(items);
+          const items = await window.dlsiteApi.fetchStoreFeed(site, route.mode, undefined, {
+            ...route.filters,
+            floor: activeFloor,
+            page: 1
+          });
+          if (!cancelled) {
+            setListItems(items);
+            setHasMore(items.length >= 20);
+          }
         } else if (route.kind === 'search') {
-          const items = await window.dlsiteApi.fetchStoreFeed(site, 'search', route.query);
-          if (!cancelled) setListItems(items);
+          const items = await window.dlsiteApi.fetchStoreFeed(site, 'search', route.query, {
+            ...route.filters,
+            floor: activeFloor,
+            page: 1
+          });
+          if (!cancelled) {
+            setListItems(items);
+            setHasMore(items.length >= 20);
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -174,20 +274,83 @@ export default function StoreView({
     };
   }, [site, route, reloadToken]);
 
-  const activeCategoryKey = useMemo(() => {
+  const activeSubKey = useMemo(() => {
     if (route.kind === 'top') return 'top';
     if (route.kind === 'category') return route.mode;
     return '';
   }, [route]);
 
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const buildCurrentFilters = (): StoreSearchFilters => ({
+    floor: activeFloor,
+    scope,
+    order,
+    isSale,
+    cnOnly,
+    aiFilter,
+    priceMin: priceMin.trim() ? Number(priceMin) : undefined,
+    priceMax: priceMax.trim() ? Number(priceMax) : undefined
+  });
+
+  const handleSearchSubmit = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setFilterPanelOpen(false);
     const q = searchInput.trim();
-    if (!q) {
-      onNavigate({ kind: 'top' });
+    const filters = buildCurrentFilters();
+    const hasFilter =
+      filters.scope !== 'all' ||
+      filters.order !== 'trend' ||
+      filters.isSale ||
+      filters.cnOnly ||
+      filters.aiFilter !== 'all' ||
+      Boolean(filters.priceMin) ||
+      Boolean(filters.priceMax);
+
+    if (!q && !hasFilter) {
+      onNavigate({ kind: 'top', floor: activeFloor });
       return;
     }
-    onNavigate({ kind: 'search', query: q });
+    onNavigate({ kind: 'search', floor: activeFloor, query: q, filters });
+  };
+
+  const handleResetFilters = () => {
+    setScope('all');
+    setOrder('trend');
+    setIsSale(false);
+    setCnOnly(false);
+    setAiFilter('all');
+    setPriceMin('');
+    setPriceMax('');
+  };
+
+  const handleLoadMore = async () => {
+    if (loadingMore || route.kind === 'top' || route.kind === 'work') return;
+    const nextPage = page + 1;
+    setLoadingMore(true);
+    try {
+      const more =
+        route.kind === 'category'
+          ? await window.dlsiteApi.fetchStoreFeed(site, route.mode, undefined, {
+              ...route.filters,
+              floor: activeFloor,
+              page: nextPage
+            })
+          : await window.dlsiteApi.fetchStoreFeed(site, 'search', route.query, {
+              ...route.filters,
+              floor: activeFloor,
+              page: nextPage
+            });
+
+      setListItems((prev) => {
+        const seen = new Set(prev.map((i) => i.workId));
+        const deduped = more.filter((m) => !seen.has(m.workId));
+        if (deduped.length === 0) setHasMore(false);
+        return [...prev, ...deduped];
+      });
+      setPage(nextPage);
+      if (more.length < 15) setHasMore(false);
+    } finally {
+      setLoadingMore(false);
+    }
   };
 
   const handleAdd = async (workId: string) => {
@@ -205,7 +368,7 @@ export default function StoreView({
       <div
         key={item.workId}
         className="dl-card"
-        onClick={() => onNavigate({ kind: 'work', work: item })}
+        onClick={() => onNavigate({ kind: 'work', floor: activeFloor, work: item })}
       >
         <div className="dl-card-cover-wrap">
           {item.coverUrl ? (
@@ -244,36 +407,160 @@ export default function StoreView({
 
   return (
     <div className="dl-store-shell">
-      {/* DLsite-style top search + category navigation strip */}
+      {/* DLsite-style Search Bar + Dual-Tab Top Bar */}
       <div className="dl-store-topbar">
-        <div className="dl-store-brand-row">
-          <span className="dl-store-floor-pill">
-            {site === 'maniax' ? '同人 · R18' : '同人 · 全年龄'}
-          </span>
-          <form className="dl-store-search-form" onSubmit={handleSearchSubmit}>
-            <Search size={14} className="dl-store-search-icon" />
+        {/* Search Row with Scope Select + Advanced Filter ("指定条件") */}
+        <div className="dl-store-search-row">
+          <form className="dl-store-search-box" onSubmit={handleSearchSubmit}>
+            <select
+              className="dl-scope-select"
+              value={scope}
+              onChange={(e) => setScope(e.target.value as StoreSearchScope)}
+              title="搜索范围"
+            >
+              {SCOPE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
             <input
               className="dl-store-search-input"
-              placeholder="搜索作品名、社团、RJ号、标签..."
+              placeholder="关键词搜索 分类（可输入中文）、作品名、社团名等"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
             />
-            <button type="submit" className="dl-store-search-btn">
-              搜索
+            <button type="submit" className="dl-store-search-btn" title="搜索">
+              <Search size={15} />
             </button>
           </form>
+
+          <button
+            type="button"
+            className={`dl-filter-toggle-btn ${filterPanelOpen || activeFilterCount > 0 ? 'active' : ''}`}
+            onClick={() => setFilterPanelOpen((v) => !v)}
+          >
+            <SlidersHorizontal size={13} />
+            <span>指定条件</span>
+            {activeFilterCount > 0 && <span className="dl-filter-count">{activeFilterCount}</span>}
+          </button>
         </div>
 
+        {/* Expandable "指定条件" Filter Panel */}
+        {filterPanelOpen && (
+          <div className="dl-filter-panel">
+            <div className="dl-filter-group">
+              <label>排序方式</label>
+              <select
+                className="dl-filter-select"
+                value={order}
+                onChange={(e) => setOrder(e.target.value as StoreSortOrder)}
+              >
+                {ORDER_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="dl-filter-group">
+              <label>AI 作品</label>
+              <select
+                className="dl-filter-select"
+                value={aiFilter}
+                onChange={(e) => setAiFilter(e.target.value as StoreAiFilter)}
+              >
+                <option value="all">全部作品</option>
+                <option value="exclude_ai">排除 AI 生成</option>
+                <option value="only_ai">仅看 AI 生成</option>
+              </select>
+            </div>
+
+            <div className="dl-filter-group">
+              <label>价格区间 (日元)</label>
+              <div className="dl-price-range">
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="最低"
+                  value={priceMin}
+                  onChange={(e) => setPriceMin(e.target.value)}
+                />
+                <span>~</span>
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="最高"
+                  value={priceMax}
+                  onChange={(e) => setPriceMax(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="dl-filter-checks">
+              <label className="dl-check-label">
+                <input
+                  type="checkbox"
+                  checked={isSale}
+                  onChange={(e) => setIsSale(e.target.checked)}
+                />
+                <span>仅看特惠打折</span>
+              </label>
+              <label className="dl-check-label">
+                <input
+                  type="checkbox"
+                  checked={cnOnly}
+                  onChange={(e) => setCnOnly(e.target.checked)}
+                />
+                <span>仅看中文作品</span>
+              </label>
+            </div>
+
+            <div className="dl-filter-actions">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleResetFilters}>
+                重置
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => handleSearchSubmit()}
+              >
+                应用筛选
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Dual Tab Row 1: Primary Floor Tabs (同人 / PC软件 / 手机游戏 / 语音·音声 / 制作软件·素材 / AI生成 / 网络游戏) */}
+        <nav className="dl-floor-bar">
+          {FLOOR_TABS.map((f) => (
+            <button
+              key={f.key}
+              className={`dl-floor-tab ${activeFloor === f.key ? 'active' : ''}`}
+              onClick={() => onNavigate({ kind: 'top', floor: f.key })}
+            >
+              {f.label}
+            </button>
+          ))}
+        </nav>
+
+        {/* Dual Tab Row 2: Sub-category Tabs (TOP / 游戏 / 视频 / 音声·ASMR / 漫画 / CG·插画 / 排行榜 / 发售预告作品 / 发售日历 / 中文作品) */}
         <nav className="dl-store-catbar">
-          {CATEGORY_TABS.map((tab) => (
+          {SUB_TABS.map((tab) => (
             <button
               key={tab.key}
-              className={`dl-store-cat-btn ${activeCategoryKey === tab.key ? 'active' : ''}`}
+              className={`dl-store-cat-btn ${activeSubKey === tab.key ? 'active' : ''}`}
               onClick={() => {
                 if (tab.key === 'top') {
-                  onNavigate({ kind: 'top' });
+                  onNavigate({ kind: 'top', floor: activeFloor });
                 } else {
-                  onNavigate({ kind: 'category', mode: tab.key, label: tab.label });
+                  onNavigate({
+                    kind: 'category',
+                    floor: activeFloor,
+                    mode: tab.key,
+                    label: tab.label
+                  });
                 }
               }}
             >
@@ -284,19 +571,20 @@ export default function StoreView({
         </nav>
       </div>
 
-      {/* Main 2-column body (left category/tags sidebar + right content) */}
+      {/* Main 2-column body (clean left sidebar without hardcoded tags + right content) */}
       <div className="dl-store-layout">
         <aside className="dl-store-sidebar">
           <div className="dl-side-box">
             <div className="dl-side-title">分类浏览</div>
             <div className="dl-side-links">
-              {CATEGORY_TABS.filter((t) => t.key !== 'top').map((tab) => (
+              {SUB_TABS.filter((t) => t.key !== 'top').map((tab) => (
                 <button
                   key={tab.key}
-                  className={`dl-side-link ${activeCategoryKey === tab.key ? 'active' : ''}`}
+                  className={`dl-side-link ${activeSubKey === tab.key ? 'active' : ''}`}
                   onClick={() =>
                     onNavigate({
                       kind: 'category',
+                      floor: activeFloor,
                       mode: tab.key as Exclude<StoreFeedMode, 'search'>,
                       label: tab.label
                     })
@@ -309,21 +597,23 @@ export default function StoreView({
                   <ChevronRight size={12} />
                 </button>
               ))}
-            </div>
-          </div>
-
-          <div className="dl-side-box">
-            <div className="dl-side-title">热门标签</div>
-            <div className="dl-side-tags">
-              {POPULAR_TAGS.map((tag) => (
-                <button
-                  key={tag}
-                  className="dl-side-tag"
-                  onClick={() => onNavigate({ kind: 'search', query: tag })}
-                >
-                  {tag}
-                </button>
-              ))}
+              <button
+                className={`dl-side-link ${activeSubKey === 'sale' ? 'active' : ''}`}
+                onClick={() =>
+                  onNavigate({
+                    kind: 'category',
+                    floor: activeFloor,
+                    mode: 'sale',
+                    label: '特惠折扣'
+                  })
+                }
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Tag size={13} />
+                  特惠折扣
+                </span>
+                <ChevronRight size={12} />
+              </button>
             </div>
           </div>
         </aside>
@@ -337,10 +627,7 @@ export default function StoreView({
           ) : error ? (
             <div className="dl-store-empty">
               <p>{error}</p>
-              <button
-                className="btn btn-primary"
-                onClick={() => onNavigate({ ...route })}
-              >
+              <button className="btn btn-primary" onClick={() => onNavigate({ ...route })}>
                 重试
               </button>
             </div>
@@ -348,7 +635,10 @@ export default function StoreView({
             /* Native Work Detail Page */
             <div className="dl-detail">
               <div className="dl-detail-breadcrumb">
-                <button className="dl-crumb-btn" onClick={() => onNavigate({ kind: 'top' })}>
+                <button
+                  className="dl-crumb-btn"
+                  onClick={() => onNavigate({ kind: 'top', floor: activeFloor })}
+                >
                   TOP
                 </button>
                 <ChevronRight size={12} />
@@ -398,7 +688,13 @@ export default function StoreView({
                   {route.work.circleName && (
                     <button
                       className="dl-detail-circle"
-                      onClick={() => onNavigate({ kind: 'search', query: route.work.circleName })}
+                      onClick={() =>
+                        onNavigate({
+                          kind: 'search',
+                          floor: activeFloor,
+                          query: route.work.circleName
+                        })
+                      }
                       title="搜索该社团的全部作品"
                     >
                       社团：{route.work.circleName}
@@ -451,7 +747,9 @@ export default function StoreView({
                         <button
                           key={tag}
                           className="dl-side-tag"
-                          onClick={() => onNavigate({ kind: 'search', query: tag })}
+                          onClick={() =>
+                            onNavigate({ kind: 'search', floor: activeFloor, query: tag })
+                          }
                         >
                           {tag}
                         </button>
@@ -477,12 +775,11 @@ export default function StoreView({
                   <div className="dl-spotlight">
                     <div
                       className="dl-spotlight-hero"
-                      onClick={() => onNavigate({ kind: 'work', work: homeData.ranking[0] })}
+                      onClick={() =>
+                        onNavigate({ kind: 'work', floor: activeFloor, work: homeData.ranking[0] })
+                      }
                     >
-                      <img
-                        src={homeData.ranking[0].coverUrl}
-                        alt={homeData.ranking[0].title}
-                      />
+                      <img src={homeData.ranking[0].coverUrl} alt={homeData.ranking[0].title} />
                       <div className="dl-spotlight-overlay">
                         <span className="dl-spotlight-pill">今日热销 TOP 1</span>
                         <h2>{homeData.ranking[0].title}</h2>
@@ -498,7 +795,9 @@ export default function StoreView({
                         <div
                           key={item.workId}
                           className="dl-spotlight-mini"
-                          onClick={() => onNavigate({ kind: 'work', work: item })}
+                          onClick={() =>
+                            onNavigate({ kind: 'work', floor: activeFloor, work: item })
+                          }
                         >
                           <img src={item.coverUrl} alt={item.title} />
                           <div className="dl-spotlight-mini-info">
@@ -520,14 +819,19 @@ export default function StoreView({
                       <button
                         className="dl-section-more"
                         onClick={() =>
-                          onNavigate({ kind: 'category', mode: 'ranking', label: '排行榜' })
+                          onNavigate({
+                            kind: 'category',
+                            floor: activeFloor,
+                            mode: 'ranking',
+                            label: '排行榜'
+                          })
                         }
                       >
                         查看全部 <ChevronRight size={13} />
                       </button>
                     </div>
                     <div className="dl-grid">
-                      {homeData.ranking.slice(0, 8).map((item, i) => renderCard(item, i))}
+                      {homeData.ranking.slice(0, 12).map((item, i) => renderCard(item, i))}
                     </div>
                   </section>
                 </>
@@ -543,14 +847,19 @@ export default function StoreView({
                     <button
                       className="dl-section-more"
                       onClick={() =>
-                        onNavigate({ kind: 'category', mode: 'new', label: '最新发售' })
+                        onNavigate({
+                          kind: 'category',
+                          floor: activeFloor,
+                          mode: 'calendar',
+                          label: '发售日历'
+                        })
                       }
                     >
                       查看全部 <ChevronRight size={13} />
                     </button>
                   </div>
                   <div className="dl-grid">
-                    {homeData.newest.slice(0, 8).map((item) => renderCard(item))}
+                    {homeData.newest.slice(0, 12).map((item) => renderCard(item))}
                   </div>
                 </section>
               )}
@@ -565,14 +874,19 @@ export default function StoreView({
                     <button
                       className="dl-section-more"
                       onClick={() =>
-                        onNavigate({ kind: 'category', mode: 'sale', label: '特惠折扣' })
+                        onNavigate({
+                          kind: 'category',
+                          floor: activeFloor,
+                          mode: 'sale',
+                          label: '特惠折扣'
+                        })
                       }
                     >
                       查看全部 <ChevronRight size={13} />
                     </button>
                   </div>
                   <div className="dl-grid">
-                    {homeData.sale.slice(0, 8).map((item) => renderCard(item))}
+                    {homeData.sale.slice(0, 12).map((item) => renderCard(item))}
                   </div>
                 </section>
               )}
@@ -582,31 +896,83 @@ export default function StoreView({
                 homeData.newest.length === 0 &&
                 homeData.sale.length === 0 && (
                   <div className="dl-store-empty">
-                    <p>暂未拉取到商店数据，请检查设置中的代理连接。</p>
+                    <p>当前分区暂无数据，请切换其他分区或检查代理连接。</p>
                   </div>
                 )}
             </div>
           ) : (
-            /* Category or Search Grid */
+            /* Category or Search Grid with inline Sort + Pagination */
             <div className="dl-home-sections">
               <div className="dl-section-head">
                 <h3>
                   {route.kind === 'search'
-                    ? `搜索结果：「${route.query}」`
+                    ? route.query
+                      ? `搜索结果：「${route.query}」`
+                      : '筛选结果'
                     : route.label}
-                  <span className="dl-section-count">（{listItems.length} 部）</span>
+                  <span className="dl-section-count">（已加载 {listItems.length} 部）</span>
                 </h3>
+
+                <select
+                  className="dl-filter-select"
+                  value={route.filters?.order || order}
+                  onChange={(e) => {
+                    const nextOrder = e.target.value as StoreSortOrder;
+                    setOrder(nextOrder);
+                    if (route.kind === 'category') {
+                      onNavigate({
+                        ...route,
+                        filters: { ...route.filters, order: nextOrder }
+                      });
+                    } else if (route.kind === 'search') {
+                      onNavigate({
+                        ...route,
+                        filters: { ...route.filters, order: nextOrder }
+                      });
+                    }
+                  }}
+                >
+                  {ORDER_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
               </div>
+
               {listItems.length === 0 ? (
                 <div className="dl-store-empty">
                   <p>没有找到匹配的作品</p>
                 </div>
               ) : (
-                <div className="dl-grid">
-                  {listItems.map((item, i) =>
-                    renderCard(item, route.kind === 'category' && route.mode === 'ranking' ? i : undefined)
+                <>
+                  <div className="dl-grid">
+                    {listItems.map((item, i) =>
+                      renderCard(
+                        item,
+                        route.kind === 'category' && route.mode === 'ranking' ? i : undefined
+                      )
+                    )}
+                  </div>
+
+                  {hasMore && (
+                    <div className="dl-load-more-wrap">
+                      <button
+                        className="btn btn-secondary dl-load-more-btn"
+                        disabled={loadingMore}
+                        onClick={() => void handleLoadMore()}
+                      >
+                        {loadingMore ? (
+                          <>
+                            <Loader2 size={14} className="spin" /> 正在加载第 {page + 1} 页...
+                          </>
+                        ) : (
+                          `加载更多作品（第 ${page + 1} 页）`
+                        )}
+                      </button>
+                    </div>
                   )}
-                </div>
+                </>
               )}
             </div>
           )}

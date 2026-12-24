@@ -2691,3 +2691,214 @@ body,
   color: #d2e0ed;
   white-space: pre-wrap;
 }
+
+
+/* ===== DLsite Dual-Tab & Advanced Search Bar ===== */
+.dl-store-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dl-store-search-box {
+  flex: 1;
+  max-width: 660px;
+  display: flex;
+  align-items: stretch;
+  height: 34px;
+  border: 1px solid #2e4560;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #101822;
+}
+
+.dl-store-search-box:focus-within {
+  border-color: #1a9fff;
+}
+
+.dl-scope-select {
+  background: #1a2736;
+  color: #dbe8f5;
+  border: none;
+  border-right: 1px solid #2c4057;
+  padding: 0 10px;
+  font-size: 12.5px;
+  outline: none;
+  cursor: pointer;
+}
+
+.dl-store-search-box .dl-store-search-input {
+  border: none;
+  border-radius: 0;
+  padding: 0 12px;
+  height: 100%;
+  background: transparent;
+}
+
+.dl-store-search-box .dl-store-search-btn {
+  height: 100%;
+  padding: 0 15px;
+  border-radius: 0;
+  background: #f08a18;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dl-store-search-box .dl-store-search-btn:hover {
+  background: #ff9d2e;
+}
+
+.dl-filter-toggle-btn {
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 4px;
+  border: 1px solid #2e4560;
+  background: #1a2736;
+  color: #d6e4f0;
+  font-size: 12.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dl-filter-toggle-btn:hover,
+.dl-filter-toggle-btn.active {
+  border-color: #66c0f4;
+  background: #22354a;
+  color: #ffffff;
+}
+
+.dl-filter-count {
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: #1a9fff;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.dl-filter-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 14px;
+  padding: 12px 14px;
+  background: #131c28;
+  border: 1px solid #283c52;
+  border-radius: 5px;
+}
+
+.dl-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dl-filter-group label {
+  font-size: 11.5px;
+  color: #8ba5be;
+}
+
+.dl-filter-select {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 3px;
+  border: 1px solid #2d4259;
+  background: #1a2736;
+  color: #e6eef5;
+  font-size: 12.5px;
+  outline: none;
+  cursor: pointer;
+}
+
+.dl-price-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dl-price-range input {
+  width: 82px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 3px;
+  border: 1px solid #2d4259;
+  background: #1a2736;
+  color: #e6eef5;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.dl-filter-checks {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 30px;
+}
+
+.dl-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #d4e3f0;
+  cursor: pointer;
+}
+
+.dl-filter-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Dual Tab Row 1: Primary Floors (green active pill like DLsite) */
+.dl-floor-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  border-bottom: 2px solid #5ba32b;
+  overflow-x: auto;
+}
+
+.dl-floor-tab {
+  padding: 7px 18px;
+  border: none;
+  border-radius: 5px 5px 0 0;
+  background: transparent;
+  color: #b8cbe0;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+
+.dl-floor-tab:hover {
+  background: rgba(91, 163, 43, 0.14);
+  color: #ffffff;
+}
+
+.dl-floor-tab.active {
+  background: #5ba32b;
+  color: #ffffff;
+}
+
+/* Load More Footer */
+.dl-load-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 12px;
+}
+
+.dl-load-more-btn {
+  min-width: 220px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}

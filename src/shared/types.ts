@@ -107,7 +107,36 @@ export interface LoginResult {
 }
 
 export type StoreSite = 'maniax' | 'home';
-export type StoreFeedMode = 'ranking' | 'new' | 'sale' | 'game' | 'voice' | 'comic' | 'cg' | 'cn' | 'search';
+export type StoreFloor = 'doujin' | 'pro' | 'appx' | 'voice' | 'tool' | 'ai' | 'netgame';
+export type StoreFeedMode =
+  | 'ranking'
+  | 'new'
+  | 'sale'
+  | 'game'
+  | 'video'
+  | 'voice'
+  | 'comic'
+  | 'cg'
+  | 'announce'
+  | 'calendar'
+  | 'cn'
+  | 'search';
+
+export type StoreSearchScope = 'all' | 'game' | 'video' | 'voice' | 'comic' | 'cg' | 'tool';
+export type StoreSortOrder = 'trend' | 'dl_d' | 'release_d' | 'price_a' | 'price_d' | 'rate_d';
+export type StoreAiFilter = 'all' | 'only_ai' | 'exclude_ai';
+
+export interface StoreSearchFilters {
+  floor?: StoreFloor;
+  scope?: StoreSearchScope;
+  order?: StoreSortOrder;
+  isSale?: boolean;
+  cnOnly?: boolean;
+  aiFilter?: StoreAiFilter;
+  priceMin?: number;
+  priceMax?: number;
+  page?: number;
+}
 
 export interface StoreWorkItem {
   workId: string;
@@ -190,8 +219,13 @@ export interface DlsiteClientApi {
   syncOwnedLibrary: () => Promise<{ added: number; updated: number; total: number; message: string }>;
 
   // Native Store & Ci-en & Account views
-  fetchStoreHome: (site: StoreSite) => Promise<StoreHomeData>;
-  fetchStoreFeed: (site: StoreSite, mode: StoreFeedMode, query?: string) => Promise<StoreWorkItem[]>;
+  fetchStoreHome: (site: StoreSite, floor?: StoreFloor) => Promise<StoreHomeData>;
+  fetchStoreFeed: (
+    site: StoreSite,
+    mode: StoreFeedMode,
+    query?: string,
+    filters?: StoreSearchFilters
+  ) => Promise<StoreWorkItem[]>;
   fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
   getUserProfile: () => Promise<UserProfile>;
   fetchUpgradeNotifications: () => Promise<UpgradeNotification[]>;

@@ -6,6 +6,8 @@ import type {
   LoginResult,
   OAuthProvider,
   StoreFeedMode,
+  StoreFloor,
+  StoreSearchFilters,
   StoreSite,
   WorkRecord
 } from '../shared/types';
@@ -325,9 +327,13 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('dlsite:syncOwned', () => syncOwnedLibrary());
-  ipcMain.handle('store:home', (_e, site: StoreSite) => fetchStoreHome(site));
-  ipcMain.handle('store:feed', (_e, site: StoreSite, mode: StoreFeedMode, query?: string) =>
-    fetchStoreFeed(site, mode, query)
+  ipcMain.handle('store:home', (_e, site: StoreSite, floor?: StoreFloor) =>
+    fetchStoreHome(site, floor)
+  );
+  ipcMain.handle(
+    'store:feed',
+    (_e, site: StoreSite, mode: StoreFeedMode, query?: string, filters?: StoreSearchFilters) =>
+      fetchStoreFeed(site, mode, query, filters)
   );
   ipcMain.handle('cien:feed', (_e, mode: CienFeedMode, query?: string) => fetchCienFeed(mode, query));
   ipcMain.handle('account:profile', () => getUserProfile());
