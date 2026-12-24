@@ -735,6 +735,12 @@ function MainApp() {
             >
               购物车
             </button>
+            <button
+              className={`steam-tab ${activeTab === 'mypage' ? 'active' : ''}`}
+              onClick={() => setActiveTab('mypage')}
+            >
+              主页
+            </button>
           </nav>
         </div>
 

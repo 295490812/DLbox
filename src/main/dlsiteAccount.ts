@@ -1,4 +1,4 @@
-import { session } from 'electron';
+import { BrowserWindow, session } from 'electron';
 import type { StoreSite, StoreWorkItem, UpgradeNotification, UserProfile } from '../shared/types';
 import { getWork } from './db';
 import { getLoginStatus } from './dlsite';
@@ -19,6 +19,103 @@ async function fetchAuthedHtml(url: string): Promise<string> {
   return res.text();
 }
 
+function parsePointsFromText(text: string): number | undefined {
+  if (!text) return undefined;
+  const patterns = [
+    /"(?:available_point|current_point|user_point|total_point|point)"\s*:\s*(\d+)/i,
+    /(?:点数|ポイント|Points?)\s*[:：]?\s*(?:<[^>]+>\s*)*([0-9,]+)\s*(?:<[^>]+>\s*)*pt\b/i,
+    /class="[^"]*point[^"]*"[^>]*>\s*([0-9,]+)\s*(?:<[^>]+>\s*)*(?:pt)?/i,
+    /\b([0-9,]{1,9})\s*pt\b/i
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m?.[1]) {
+      const n = Number(m[1].replace(/,/g, ''));
+      if (!Number.isNaN(n)) return n;
+    }
+  }
+  return undefined;
+}
+
+async function fetchProfileViaHiddenWindow(): Promise<{
+  displayName?: string;
+  avatarUrl?: string;
+  points?: number;
+}> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const win = new BrowserWindow({
+      show: false,
+      width: 1100,
+      height: 800,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    const finish = (res: { displayName?: string; avatarUrl?: string; points?: number }) => {
+      if (settled) return;
+      settled = true;
+      if (!win.isDestroyed()) win.destroy();
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => finish({}), 9000);
+
+    win.webContents.on('did-finish-load', async () => {
+      try {
+        for (let attempt = 0; attempt < 8; attempt++) {
+          if (settled || win.isDestroyed()) return;
+          const result = (await win.webContents.executeJavaScript(`
+            (() => {
+              const text = (document.body && document.body.innerText) || '';
+              let points = null;
+              const m1 = text.match(/(?:点数|ポイント|Points?)\\s*[:：]?\\s*([0-9,]+)\\s*pt/i);
+              const m2 = text.match(/([0-9,]+)\\s*pt\\b/i);
+              const raw = (m1 && m1[1]) || (m2 && m2[1]);
+              if (raw) points = Number(raw.replace(/,/g, ''));
+
+              const nameEl = document.querySelector('[class*="account_name"], [class*="user_name"], [class*="nickname"], .user_name, .mypage_name');
+              const displayName = nameEl ? (nameEl.textContent || '').trim() : '';
+              const avatarEl = document.querySelector('img[class*="avatar"], img[class*="user_icon"], img[class*="account_icon"]');
+              const avatarUrl = avatarEl ? (avatarEl.getAttribute('src') || '') : '';
+              return { points, displayName, avatarUrl };
+            })()
+          `)) as { points: number | null; displayName: string; avatarUrl: string };
+
+          if (result && (result.points !== null || result.displayName)) {
+            clearTimeout(timer);
+            finish({
+              points: result.points !== null ? result.points : undefined,
+              displayName: result.displayName || undefined,
+              avatarUrl: result.avatarUrl
+                ? result.avatarUrl.startsWith('//')
+                  ? `https:${result.avatarUrl}`
+                  : result.avatarUrl
+                : undefined
+            });
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 450));
+        }
+        clearTimeout(timer);
+        finish({});
+      } catch {
+        clearTimeout(timer);
+        finish({});
+      }
+    });
+
+    win.webContents.on('did-fail-load', () => {
+      clearTimeout(timer);
+      finish({});
+    });
+
+    void win.loadURL('https://www.dlsite.com/home/mypage');
+  });
+}
+
 export async function getUserProfile(): Promise<UserProfile> {
   const status = await getLoginStatus();
   if (!status.loggedIn) {
@@ -30,33 +127,13 @@ export async function getUserProfile(): Promise<UserProfile> {
   let points: number | undefined;
 
   try {
-    const [mypageHtml, pointRes] = await Promise.all([
+    const [mypageHtml, pointHtml] = await Promise.all([
       fetchAuthedHtml('https://www.dlsite.com/home/mypage'),
-      session.defaultSession
-        .fetch('https://www.dlsite.com/home/load/point', {
-          credentials: 'include',
-          headers: {
-            'User-Agent': BROWSER_UA,
-            'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
-          }
-        })
-        .then((r) => (r.ok ? r.text() : ''))
-        .catch(() => '')
+      fetchAuthedHtml('https://www.dlsite.com/home/mypage/point')
     ]);
 
-    if (pointRes) {
-      try {
-        const parsed = JSON.parse(pointRes) as Record<string, unknown>;
-        const rawPt = parsed.point ?? parsed.user_point ?? parsed.total_point ?? parsed.points;
-        if (rawPt !== undefined && !Number.isNaN(Number(rawPt))) {
-          points = Number(rawPt);
-        }
-      } catch {
-        const ptMatch = pointRes.match(/([0-9,]+)\s*pt/i);
-        if (ptMatch?.[1]) {
-          points = Number(ptMatch[1].replace(/,/g, ''));
-        }
-      }
+    if (pointHtml) {
+      points = parsePointsFromText(pointHtml);
     }
 
     if (mypageHtml) {
@@ -81,13 +158,19 @@ export async function getUserProfile(): Promise<UserProfile> {
       }
 
       if (points === undefined) {
-        const htmlPtMatch =
-          mypageHtml.match(/点数[\s\S]{0,60}?([0-9,]+)\s*(?:<[^>]+>\s*)*pt/i) ||
-          mypageHtml.match(/class="[^"]*point[^"]*"[^>]*>\s*([0-9,]+)\s*(?:pt)?/i) ||
-          mypageHtml.match(/"point"\s*:\s*(\d+)/i);
-        if (htmlPtMatch?.[1]) {
-          points = Number(htmlPtMatch[1].replace(/,/g, ''));
-        }
+        points = parsePointsFromText(mypageHtml);
+      }
+    }
+
+    // Fallback to hidden BrowserWindow if points are rendered client-side via Vue/JS
+    if (points === undefined) {
+      const domProfile = await fetchProfileViaHiddenWindow();
+      if (domProfile.points !== undefined) points = domProfile.points;
+      if (displayName === 'DLsite 用户' && domProfile.displayName) {
+        displayName = domProfile.displayName;
+      }
+      if (!avatarUrl && domProfile.avatarUrl) {
+        avatarUrl = domProfile.avatarUrl;
       }
     }
   } catch {
