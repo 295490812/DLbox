@@ -901,9 +901,9 @@ body,
 }
 
 .login-mini-btn:hover {
-  color: #fff;
-  border-color: rgba(102, 192, 244, 0.5);
-  background: rgba(102, 192, 244, 0.12);
+  color: #0073cc;
+  border-color: rgba(0, 115, 204, 0.45);
+  background: rgba(0, 115, 204, 0.08);
 }
 
 .login-mini-close {
@@ -1013,26 +1013,31 @@ body,
 .native-label {
   font-size: 13px;
   font-weight: 600;
-  color: #39a7ff;
+  color: #0073cc;
   letter-spacing: 0.3px;
 }
 
 .native-input {
   width: 100%;
   height: 42px;
-  background: #f0f4f8;
-  border: 1px solid #d7e0ea;
-  border-radius: 3px;
-  color: #ffffff;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  color: #111827;
   font-size: 14px;
   padding: 0 12px;
   outline: none;
-  transition: border-color 0.15s, background 0.15s;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.native-input::placeholder {
+  color: #94a3b8;
 }
 
 .native-input:focus {
-  border-color: #39a7ff;
-  background: #f0f4f8;
+  border-color: #0073cc;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(0, 115, 204, 0.14);
 }
 
 .native-password-wrap {
@@ -1059,7 +1064,7 @@ body,
 }
 
 .native-eye-btn:hover {
-  color: #ffffff;
+  color: #111827;
 }
 
 .native-remember {
@@ -1101,10 +1106,10 @@ body,
 
 .native-login-error {
   font-size: 12px;
-  color: #ff7b7b;
-  background: rgba(217, 65, 65, 0.14);
-  border: 1px solid rgba(217, 65, 65, 0.35);
-  border-radius: 4px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 5px;
   padding: 8px 10px;
   line-height: 1.4;
 }
@@ -1129,7 +1134,7 @@ body,
 }
 
 .native-link-btn:hover {
-  color: #ffffff;
+  color: #111827;
 }
 
 .native-link-btn.accent {
@@ -1139,7 +1144,7 @@ body,
 }
 
 .native-link-btn.accent:hover {
-  color: #99d8ff;
+  color: #005599;
 }
 
 .native-login-right {
@@ -1151,7 +1156,7 @@ body,
 .native-oauth-heading {
   font-size: 13px;
   font-weight: 600;
-  color: #39a7ff;
+  color: #0073cc;
 }
 
 .native-oauth-list {
@@ -1177,8 +1182,8 @@ body,
 }
 
 .native-oauth-btn:hover:not(:disabled) {
-  background: #f0f4f8;
-  border-color: #d7e0ea;
+  background: #f5f9ff;
+  border-color: #93c5fd;
 }
 
 .native-oauth-btn:disabled {

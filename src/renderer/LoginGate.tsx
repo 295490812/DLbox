@@ -4,7 +4,7 @@ import type { OAuthProvider } from '../shared/types';
 
 const OAUTH_PROVIDERS: { id: OAuthProvider; label: string; badge: string; accent: string }[] = [
   { id: 'google', label: '用 Google 登录', badge: 'G', accent: '#ea4335' },
-  { id: 'twitter', label: '用 X 登录', badge: 'X', accent: '#eef4fa' },
+  { id: 'twitter', label: '用 X 登录', badge: 'X', accent: '#111827' },
   { id: 'amazon', label: '用 Amazon 登录', badge: 'a', accent: '#ff9900' },
   { id: 'line-v2', label: '用 LINE 登录', badge: 'L', accent: '#06c755' },
   { id: 'yahoo', label: '用 Yahoo! JAPAN ID 登录', badge: 'Y!', accent: '#ff0033' },
