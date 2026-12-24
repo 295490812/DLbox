@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Loader2, X } from 'lucide-react';
 import type { OAuthProvider } from '../shared/types';
+import loginMascotImg from './assets/login-mascot.png';
 
 const OAUTH_PROVIDERS: { id: OAuthProvider; label: string; badge: string; accent: string }[] = [
   { id: 'google', label: '用 Google 登录', badge: 'G', accent: '#ea4335' },
@@ -24,6 +25,15 @@ export default function LoginGate() {
   const [errorMsg, setErrorMsg] = useState('');
   const idMirrorRef = useRef<HTMLDivElement>(null);
   const pwMirrorRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.add('login-transparent-mode');
+    document.body.classList.add('login-transparent-mode');
+    return () => {
+      document.documentElement.classList.remove('login-transparent-mode');
+      document.body.classList.remove('login-transparent-mode');
+    };
+  }, []);
 
   useEffect(() => {
     void window.dlsiteApi
@@ -103,21 +113,31 @@ export default function LoginGate() {
   };
 
   return (
-    <div className="native-login-window">
-      {/* Minimal frameless drag header */}
-      <div className="native-login-topbar">
-        <div className="native-login-logo">
-          <span className="native-login-mark" />
-          <span>DLsite</span>
+    <div className="native-login-stage">
+      {/* Upper drag region covering mascot head & shoulders */}
+      <div className="native-login-mascot-drag" />
+      <img
+        src={loginMascotImg}
+        alt=""
+        className="native-login-mascot"
+        draggable={false}
+        aria-hidden="true"
+      />
+      <div className="native-login-window">
+        {/* Minimal frameless drag header */}
+        <div className="native-login-topbar">
+          <div className="native-login-logo">
+            <span className="native-login-mark" />
+            <span>DLsite</span>
+          </div>
+          <button
+            className="native-login-close"
+            onClick={() => window.dlsiteApi.closeCurrentWindow()}
+            title="关闭"
+          >
+            <X size={16} />
+          </button>
         </div>
-        <button
-          className="native-login-close"
-          onClick={() => window.dlsiteApi.closeCurrentWindow()}
-          title="关闭"
-        >
-          <X size={16} />
-        </button>
-      </div>
 
       {/* Main Steam-style two-column native login form */}
       <div className="native-login-grid">
@@ -269,6 +289,7 @@ export default function LoginGate() {
             ))}
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

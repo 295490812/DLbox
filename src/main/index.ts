@@ -1,13 +1,29 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, net, session, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  protocol,
+  screen,
+  session,
+  shell,
+  Tray
+} from 'electron';
 import type {
   AppLocale,
   AppSettings,
   CienFeedMode,
   DownloadTrialInput,
+  GameScreenshotItem,
   LibraryCollection,
   LoginResult,
+  MediaViewerPayload,
   OAuthProvider,
   SavedLoginCredentials,
   StoreFeedMode,
@@ -15,6 +31,8 @@ import type {
   StoreSearchFilters,
   StoreSite,
   StoreSortOrder,
+  SubtitleOverlayState,
+  SubtitlePrefs,
   WorkRecord
 } from '../shared/types';
 import {
@@ -33,6 +51,25 @@ import {
   upsertWork
 } from './db';
 import { fetchCienFeed } from './cien';
+import {
+  fetchPlayCdnResponse,
+  fetchPlayWorkContent,
+  registerLocalVideoSession,
+  stopLocalPlayServer
+} from './dlsitePlay';
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'dlsite-play',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true
+    }
+  }
+]);
 import {
   addToCart,
   addToWishlist,
@@ -79,6 +116,226 @@ import { backupSavesToVault, getSaveVaultInfo, restoreSavesBeforeLaunch } from '
 
 let mainWindow: BrowserWindow | null = null;
 let loginWindow: BrowserWindow | null = null;
+let mediaViewerWindow: BrowserWindow | null = null;
+let subtitleWindow: BrowserWindow | null = null;
+let appTray: Tray | null = null;
+let isAppQuitting = false;
+const externalVideoProcs = new Set<ChildProcess>();
+const mediaViewerSessions = new Map<string, MediaViewerPayload>();
+let latestSubtitleState: SubtitleOverlayState = { text: '', trackTitle: '', isPlaying: false };
+
+function resolveAppIconPath(preferIco = true): string | undefined {
+  const names = preferIco ? ['icon.ico', 'icon.png'] : ['icon.png', 'icon.ico'];
+  const bases = [
+    process.resourcesPath || '',
+    path.join(app.getAppPath(), 'resources'),
+    path.join(process.cwd(), 'resources')
+  ];
+  for (const base of bases) {
+    if (!base || base.includes('.asar')) continue;
+    for (const name of names) {
+      const candidate = path.join(base, name);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+function createTrayIcon() {
+  const iconPath = resolveAppIconPath(process.platform === 'win32');
+  if (iconPath) {
+    const img = nativeImage.createFromPath(iconPath);
+    if (!img.isEmpty()) {
+      return iconPath.toLowerCase().endsWith('.ico') ? img : img.resize({ width: 32, height: 32 });
+    }
+  }
+  // Built-in 16x16 BGRA rounded blue badge with white play triangle (zero external asset dependency)
+  const size = 16;
+  const buf = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const idx = (y * size + x) * 4;
+      const inCorner =
+        (x < 2 && y < 2) ||
+        (x >= size - 2 && y < 2) ||
+        (x < 2 && y >= size - 2) ||
+        (x >= size - 2 && y >= size - 2);
+      if (inCorner) {
+        buf[idx] = 0;
+        buf[idx + 1] = 0;
+        buf[idx + 2] = 0;
+        buf[idx + 3] = 0;
+        continue;
+      }
+      // Small white play triangle in center
+      const inTriangle = x >= 6 && x <= 11 && y >= 4 + Math.floor((x - 6) * 0.65) && y <= 11 - Math.floor((x - 6) * 0.65);
+      if (inTriangle) {
+        buf[idx] = 255;     // B
+        buf[idx + 1] = 255; // G
+        buf[idx + 2] = 255; // R
+        buf[idx + 3] = 255; // A
+      } else {
+        // Sky/royal blue gradient
+        buf[idx] = Math.min(255, 225 + y * 2);     // B
+        buf[idx + 1] = Math.min(255, 118 + y * 4); // G
+        buf[idx + 2] = Math.min(255, 24 + y);      // R
+        buf[idx + 3] = 255;                        // A
+      }
+    }
+  }
+  return nativeImage.createFromBitmap(buf, { width: size, height: size });
+}
+
+function showMainWindowFromTray(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  } else if (loginWindow && !loginWindow.isDestroyed()) {
+    if (loginWindow.isMinimized()) loginWindow.restore();
+    loginWindow.show();
+    loginWindow.focus();
+  }
+}
+
+function cleanupAuxiliaryWindowsAndPlayers(): void {
+  stopLocalPlayServer();
+
+  for (const proc of externalVideoProcs) {
+    try {
+      if (proc.pid && process.platform === 'win32') {
+        const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore'
+        });
+        killer.unref();
+      } else {
+        proc.kill();
+      }
+    } catch {
+      // ignore
+    }
+  }
+  externalVideoProcs.clear();
+
+  if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+    subtitleWindow.destroy();
+    subtitleWindow = null;
+  }
+  if (mediaViewerWindow && !mediaViewerWindow.isDestroyed()) {
+    mediaViewerWindow.destroy();
+    mediaViewerWindow = null;
+  }
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (w !== mainWindow && !w.isDestroyed()) {
+      w.destroy();
+    }
+  }
+}
+
+function quitAppCleanly(): void {
+  isAppQuitting = true;
+  cleanupAuxiliaryWindowsAndPlayers();
+  if (appTray) {
+    try {
+      appTray.destroy();
+    } catch {
+      // ignore
+    }
+    appTray = null;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy();
+    mainWindow = null;
+  }
+  app.quit();
+}
+
+function ensureTray(): void {
+  if (appTray) return;
+  try {
+    appTray = new Tray(createTrayIcon());
+    appTray.setToolTip('DLsite Client');
+    appTray.on('click', () => showMainWindowFromTray());
+    appTray.on('double-click', () => showMainWindowFromTray());
+    appTray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '显示主窗口', click: () => showMainWindowFromTray() },
+        { type: 'separator' },
+        { label: '退出客户端', click: () => quitAppCleanly() }
+      ])
+    );
+  } catch {
+    // ignore tray init error on unsupported desktop
+  }
+}
+
+const SCREENSHOT_IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif)$/i;
+
+function getScreenshotsRootDir(): string {
+  return path.join(app.getPath('userData'), 'DLsiteClientData', 'Screenshots');
+}
+
+function getWorkScreenshotsDir(workId: string): string {
+  const safeId = workId.replace(/[^a-zA-Z0-9_-]/g, '_').toUpperCase() || 'UNKNOWN';
+  return path.join(getScreenshotsRootDir(), safeId);
+}
+
+function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function listScreenshotsForWork(workId: string): { dir: string; items: GameScreenshotItem[] } {
+  const vaultDir = getWorkScreenshotsDir(workId);
+  const items: GameScreenshotItem[] = [];
+  const seen = new Set<string>();
+
+  const scanDir = (dirPath: string, source: 'vault' | 'game') => {
+    if (!dirPath || !fs.existsSync(dirPath)) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !SCREENSHOT_IMAGE_EXT_RE.test(ent.name)) continue;
+      const fullPath = path.join(dirPath, ent.name);
+      const normKey = fullPath.toLowerCase();
+      if (seen.has(normKey)) continue;
+      seen.add(normKey);
+      try {
+        const st = fs.statSync(fullPath);
+        items.push({
+          id: `${source}:${fullPath}`,
+          name: ent.name,
+          filePath: fullPath,
+          url: `dlsite-play://local-screenshot?path=${encodeURIComponent(fullPath)}&t=${Math.floor(st.mtimeMs)}`,
+          mtimeMs: st.mtimeMs,
+          source
+        });
+      } catch {
+        // ignore unreadable file
+      }
+    }
+  };
+
+  scanDir(vaultDir, 'vault');
+
+  const work = getWork(workId);
+  if (work?.installDir && fs.existsSync(work.installDir)) {
+    const subNames = ['screenshot', 'screenshots', 'capture', 'captures', 'snap', 'snaps'];
+    for (const sub of subNames) {
+      scanDir(path.join(work.installDir, sub), 'game');
+    }
+  }
+
+  items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return { dir: vaultDir, items };
+}
 
 async function applyProxySettings(settings: AppSettings): Promise<void> {
   session.defaultSession.setUserAgent(
@@ -144,12 +401,16 @@ async function createLoginWindow(): Promise<void> {
   }
 
   loginWindow = new BrowserWindow({
-    width: 740,
-    height: 490,
+    width: 520,
+    height: 620,
+    icon: resolveAppIconPath(true),
     resizable: false,
+    maximizable: false,
+    fullscreenable: false,
     frame: false,
+    transparent: true,
+    hasShadow: false,
     center: true,
-    backgroundColor: '#e8eef5',
     title: 'DLsite 登录',
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
@@ -178,6 +439,7 @@ function openAuthPopupWindow(targetUrl: string, title: string): Promise<LoginRes
     const authWin = new BrowserWindow({
       width: 520,
       height: 680,
+      icon: resolveAppIconPath(true),
       parent: loginWindow || undefined,
       modal: true,
       autoHideMenuBar: true,
@@ -231,15 +493,22 @@ function openAuthPopupWindow(targetUrl: string, title: string): Promise<LoginRes
 
 async function createMainWindow(initialHash = 'main'): Promise<void> {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
     mainWindow.focus();
     return;
   }
 
+  const workArea = screen.getPrimaryDisplay().workAreaSize;
+  const winWidth = Math.min(1180, Math.max(960, workArea.width - 80));
+  const winHeight = Math.min(740, Math.max(620, workArea.height - 80));
+
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 1080,
-    minHeight: 700,
+    width: winWidth,
+    height: winHeight,
+    icon: resolveAppIconPath(true),
+    minWidth: 960,
+    minHeight: 620,
     center: true,
     frame: false,
     backgroundColor: '#e8eef5',
@@ -253,10 +522,22 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
     }
   });
 
+  ensureTray();
   await loadRendererRoute(mainWindow, initialHash);
+
+  mainWindow.on('close', (e) => {
+    if (!isAppQuitting) {
+      e.preventDefault();
+      ensureTray();
+      mainWindow?.hide();
+    }
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    if (isAppQuitting) {
+      cleanupAuxiliaryWindowsAndPlayers();
+    }
   });
 }
 
@@ -585,7 +866,124 @@ function registerIpcHandlers(): void {
   );
 
   // Launch & Save Vault
-  ipcMain.handle('work:launch', (_e, workId: string) => launchWork(workId, mainWindow));
+  ipcMain.handle('work:fetchPlayContent', (_e, workId: string) => fetchPlayWorkContent(workId));
+  const playViewerWindows = new Map<string, BrowserWindow>();
+  ipcMain.handle('work:openPlayViewer', async (_e, workId: string, title?: string) => {
+    const id = String(workId || '').trim().toUpperCase();
+    if (!id) return { ok: false, message: '无效的作品编号' };
+
+    const existing = playViewerWindows.get(id);
+    if (existing && !existing.isDestroyed()) {
+      if (existing.isMinimized()) existing.restore();
+      existing.focus();
+      return { ok: true };
+    }
+
+    const viewerWin = new BrowserWindow({
+      width: 1220,
+      height: 820,
+      icon: resolveAppIconPath(true),
+      minWidth: 860,
+      minHeight: 600,
+      title: `${title || id} - DLsite Play`,
+      autoHideMenuBar: true,
+      backgroundColor: '#121318',
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true
+      }
+    });
+
+    playViewerWindows.set(id, viewerWin);
+    viewerWin.on('closed', () => {
+      if (playViewerWindows.get(id) === viewerWin) {
+        playViewerWindows.delete(id);
+      }
+    });
+
+    viewerWin.webContents.setWindowOpenHandler(({ url }) => {
+      if (url && /^https?:\/\/(?:play|login|www)\.dlsite\.com/i.test(url)) {
+        viewerWin.loadURL(url).catch(() => {});
+        return { action: 'deny' };
+      }
+      if (url && /^https?:\/\//i.test(url)) {
+        shell.openExternal(url).catch(() => {});
+      }
+      return { action: 'deny' };
+    });
+
+    await viewerWin.loadURL(`https://play.dlsite.com/work/${id}`).catch(() => {});
+    return { ok: true };
+  });
+  ipcMain.handle(
+    'work:launch',
+    (_e, workId: string, options?: { forceLocaleEmulator?: boolean }) =>
+      launchWork(workId, mainWindow, options)
+  );
+
+  ipcMain.handle('screenshots:list', (_e, workId: string) => {
+    const { dir, items } = listScreenshotsForWork(workId);
+    return { ok: true, dir, items };
+  });
+
+  ipcMain.handle('screenshots:import', async (_e, workId: string) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { ok: false, added: 0, items: [] as GameScreenshotItem[] };
+    }
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择游戏截图（可多选）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }]
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      const cur = listScreenshotsForWork(workId);
+      return { ok: true, added: 0, items: cur.items };
+    }
+    const targetDir = getWorkScreenshotsDir(workId);
+    fs.mkdirSync(targetDir, { recursive: true });
+    let added = 0;
+    for (const src of picked.filePaths) {
+      if (!fs.existsSync(src)) continue;
+      const baseName = path.basename(src);
+      const ext = path.extname(baseName);
+      const stem = path.basename(baseName, ext);
+      let dest = path.join(targetDir, baseName);
+      if (fs.existsSync(dest)) {
+        dest = path.join(targetDir, `${stem}_${Date.now()}_${added}${ext}`);
+      }
+      try {
+        fs.copyFileSync(src, dest);
+        added += 1;
+      } catch {
+        // ignore single copy error
+      }
+    }
+    const updated = listScreenshotsForWork(workId);
+    return { ok: true, added, items: updated.items };
+  });
+
+  ipcMain.handle('screenshots:delete', (_e, workId: string, filePath: string) => {
+    const vaultDir = getWorkScreenshotsDir(workId);
+    if (!filePath || !isPathInsideDir(filePath, vaultDir)) {
+      return { ok: false, message: '仅支持删除客户端截图目录中的文件' };
+    }
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      return { ok: true, message: '已删除截图' };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : '删除截图失败'
+      };
+    }
+  });
+
+  ipcMain.handle('screenshots:openDir', async (_e, workId: string) => {
+    const dir = getWorkScreenshotsDir(workId);
+    fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+    return { ok: true };
+  });
   ipcMain.handle('work:createDesktopShortcut', (_e, workId: string) => {
     const work = getWork(workId);
     if (!work) return { ok: false, message: '未找到作品记录' };
@@ -597,22 +995,343 @@ function registerIpcHandlers(): void {
     }
     const desktopDir = app.getPath('desktop');
     const safeName = (work.title || work.workId)
-      .replace(/[<>:"/\\|?*]/g, '_')
+      .replace(/[<>:"/\\|?*\r\n\t]/g, '_')
       .replace(/\s+/g, ' ')
       .trim()
+      .replace(/[. ]+$/g, '')
       .slice(0, 80);
     const shortcutPath = path.join(desktopDir, `${safeName || work.workId}.lnk`);
-    const ok = shell.writeShortcutLink(shortcutPath, 'replace', {
-      target,
-      cwd: targetExe ? path.dirname(targetExe) : targetDir,
-      description: work.title || work.workId,
-      ...(targetExe ? { icon: targetExe, iconIndex: 0 } : {})
+    const normalizedTarget = path.normalize(target);
+    const normalizedCwd = path.normalize(targetExe ? path.dirname(targetExe) : targetDir);
+    const cleanDesc = (work.title || work.workId).replace(/[\r\n\t]+/g, ' ').slice(0, 200);
+    const ok = shell.writeShortcutLink(shortcutPath, 'create', {
+      target: normalizedTarget,
+      cwd: normalizedCwd,
+      description: cleanDesc,
+      ...(targetExe ? { icon: normalizedTarget, iconIndex: 0 } : {})
     });
     if (!ok) {
       return { ok: false, message: '创建桌面快捷方式失败' };
     }
     return { ok: true, message: `已在桌面创建快捷方式：${safeName || work.workId}` };
   });
+  ipcMain.handle('work:openMediaWindow', async (_e, payload: MediaViewerPayload) => {
+    const sessionId = `mv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    mediaViewerSessions.set(sessionId, payload);
+    // Keep only the latest 10 sessions in memory
+    if (mediaViewerSessions.size > 10) {
+      const oldestKey = mediaViewerSessions.keys().next().value;
+      if (oldestKey) mediaViewerSessions.delete(oldestKey);
+    }
+
+    if (payload.kind === 'video') {
+      const playerUrl = await registerLocalVideoSession(payload);
+      const browserCandidates = [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+      ];
+      const browserExe = browserCandidates.find((p) => p && fs.existsSync(p));
+      if (browserExe) {
+        const videoProfileDir = path.join(app.getPath('userData'), 'DLsiteClientData', 'VideoPlayerProfile');
+        fs.mkdirSync(videoProfileDir, { recursive: true });
+        const child = spawn(
+          browserExe,
+          [`--user-data-dir=${videoProfileDir}`, `--app=${playerUrl}`, '--window-size=1120,700'],
+          {
+            detached: false,
+            stdio: 'ignore'
+          }
+        );
+        externalVideoProcs.add(child);
+        child.on('exit', () => externalVideoProcs.delete(child));
+        child.on('error', () => externalVideoProcs.delete(child));
+        return { ok: true };
+      }
+    }
+
+    const routeHash = `media-viewer?session=${encodeURIComponent(sessionId)}`;
+    if (mediaViewerWindow && !mediaViewerWindow.isDestroyed()) {
+      mediaViewerWindow.setTitle(payload.workTitle || payload.workId || '媒体播放器');
+      await loadRendererRoute(mediaViewerWindow, routeHash);
+      if (mediaViewerWindow.isMinimized()) mediaViewerWindow.restore();
+      mediaViewerWindow.focus();
+      return { ok: true };
+    }
+
+    mediaViewerWindow = new BrowserWindow({
+      width: 1080,
+      height: 700,
+      icon: resolveAppIconPath(true),
+      minWidth: 720,
+      minHeight: 480,
+      center: true,
+      fullscreen: false,
+      fullscreenable: true,
+      autoHideMenuBar: true,
+      backgroundColor: '#0b0f17',
+      title: payload.workTitle || payload.workId || '媒体播放器',
+      webPreferences: {
+        preload: path.join(__dirname, '../preload/index.js'),
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    await loadRendererRoute(mediaViewerWindow, routeHash);
+    mediaViewerWindow.on('closed', () => {
+      mediaViewerWindow = null;
+    });
+    return { ok: true };
+  });
+
+  ipcMain.handle('mediaViewer:getPayload', (_e, sessionId: string) => {
+    return mediaViewerSessions.get(sessionId) || null;
+  });
+
+  ipcMain.handle('mediaViewer:toggleFullscreen', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (!win || win.isDestroyed()) return false;
+    const next = !win.isFullScreen();
+    win.setFullScreen(next);
+    return next;
+  });
+
+  ipcMain.handle('mediaViewer:close', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (win && !win.isDestroyed()) {
+      win.close();
+    }
+  });
+
+  ipcMain.handle('subtitle:open', async (_e, initialState?: SubtitleOverlayState) => {
+    if (initialState) latestSubtitleState = initialState;
+    if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+      subtitleWindow.show();
+      subtitleWindow.webContents.send('subtitle:state', latestSubtitleState);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('subtitle:visibility', true);
+      }
+      return { ok: true };
+    }
+    const { width: screenW, height: screenH } = screen.getPrimaryDisplay().workAreaSize;
+    const winW = Math.min(920, Math.max(600, Math.round(screenW * 0.56)));
+    const winH = 104;
+    const x = Math.round((screenW - winW) / 2);
+    const y = Math.max(40, screenH - winH - 36);
+
+    subtitleWindow = new BrowserWindow({
+      width: winW,
+      height: winH,
+      icon: resolveAppIconPath(true),
+      minWidth: 320,
+      minHeight: 72,
+      x,
+      y,
+      frame: false,
+      transparent: true,
+      hasShadow: false,
+      alwaysOnTop: true,
+      resizable: true,
+      skipTaskbar: false,
+      backgroundColor: '#00000000',
+      title: '桌面台本字幕',
+      webPreferences: {
+        preload: path.join(__dirname, '../preload/index.js'),
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+    subtitleWindow.setAlwaysOnTop(true, 'screen-saver');
+
+    await loadRendererRoute(subtitleWindow, 'subtitle-overlay');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('subtitle:visibility', true);
+    }
+    subtitleWindow.on('closed', () => {
+      subtitleWindow = null;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('subtitle:visibility', false);
+      }
+    });
+    return { ok: true };
+  });
+
+  ipcMain.handle('subtitle:close', () => {
+    if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+      subtitleWindow.close();
+    }
+  });
+
+  ipcMain.handle('subtitle:isOpen', () => {
+    return Boolean(subtitleWindow && !subtitleWindow.isDestroyed());
+  });
+
+  ipcMain.handle('subtitle:getState', () => latestSubtitleState);
+
+  ipcMain.on('subtitle:update', (_e, state: SubtitleOverlayState) => {
+    latestSubtitleState = state;
+    if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+      subtitleWindow.webContents.send('subtitle:state', state);
+    }
+  });
+
+  ipcMain.on('subtitle:togglePlay', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('subtitle:togglePlay');
+    }
+  });
+
+  ipcMain.on('subtitle:focusWork', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      mainWindow.webContents.send('subtitle:focusWork', latestSubtitleState.workId || '');
+    }
+  });
+
+  ipcMain.on('subtitle:moveBy', (_e, dx: number, dy: number) => {
+    if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    const b = subtitleWindow.getBounds();
+    subtitleWindow.setBounds({
+      x: Math.round(b.x + dx),
+      y: Math.round(b.y + dy),
+      width: b.width,
+      height: b.height
+    });
+  });
+
+  ipcMain.on('subtitle:contextMenu', (_e, prefs: SubtitlePrefs) => {
+    if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    const sendPatch = (patch: Partial<SubtitlePrefs>) => {
+      if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+        subtitleWindow.webContents.send('subtitle:prefsChange', patch);
+      }
+    };
+
+    const activeColors: Array<{ label: string; value: string }> = [
+      { label: '晴空蓝', value: '#38bdf8' },
+      { label: '樱花粉', value: '#ff85c0' },
+      { label: '暖阳金', value: '#fde047' },
+      { label: '翡翠绿', value: '#4ade80' },
+      { label: '薰衣草', value: '#c084fc' },
+      { label: '纯白', value: '#ffffff' }
+    ];
+
+    const baseColors: Array<{ label: string; value: string }> = [
+      { label: '柔和白', value: '#f1f5f9' },
+      { label: '浅灰白', value: '#cbd5e1' },
+      { label: '雾蓝灰', value: '#94a3b8' },
+      { label: '象牙黄', value: '#fef3c7' }
+    ];
+
+    const bgColors: Array<{ label: string; value: string }> = [
+      { label: '完全透明', value: 'transparent' },
+      { label: '极浅半透明', value: 'rgba(10, 14, 24, 0.28)' },
+      { label: '半透明深黑', value: 'rgba(10, 14, 24, 0.56)' },
+      { label: '深色护眼', value: 'rgba(15, 23, 42, 0.82)' },
+      { label: '暖夜微醺', value: 'rgba(36, 20, 42, 0.56)' }
+    ];
+
+    const opacities = [1, 0.9, 0.8, 0.65, 0.5, 0.35];
+    const fontSizes: Array<{ label: string; value: number }> = [
+      { label: '小 (20px)', value: 20 },
+      { label: '标准 (26px)', value: 26 },
+      { label: '大 (32px)', value: 32 },
+      { label: '特大 (38px)', value: 38 }
+    ];
+
+    const menu = Menu.buildFromTemplate([
+      {
+        label: latestSubtitleState.isPlaying ? '暂停播放' : '继续播放',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('subtitle:togglePlay');
+          }
+        }
+      },
+      {
+        label: '锁定位置',
+        type: 'checkbox',
+        checked: Boolean(prefs.locked),
+        click: () => sendPatch({ locked: !prefs.locked })
+      },
+      { type: 'separator' },
+      {
+        label: '已唱字幕色（KTV 变色）',
+        submenu: activeColors.map((c) => ({
+          label: c.label,
+          type: 'radio' as const,
+          checked: prefs.activeColor.toLowerCase() === c.value.toLowerCase(),
+          click: () => sendPatch({ activeColor: c.value })
+        }))
+      },
+      {
+        label: '未唱字幕色（底色）',
+        submenu: baseColors.map((c) => ({
+          label: c.label,
+          type: 'radio' as const,
+          checked: prefs.baseColor.toLowerCase() === c.value.toLowerCase(),
+          click: () => sendPatch({ baseColor: c.value })
+        }))
+      },
+      {
+        label: '背景颜色',
+        submenu: bgColors.map((c) => ({
+          label: c.label,
+          type: 'radio' as const,
+          checked: prefs.bgColor === c.value,
+          click: () => sendPatch({ bgColor: c.value })
+        }))
+      },
+      {
+        label: '整体透明度',
+        submenu: opacities.map((val) => ({
+          label: `${Math.round(val * 100)}%`,
+          type: 'radio' as const,
+          checked: Math.abs(prefs.opacity - val) < 0.03,
+          click: () => sendPatch({ opacity: val })
+        }))
+      },
+      {
+        label: '字体大小',
+        submenu: fontSizes.map((s) => ({
+          label: s.label,
+          type: 'radio' as const,
+          checked: prefs.fontSize === s.value,
+          click: () => sendPatch({ fontSize: s.value })
+        }))
+      },
+      { type: 'separator' },
+      {
+        label: '重置默认样式',
+        click: () =>
+          sendPatch({
+            opacity: 0.96,
+            activeColor: '#38bdf8',
+            baseColor: '#f1f5f9',
+            bgColor: 'rgba(10, 14, 24, 0.28)',
+            fontSize: 26,
+            locked: false
+          })
+      },
+      {
+        label: '关闭桌面字幕',
+        click: () => {
+          if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+            subtitleWindow.close();
+          }
+        }
+      }
+    ]);
+
+    menu.popup({ window: subtitleWindow });
+  });
+
   ipcMain.handle('saves:info', (_e, workId: string) => getSaveVaultInfo(workId));
   ipcMain.handle('saves:backup', (_e, workId: string) => {
     const res = backupSavesToVault(workId);
@@ -897,6 +1616,57 @@ function registerWebviewDownloadCapture(): void {
 app.whenReady().then(async () => {
   await initDatabase();
   await applyProxySettings(getSettings());
+
+  protocol.handle('dlsite-play', async (request) => {
+    try {
+      const reqUrl = new URL(request.url);
+      if (reqUrl.hostname === 'local-screenshot') {
+        const localPath = reqUrl.searchParams.get('path') || '';
+        if (!localPath || !SCREENSHOT_IMAGE_EXT_RE.test(localPath) || !fs.existsSync(localPath)) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const screenshotsRoot = getScreenshotsRootDir();
+        let allowed = isPathInsideDir(localPath, screenshotsRoot);
+        if (!allowed) {
+          const allWorks = listWorks();
+          allowed = allWorks.some(
+            (w) => w.installDir && isPathInsideDir(localPath, w.installDir)
+          );
+        }
+        if (!allowed) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const buf = fs.readFileSync(localPath);
+        const ext = path.extname(localPath).toLowerCase();
+        const mime =
+          ext === '.png'
+            ? 'image/png'
+            : ext === '.webp'
+              ? 'image/webp'
+              : ext === '.gif'
+                ? 'image/gif'
+                : ext === '.bmp'
+                  ? 'image/bmp'
+                  : 'image/jpeg';
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': mime,
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+      const targetUrl = reqUrl.searchParams.get('url') || '';
+      const fileNameHint = reqUrl.searchParams.get('name') || undefined;
+      if (!targetUrl || !/^https:\/\/[a-z0-9.-]*(?:dlsite\.(?:com|jp)|cloudfront\.net)\//i.test(targetUrl)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      return await fetchPlayCdnResponse(targetUrl, request.method, request.headers.get('range'), undefined, fileNameHint);
+    } catch {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+  });
+
   registerIpcHandlers();
   registerWebviewDownloadCapture();
 
@@ -910,8 +1680,24 @@ app.whenReady().then(async () => {
   });
 });
 
+app.on('before-quit', () => {
+  isAppQuitting = true;
+  cleanupAuxiliaryWindowsAndPlayers();
+  if (appTray) {
+    try {
+      appTray.destroy();
+    } catch {
+      // ignore
+    }
+    appTray = null;
+  }
+});
+
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
+  if (isAppQuitting || !mainWindow) {
+    cleanupAuxiliaryWindowsAndPlayers();
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
   }
 });

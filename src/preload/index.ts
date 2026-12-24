@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DlsiteClientApi, DownloadProgressEvent, WorkRecord } from '../shared/types';
+import type {
+  DlsiteClientApi,
+  DownloadProgressEvent,
+  SubtitleOverlayState,
+  SubtitlePrefs,
+  WorkRecord
+} from '../shared/types';
 
 const api: DlsiteClientApi = {
   getSettings: () => ipcRenderer.invoke('settings:get'),
@@ -71,11 +77,31 @@ const api: DlsiteClientApi = {
   checkAllUpdates: () => ipcRenderer.invoke('work:checkAllUpdates'),
   uninstallWork: (workId, deleteSaves) => ipcRenderer.invoke('work:uninstall', workId, deleteSaves),
 
-  launchWork: (workId) => ipcRenderer.invoke('work:launch', workId),
+  fetchPlayWorkContent: (workId) => ipcRenderer.invoke('work:fetchPlayContent', workId),
+  openPlayViewer: (workId, title) => ipcRenderer.invoke('work:openPlayViewer', workId, title),
+  openMediaWindow: (payload) => ipcRenderer.invoke('work:openMediaWindow', payload),
+  getMediaViewerPayload: (sessionId) => ipcRenderer.invoke('mediaViewer:getPayload', sessionId),
+  toggleMediaWindowFullscreen: () => ipcRenderer.invoke('mediaViewer:toggleFullscreen'),
+  closeMediaWindow: () => ipcRenderer.invoke('mediaViewer:close'),
+  openSubtitleWindow: (initialState) => ipcRenderer.invoke('subtitle:open', initialState),
+  closeSubtitleWindow: () => ipcRenderer.invoke('subtitle:close'),
+  isSubtitleWindowOpen: () => ipcRenderer.invoke('subtitle:isOpen'),
+  updateSubtitleState: (state) => ipcRenderer.send('subtitle:update', state),
+  getSubtitleState: () => ipcRenderer.invoke('subtitle:getState'),
+  toggleAudioFromSubtitle: () => ipcRenderer.send('subtitle:togglePlay'),
+  focusSubtitleWork: () => ipcRenderer.send('subtitle:focusWork'),
+  moveSubtitleWindow: (dx, dy) => ipcRenderer.send('subtitle:moveBy', dx, dy),
+  showSubtitleContextMenu: (prefs) => ipcRenderer.send('subtitle:contextMenu', prefs),
+  launchWork: (workId, options) => ipcRenderer.invoke('work:launch', workId, options),
   createDesktopShortcut: (workId) => ipcRenderer.invoke('work:createDesktopShortcut', workId),
   getSaveVaultInfo: (workId) => ipcRenderer.invoke('saves:info', workId),
   syncSavesToVault: (workId) => ipcRenderer.invoke('saves:backup', workId),
   restoreSavesFromVault: (workId) => ipcRenderer.invoke('saves:restore', workId),
+  listGameScreenshots: (workId) => ipcRenderer.invoke('screenshots:list', workId),
+  importGameScreenshots: (workId) => ipcRenderer.invoke('screenshots:import', workId),
+  deleteGameScreenshot: (workId, filePath) =>
+    ipcRenderer.invoke('screenshots:delete', workId, filePath),
+  openGameScreenshotsDir: (workId) => ipcRenderer.invoke('screenshots:openDir', workId),
 
   onDownloadProgress: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, event: DownloadProgressEvent) => cb(event);
@@ -96,6 +122,36 @@ const api: DlsiteClientApi = {
     ) => cb(payload);
     ipcRenderer.on('store:openWorkById', listener);
     return () => ipcRenderer.removeListener('store:openWorkById', listener);
+  },
+
+  onSubtitleState: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: SubtitleOverlayState) => cb(state);
+    ipcRenderer.on('subtitle:state', listener);
+    return () => ipcRenderer.removeListener('subtitle:state', listener);
+  },
+
+  onToggleAudioFromSubtitle: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('subtitle:togglePlay', listener);
+    return () => ipcRenderer.removeListener('subtitle:togglePlay', listener);
+  },
+
+  onFocusSubtitleWork: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, workId: string) => cb(workId);
+    ipcRenderer.on('subtitle:focusWork', listener);
+    return () => ipcRenderer.removeListener('subtitle:focusWork', listener);
+  },
+
+  onSubtitlePrefsChange: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, patch: Partial<SubtitlePrefs>) => cb(patch);
+    ipcRenderer.on('subtitle:prefsChange', listener);
+    return () => ipcRenderer.removeListener('subtitle:prefsChange', listener);
+  },
+
+  onSubtitleVisibilityChange: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, open: boolean) => cb(open);
+    ipcRenderer.on('subtitle:visibility', listener);
+    return () => ipcRenderer.removeListener('subtitle:visibility', listener);
   }
 };
 

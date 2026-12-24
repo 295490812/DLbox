@@ -8,7 +8,7 @@ import { BrowserWindow, session } from 'electron';
 import sevenBin from '7zip-bin';
 import type { DownloadProgressEvent, WorkRecord } from '../shared/types';
 import { addDownloadHistory, deleteWorkRow, getSettings, getWork, listWorks, upsertWork } from './db';
-import { extractWorkId, fetchWorkMetadata } from './dlsite';
+import { ensureDlsitePlaySession, extractWorkId, fetchWorkMetadata } from './dlsite';
 import { backupSavesToVault, deleteVault, detectGameSaveLocation } from './saveVault';
 
 const IGNORED_EXE_PATTERNS = [
@@ -214,112 +214,457 @@ function openProxiedRequest(
   });
 }
 
-async function downloadFileViaNodeHttp(
-  startUrl: string,
+function parseDownloadLinksFromHtml(html: string, baseUrl: string, workId: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const addUrl = (raw: string) => {
+    const cleaned = raw.replace(/&amp;/g, '&').trim();
+    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('javascript:')) return;
+    try {
+      const abs = new URL(cleaned, baseUrl).toString();
+      if (abs === baseUrl || seen.has(abs)) return;
+      seen.add(abs);
+      found.push(abs);
+    } catch {
+      // ignore invalid url
+    }
+  };
+
+  // 1) DLsite split-volume links (e.g. /maniax/download/split/=/product_id/RJ.../file_num/1)
+  const splitRe = /href=["']([^"']*\/download\/split\/[^"']+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = splitRe.exec(html)) !== null) {
+    addUrl(m[1]);
+  }
+  if (found.length > 0) return found;
+
+  // 2) Direct download.dlsite.com archive/part links
+  const directRe = /href=["']([^"']*download\.dlsite\.com[^"']+)["']/gi;
+  while ((m = directRe.exec(html)) !== null) {
+    addUrl(m[1]);
+  }
+  if (found.length > 0) return found;
+
+  // 3) Alternate download links referencing this workId
+  const altRe = new RegExp(
+    `href=["']([^"']*\\/download\\/[^"']*${workId}[^"']*)["']`,
+    'gi'
+  );
+  while ((m = altRe.exec(html)) !== null) {
+    if (!/\/download\/=\/product_id\//i.test(m[1])) {
+      addUrl(m[1]);
+    }
+  }
+  return found;
+}
+
+async function streamSingleUrlViaSession(
+  url: string,
   downloadsDir: string,
-  fallbackId: string,
+  fallbackFileName: string,
   referer: string | undefined,
   onProgress: (receivedBytes: number, totalBytes: number) => void
 ): Promise<
   | { ok: true; archivePath: string; totalBytes: number }
-  | { ok: false; isHtmlOrAuth: boolean; statusCode: number }
+  | { ok: false; statusCode: number; html?: string; finalUrl?: string; reason?: string }
 > {
-  const settings = getSettings();
-  const proxyUrlStr = settings.proxyEnabled && settings.proxyUrl ? settings.proxyUrl.trim() : undefined;
-  let currentUrl = startUrl;
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+    Accept: '*/*'
+  };
+  if (referer && /dlsite\.com|ci-en\.(?:dlsite\.com|net)/i.test(url)) {
+    headers.Referer = referer;
+  }
 
-  for (let hop = 0; hop < 8; hop++) {
-    const parsedUrl = new URL(currentUrl);
-    let cookieHeader = '';
-    try {
-      const cookies = await session.defaultSession.cookies.get({ url: currentUrl });
-      if (cookies.length > 0) {
-        cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-      }
-    } catch {
-      // ignore cookie lookup failure
-    }
+  const res = await session.defaultSession.fetch(url, {
+    credentials: 'include',
+    redirect: 'follow',
+    headers
+  });
 
-    const headers: Record<string, string> = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-      Accept: '*/*'
+  const statusCode = res.status;
+  const finalUrl = res.url || url;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+  if (statusCode === 429) {
+    return {
+      ok: false,
+      statusCode: 429,
+      finalUrl,
+      reason: 'DLsite 触发了频率限制 (HTTP 429)，请切换代理节点或稍后再试。'
     };
-    if (cookieHeader) headers.Cookie = cookieHeader;
-    if (referer && /dlsite\.com|ci-en\.(?:dlsite\.com|net)/i.test(currentUrl)) {
-      headers.Referer = referer;
-    }
+  }
 
-    const res = await openProxiedRequest(parsedUrl, proxyUrlStr, headers);
-    const statusCode = res.statusCode || 0;
+  if (statusCode < 200 || statusCode >= 300 || contentType.includes('text/html')) {
+    const html = await res.text().catch(() => '');
+    return { ok: false, statusCode, html, finalUrl };
+  }
 
-    if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
-      res.resume();
-      currentUrl = new URL(res.headers.location, currentUrl).toString();
-      continue;
-    }
+  fs.mkdirSync(downloadsDir, { recursive: true });
+  const disposition = res.headers.get('content-disposition') || '';
+  const nameMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)["']?/i);
+  const fileName = nameMatch
+    ? decodeURIComponent(nameMatch[1]).replace(/[<>:"/\\|?*]/g, '_')
+    : extractFileNameFromUrl(finalUrl, fallbackFileName);
+  const archivePath = path.join(downloadsDir, fileName);
 
-    const rawCt = res.headers['content-type'];
-    const contentType = Array.isArray(rawCt) ? rawCt.join(';') : String(rawCt || '');
-    if (statusCode < 200 || statusCode >= 300 || contentType.toLowerCase().includes('text/html')) {
-      res.resume();
-      return { ok: false, isHtmlOrAuth: true, statusCode };
-    }
+  const totalBytes = Number(res.headers.get('content-length') || 0);
+  let receivedBytes = 0;
+  let lastEmitAt = 0;
 
-    fs.mkdirSync(downloadsDir, { recursive: true });
-    const rawDisp = res.headers['content-disposition'];
-    const disposition = Array.isArray(rawDisp) ? rawDisp.join(';') : String(rawDisp || '');
-    const nameMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)["']?/i);
-    const fileName = nameMatch
-      ? decodeURIComponent(nameMatch[1]).replace(/[<>:"/\\|?*]/g, '_')
-      : extractFileNameFromUrl(currentUrl, `${fallbackId}.zip`);
-    const archivePath = path.join(downloadsDir, fileName);
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(archivePath, buf);
+    onProgress(buf.byteLength, totalBytes || buf.byteLength);
+    return { ok: true, archivePath, totalBytes: totalBytes || buf.byteLength };
+  }
 
-    const rawLen = res.headers['content-length'];
-    const totalBytes = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen || 0);
-    let receivedBytes = 0;
-    let lastEmitAt = 0;
-
-    await new Promise<void>((resolve, reject) => {
-      const writer = fs.createWriteStream(archivePath);
-      let settled = false;
-      const fail = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        try {
-          writer.destroy();
-        } catch {
-          // ignore
+  const reader = res.body.getReader();
+  const writer = fs.createWriteStream(archivePath);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const ok = writer.write(Buffer.from(value));
+        if (!ok) {
+          await new Promise<void>((resolve) => writer.once('drain', resolve));
         }
-        reject(err);
-      };
-      writer.on('error', fail);
-      res.on('data', (chunk: Buffer) => {
-        if (settled) return;
-        writer.write(chunk);
-        receivedBytes += chunk.byteLength;
+        receivedBytes += value.byteLength;
         const now = Date.now();
         if (now - lastEmitAt >= 120 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
           lastEmitAt = now;
           onProgress(receivedBytes, totalBytes);
         }
-      });
-      res.on('end', () => {
-        if (settled) return;
-        writer.end(() => {
-          if (settled) return;
-          settled = true;
-          onProgress(receivedBytes, totalBytes || receivedBytes);
-          resolve();
-        });
-      });
-      res.on('error', fail);
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      writer.on('error', reject);
+      writer.end(() => resolve());
     });
-
+    onProgress(receivedBytes, totalBytes || receivedBytes);
     return { ok: true, archivePath, totalBytes: totalBytes || receivedBytes };
+  } catch (err) {
+    try {
+      writer.destroy();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+async function downloadFileViaElectronSession(
+  startUrl: string,
+  downloadsDir: string,
+  fallbackId: string,
+  referer: string | undefined,
+  onProgress: (receivedBytes: number, totalBytes: number, partLabel?: string) => void
+): Promise<
+  | { ok: true; archivePath: string; totalBytes: number }
+  | { ok: false; isHtmlOrAuth: boolean; statusCode: number; reason?: string }
+> {
+  // Build candidate URLs (if standard DLsite work and maniax fails/403s, also try pro/home/books/girls/bl)
+  const candidates = [startUrl];
+  if (/^https:\/\/www\.dlsite\.com\/maniax\/download\/=\/product_id\//i.test(startUrl)) {
+    if (fallbackId.startsWith('VJ')) {
+      candidates.push(`https://www.dlsite.com/pro/download/=/product_id/${fallbackId}.html`);
+      candidates.push(`https://www.dlsite.com/soft/download/=/product_id/${fallbackId}.html`);
+    } else if (fallbackId.startsWith('BJ')) {
+      candidates.push(`https://www.dlsite.com/books/download/=/product_id/${fallbackId}.html`);
+      candidates.push(`https://www.dlsite.com/comic/download/=/product_id/${fallbackId}.html`);
+    }
+    candidates.push(`https://www.dlsite.com/home/download/=/product_id/${fallbackId}.html`);
+    candidates.push(`https://www.dlsite.com/ai/download/=/product_id/${fallbackId}.html`);
+    candidates.push(`https://www.dlsite.com/girls/download/=/product_id/${fallbackId}.html`);
+    candidates.push(`https://www.dlsite.com/bl/download/=/product_id/${fallbackId}.html`);
   }
 
-  return { ok: false, isHtmlOrAuth: true, statusCode: 310 };
+  // Always send mypage/userbuy as Referer for DLsite download URLs (404 work pages can trigger 403)
+  const effectiveReferer =
+    /dlsite\.com\/[^/]+\/download\//i.test(startUrl)
+      ? 'https://www.dlsite.com/maniax/mypage/userbuy'
+      : referer;
+
+  let lastStatus = 0;
+  let lastReason: string | undefined;
+
+  for (const candidateUrl of candidates) {
+    const first = await streamSingleUrlViaSession(
+      candidateUrl,
+      downloadsDir,
+      `${fallbackId}.zip`,
+      effectiveReferer,
+      (rec, tot) => onProgress(rec, tot)
+    );
+    if (first.ok) {
+      return first;
+    }
+
+    lastStatus = first.statusCode;
+    if (first.reason) {
+      return { ok: false, isHtmlOrAuth: true, statusCode: first.statusCode, reason: first.reason };
+    }
+
+    const html = first.html || '';
+    const finalUrl = first.finalUrl || candidateUrl;
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 100) : '';
+    console.log('[downloader] candidate failed:', {
+      workId: fallbackId,
+      candidateUrl,
+      finalUrl,
+      statusCode: first.statusCode,
+      pageTitle
+    });
+
+    if (/login\.dlsite\.com|\/login\b/i.test(finalUrl) || /name=["']login_id["']/i.test(html)) {
+      lastReason = 'DLsite 登录状态已失效，请重新登录账号后再下载。';
+      continue;
+    }
+
+    if (!lastReason && pageTitle) {
+      lastReason = `DLsite 返回了网页而非压缩包流 (HTTP ${first.statusCode} · ${pageTitle})。`;
+    }
+
+    // Check for split-volume or direct download links inside the returned HTML page
+    const subLinks = parseDownloadLinksFromHtml(html, finalUrl, fallbackId);
+    if (subLinks.length > 0) {
+      const partPaths: string[] = [];
+      let totalDownloaded = 0;
+      let allOk = true;
+      for (let i = 0; i < subLinks.length; i++) {
+        const partLabel = subLinks.length > 1 ? `分卷 ${i + 1}/${subLinks.length}` : undefined;
+        const partRes = await streamSingleUrlViaSession(
+          subLinks[i],
+          downloadsDir,
+          `${fallbackId}.part${i + 1}.rar`,
+          finalUrl,
+          (rec, tot) => onProgress(rec, tot, partLabel)
+        );
+        if (!partRes.ok) {
+          allOk = false;
+          lastStatus = partRes.statusCode;
+          if (partRes.reason) lastReason = partRes.reason;
+          break;
+        }
+        partPaths.push(partRes.archivePath);
+        totalDownloaded += partRes.totalBytes;
+      }
+      if (allOk && partPaths.length > 0) {
+        // Pick .part1.exe / .part1.rar / first part as extraction entry point
+        const entryArchive =
+          partPaths.find((p) => /\.part0*1\.(exe|rar|zip|7z)$/i.test(p)) || partPaths[0];
+        return { ok: true, archivePath: entryArchive, totalBytes: totalDownloaded };
+      }
+    }
+  }
+
+  return { ok: false, isHtmlOrAuth: true, statusCode: lastStatus, reason: lastReason };
+}
+
+async function downloadWorkViaDlsitePlay(
+  workId: string,
+  downloadsDir: string,
+  onProgress: (receivedBytes: number, totalBytes: number, partLabel?: string) => void
+): Promise<
+  | { ok: true; archivePath: string; totalBytes: number }
+  | { ok: false; reason?: string }
+> {
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) {
+    return { ok: false, reason: 'DLsite Play 登录态未就绪' };
+  }
+
+  fs.mkdirSync(downloadsDir, { recursive: true });
+
+  const hidden = new BrowserWindow({
+    width: 1100,
+    height: 760,
+    show: false,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true
+    }
+  });
+
+  let downloadStarted = false;
+  let capturedPopupUrl = '';
+  let resolveDownload: ((res: { ok: true; archivePath: string; totalBytes: number } | { ok: false; reason?: string }) => void) | null = null;
+  const downloadPromise = new Promise<
+    { ok: true; archivePath: string; totalBytes: number } | { ok: false; reason?: string }
+  >((resolve) => {
+    resolveDownload = resolve;
+  });
+
+  const onWillDownload = (_event: Electron.Event, item: Electron.DownloadItem, webContents: Electron.WebContents) => {
+    if (hidden.isDestroyed() || webContents.id !== hidden.webContents.id) return;
+    if (downloadStarted) {
+      item.cancel();
+      return;
+    }
+    downloadStarted = true;
+    const rawName = item.getFilename() || `${workId}.zip`;
+    const safeName = rawName.replace(/[<>:"/\\|?*]/g, '_');
+    const savePath = path.join(downloadsDir, safeName);
+    item.setSavePath(savePath);
+    console.log('[downloader] DLsite Play will-download started:', { workId, url: item.getURL(), savePath });
+
+    let lastEmitAt = 0;
+    item.on('updated', (_e, state) => {
+      if (state === 'progressing' && !item.isPaused()) {
+        const now = Date.now();
+        const rec = item.getReceivedBytes();
+        const tot = item.getTotalBytes();
+        if (now - lastEmitAt >= 120 || (tot > 0 && rec >= tot)) {
+          lastEmitAt = now;
+          onProgress(rec, tot);
+        }
+      }
+    });
+
+    item.once('done', (_e, state) => {
+      if (state === 'completed') {
+        const tot = item.getTotalBytes() || item.getReceivedBytes();
+        onProgress(tot, tot);
+        resolveDownload?.({ ok: true, archivePath: savePath, totalBytes: tot });
+      } else {
+        resolveDownload?.({ ok: false, reason: `DLsite Play 下载中断 (${state})` });
+      }
+    });
+  };
+
+  session.defaultSession.on('will-download', onWillDownload);
+
+  hidden.webContents.setWindowOpenHandler(({ url }) => {
+    if (url && /^https?:\/\//i.test(url)) {
+      capturedPopupUrl = url;
+      if (!hidden.isDestroyed()) {
+        hidden.loadURL(url).catch(() => {});
+      }
+    }
+    return { action: 'deny' };
+  });
+
+  try {
+    await hidden.loadURL(`https://play.dlsite.com/work/${workId}`).catch(() => {});
+
+    let clickedTrigger = false;
+    let lastClickAt = 0;
+    const deadline = Date.now() + 15000;
+
+    while (Date.now() < deadline && !downloadStarted && !hidden.isDestroyed()) {
+      const curUrl = hidden.webContents.getURL();
+
+      // Check if we landed on a split-volume HTML page or modal with direct download links
+      const pageState = (await hidden.webContents
+        .executeJavaScript(`
+          (function(wid) {
+            const hrefs = Array.from(document.querySelectorAll('a[href]'))
+              .map((a) => a.href)
+              .filter(Boolean);
+            const splitLinks = hrefs.filter((h) => /\\/download\\/split\\//i.test(h));
+            const directLinks = hrefs.filter((h) => /download\\.dlsite\\.com/i.test(h));
+            return {
+              url: location.href,
+              splitLinks: Array.from(new Set(splitLinks)),
+              directLinks: Array.from(new Set(directLinks))
+            };
+          })(${JSON.stringify(workId)})
+        `)
+        .catch(() => null)) as { url: string; splitLinks: string[]; directLinks: string[] } | null;
+
+      const subLinks =
+        pageState && pageState.splitLinks.length > 0
+          ? pageState.splitLinks
+          : pageState && pageState.directLinks.length > 0
+            ? pageState.directLinks
+            : [];
+
+      if (subLinks.length > 0 && !downloadStarted) {
+        console.log('[downloader] DLsite Play found split/direct links:', {
+          workId,
+          count: subLinks.length,
+          first: subLinks[0]
+        });
+        const partPaths: string[] = [];
+        let totalDownloaded = 0;
+        let allOk = true;
+        for (let i = 0; i < subLinks.length; i++) {
+          const partLabel = subLinks.length > 1 ? `分卷 ${i + 1}/${subLinks.length}` : undefined;
+          const partRes = await streamSingleUrlViaSession(
+            subLinks[i],
+            downloadsDir,
+            `${workId}.part${i + 1}.rar`,
+            pageState?.url || `https://play.dlsite.com/work/${workId}`,
+            (rec, tot) => onProgress(rec, tot, partLabel)
+          );
+          if (!partRes.ok) {
+            allOk = false;
+            break;
+          }
+          partPaths.push(partRes.archivePath);
+          totalDownloaded += partRes.totalBytes;
+        }
+        if (allOk && partPaths.length > 0) {
+          const entryArchive =
+            partPaths.find((p) => /\.part0*1\.(exe|rar|zip|7z)$/i.test(p)) || partPaths[0];
+          return { ok: true, archivePath: entryArchive, totalBytes: totalDownloaded };
+        }
+      }
+
+      // Click DLsite Play's download button once rendered
+      if (/play\.dlsite\.com/i.test(curUrl) && (!clickedTrigger || Date.now() - lastClickAt > 3500)) {
+        const clicked = await hidden.webContents
+          .executeJavaScript(`
+            (function() {
+              const directA = document.querySelector('a[href*="/download/"]');
+              if (directA) { directA.click(); return 'a:' + directA.getAttribute('href'); }
+              const candidates = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+              const btn = candidates.find((el) => {
+                const txt = (el.textContent || '').trim();
+                const aria = (el.getAttribute('aria-label') || '').trim();
+                const cls = String(el.className || '');
+                if (/app|android|ios|スマホ|アプリ/i.test(txt)) return false;
+                return /^(ダウンロード|Download|下载|ZIPダウンロード|作品ダウンロード)$/i.test(txt)
+                  || /ダウンロード|Download|下载/i.test(aria)
+                  || (/download/i.test(cls) && /ダウンロード|Download|下载/i.test(txt));
+              });
+              if (btn) { btn.click(); return 'btn:' + (btn.textContent || btn.getAttribute('aria-label') || '').trim().slice(0, 40); }
+              return '';
+            })()
+          `)
+          .catch(() => '');
+        if (clicked) {
+          clickedTrigger = true;
+          lastClickAt = Date.now();
+          console.log('[downloader] DLsite Play clicked download button:', { workId, clicked });
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    if (downloadStarted) {
+      return await downloadPromise;
+    }
+
+    console.log('[downloader] DLsite Play did not start download:', {
+      workId,
+      finalUrl: hidden.isDestroyed() ? '' : hidden.webContents.getURL(),
+      capturedPopupUrl,
+      clickedTrigger
+    });
+    return { ok: false };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    session.defaultSession.removeListener('will-download', onWillDownload);
+    if (!hidden.isDestroyed()) {
+      hidden.destroy();
+    }
+  }
 }
 
 /**
@@ -365,28 +710,52 @@ export async function installOrUpdateWork(
         message: work.libraryCategory === 'trial_cien' ? '正在请求下载地址...' : '正在请求 DLsite 下载地址...'
       });
 
-      const downloadUrl =
-        work.downloadUrl || `https://www.dlsite.com/maniax/download/=/product_id/${id}.html`;
-      const dlResult = await downloadFileViaNodeHttp(
-        downloadUrl,
-        downloadsDir,
-        id,
-        work.productUrl,
-        (receivedBytes, totalBytes) => {
-          const percent = totalBytes > 0 ? Math.round((receivedBytes / totalBytes) * 100) : 0;
-          emitProgress(win, {
-            workId: id,
-            stage: 'downloading',
-            percent,
-            receivedBytes,
-            totalBytes,
-            message:
-              totalBytes > 0
-                ? `正在下载 (${percent}%)`
-                : `正在下载 (${(receivedBytes / 1024 / 1024).toFixed(1)} MB)`
-          });
+      const reportProgress = (receivedBytes: number, totalBytes: number, partLabel?: string) => {
+        const percent = totalBytes > 0 ? Math.round((receivedBytes / totalBytes) * 100) : 0;
+        const prefix = partLabel ? `正在下载${partLabel}` : '正在下载';
+        emitProgress(win, {
+          workId: id,
+          stage: 'downloading',
+          percent,
+          receivedBytes,
+          totalBytes,
+          message:
+            totalBytes > 0
+              ? `${prefix} (${percent}%)`
+              : `${prefix} (${(receivedBytes / 1024 / 1024).toFixed(1)} MB)`
+        });
+      };
+
+      let dlResult:
+        | { ok: true; archivePath: string; totalBytes: number }
+        | { ok: false; isHtmlOrAuth: boolean; statusCode: number; reason?: string }
+        | null = null;
+
+      // For DLsite owned works, prioritize DLsite Play download flow (works for both active and delisted works)
+      if (dlSource === 'dlsite') {
+        emitProgress(win, {
+          workId: id,
+          stage: 'downloading',
+          percent: 0,
+          message: '正在通过 DLsite Play 获取下载地址...'
+        });
+        const playRes = await downloadWorkViaDlsitePlay(id, downloadsDir, reportProgress);
+        if (playRes.ok) {
+          dlResult = playRes;
         }
-      );
+      }
+
+      if (!dlResult) {
+        const downloadUrl =
+          work.downloadUrl || `https://www.dlsite.com/maniax/download/=/product_id/${id}.html`;
+        dlResult = await downloadFileViaElectronSession(
+          downloadUrl,
+          downloadsDir,
+          id,
+          work.productUrl,
+          reportProgress
+        );
+      }
 
       if (!dlResult.ok) {
         const reverted = upsertWork({
@@ -395,9 +764,11 @@ export async function installOrUpdateWork(
         });
         emitWorkUpdated(win, reverted);
         const isTrialCien = work.libraryCategory === 'trial_cien';
-        const errMsg = isTrialCien
-          ? `下载链接已失效或需要重新鉴权 (HTTP ${dlResult.statusCode || 403})，请前往 Ci-en 或体验版页面重新点击下载以刷新链接。`
-          : 'DLsite 返回了网页而非压缩包流。请确认已在「商店」登录并拥有该作品；如果是分卷包，也可以直接点「导入本地压缩包」一键解压安装。';
+        const errMsg =
+          dlResult.reason ||
+          (isTrialCien
+            ? `下载链接已失效或需要重新鉴权 (HTTP ${dlResult.statusCode || 403})，请前往 Ci-en 或体验版页面重新点击下载以刷新链接。`
+            : `DLsite 返回了网页而非压缩包流 (HTTP ${dlResult.statusCode || 0})。请确认已登录并拥有该作品，或直接点「导入本地压缩包」一键解压安装。`);
         addDownloadHistory({
           workId: id,
           title: work.title,
@@ -422,8 +793,8 @@ export async function installOrUpdateWork(
       downloadedBytes = dlResult.totalBytes;
     }
 
-    // Extract phase (or direct copy if non-archive)
-    const isArchive = /\.(zip|7z|rar)$/i.test(archivePath);
+    // Extract phase (or direct copy if non-archive; support DLsite split .part1.exe SFX archives)
+    const isArchive = /\.(zip|7z|rar|part0*1\.exe)$/i.test(archivePath);
     const extractingWork = upsertWork({ workId: id, status: 'extracting' });
     emitWorkUpdated(win, extractingWork);
     emitProgress(win, {

@@ -86,6 +86,14 @@ export async function initDatabase(): Promise<void> {
     // Column already exists
   }
 
+  // Reclassify existing works: separate animation (MOV -> video) from voice, merge CG (ICG/cg -> comic)
+  try {
+    db.run("UPDATE works SET work_type = 'video' WHERE UPPER(COALESCE(dlsite_type_code, '')) = 'MOV'");
+    db.run("UPDATE works SET work_type = 'comic' WHERE work_type = 'cg' OR UPPER(COALESCE(dlsite_type_code, '')) = 'ICG'");
+  } catch {
+    // Ignore migration errors
+  }
+
   const defaults = getDefaultSettings();
   const current = getSettings();
   fs.mkdirSync(current.gamesDir, { recursive: true });

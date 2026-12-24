@@ -59,7 +59,12 @@ interface ProductJsonItem {
   };
 }
 
-interface InfoAjaxEntry {
+export interface InfoAjaxEntry {
+  work_name?: string;
+  work_image?: string;
+  maker_id?: string;
+  site_id?: string;
+  work_type?: string;
   dl_count?: number;
   rate_average_2dp?: number;
   rate_count?: number;
@@ -67,14 +72,23 @@ interface InfoAjaxEntry {
   price?: number;
   official_price?: number;
   discount_rate?: number;
+  locale_price?: Record<string, number>;
+  locale_official_price?: Record<string, number>;
+  translation_info?: {
+    is_child?: boolean;
+    original_workno?: string | null;
+    lang?: string | null;
+  };
 }
 
 const workCache = new Map<string, { item: StoreWorkItem; fetchedAt: number }>();
 const CACHE_TTL_MS = 5 * 60 * 1000;
+let rateLimitedUntil = 0;
 
 export function clearStoreCache(): void {
   workCache.clear();
   campaignBannerCache.clear();
+  rateLimitedUntil = 0;
 }
 
 export async function ensureAdultCookie(): Promise<void> {
@@ -386,6 +400,10 @@ export async function fetchSingleProduct(
     return { ...cached.item, isOwned };
   }
 
+  if (Date.now() < rateLimitedUntil) {
+    return null;
+  }
+
   const candidates = new Set<string>();
   if (floorSlug) candidates.add(floorSlug);
   if (id.startsWith('VJ')) {
@@ -398,6 +416,7 @@ export async function fetchSingleProduct(
   candidates.add('ai');
 
   for (const s of candidates) {
+    if (Date.now() < rateLimitedUntil) return null;
     const apiUrl = `https://www.dlsite.com/${s}/api/=/product.json?workno=${id}`;
     try {
       const apiRes = await session.defaultSession.fetch(apiUrl, {
@@ -407,6 +426,10 @@ export async function fetchSingleProduct(
           'Accept-Language': getAcceptLanguageHeader()
         }
       });
+      if (apiRes.status === 429) {
+        rateLimitedUntil = Date.now() + 15_000;
+        return null;
+      }
       if (!apiRes.ok) continue;
       const json = (await apiRes.json()) as ProductJsonItem[];
       if (!Array.isArray(json) || json.length === 0) continue;
@@ -477,7 +500,7 @@ export async function fetchSingleProduct(
   return null;
 }
 
-async function fetchBatchInfoAjax(
+export async function fetchBatchInfoAjax(
   workIds: string[],
   slug: string
 ): Promise<Record<string, InfoAjaxEntry>> {
@@ -488,42 +511,55 @@ async function fetchBatchInfoAjax(
   for (let i = 0; i < workIds.length; i += chunkSize) {
     chunks.push(workIds.slice(i, i + chunkSize));
   }
-  await Promise.all(
-    chunks.map(async (chunk) => {
-      try {
-        const url = `https://www.dlsite.com/${slug}/product/info/ajax?product_id=${chunk.join(',')}`;
-        const res = await session.defaultSession.fetch(url, {
-          credentials: 'include',
-          headers: {
-            'User-Agent': BROWSER_UA,
-            'Accept-Language': getAcceptLanguageHeader()
+  const maxConcurrentChunks = 2;
+  let aborted = false;
+  for (let i = 0; i < chunks.length && !aborted; i += maxConcurrentChunks) {
+    const batch = chunks.slice(i, i + maxConcurrentChunks);
+    await Promise.all(
+      batch.map(async (chunk) => {
+        if (aborted) return;
+        try {
+          const url = `https://www.dlsite.com/${slug}/product/info/ajax?product_id=${chunk.join(',')}`;
+          const res = await session.defaultSession.fetch(url, {
+            credentials: 'include',
+            headers: {
+              'User-Agent': BROWSER_UA,
+              'Accept-Language': getAcceptLanguageHeader()
+            }
+          });
+          if (res.status === 429) {
+            rateLimitedUntil = Date.now() + 15_000;
+            aborted = true;
+            return;
           }
-        });
-        if (!res.ok) return;
-        const json = (await res.json()) as Record<string, InfoAjaxEntry>;
-        if (json && typeof json === 'object') {
-          Object.assign(merged, json);
+          if (!res.ok) return;
+          const json = (await res.json()) as Record<string, InfoAjaxEntry>;
+          if (json && typeof json === 'object') {
+            Object.assign(merged, json);
+          }
+        } catch {
+          // Ignore single chunk error
         }
-      } catch {
-        // Ignore single chunk error
-      }
-    })
-  );
+      })
+    );
+  }
   return merged;
 }
 
 export async function hydrateWorkIds(
   workIds: string[],
   site: StoreSite = 'maniax',
-  concurrency = 8,
+  concurrency = 4,
   floorSlug?: string
 ): Promise<StoreWorkItem[]> {
   if (workIds.length === 0) return [];
   const itemMap = new Map<string, StoreWorkItem>();
+  const safeConcurrency = Math.max(1, Math.min(concurrency, 4, workIds.length));
   let cursor = 0;
 
   const worker = async () => {
     while (cursor < workIds.length) {
+      if (Date.now() < rateLimitedUntil) break;
       const idx = cursor++;
       const id = workIds[idx];
       const item = await fetchSingleProduct(site, id, floorSlug);
@@ -534,15 +570,62 @@ export async function hydrateWorkIds(
   };
 
   const [, statsMap] = await Promise.all([
-    Promise.all(Array.from({ length: Math.min(concurrency, workIds.length) }, () => worker())),
+    Promise.all(Array.from({ length: safeConcurrency }, () => worker())),
     fetchBatchInfoAjax(workIds, floorSlug || site)
   ]);
 
   return workIds
     .map((id) => {
       const base = itemMap.get(id);
-      if (!base) return null;
       const stat = statsMap[id];
+      if (!base) {
+        if (!stat || !stat.work_name) return null;
+        const existing = getWork(id);
+        const isOwned = Boolean(existing?.isOwned || existing?.status === 'installed');
+        let coverUrl = stat.work_image || '';
+        if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+        const price = Number(stat.price || 0);
+        const officialPrice = Number(stat.official_price || price);
+        const priceCny = Number(stat.locale_price?.zh_CN || 0) || undefined;
+        const officialPriceCny = Number(stat.locale_official_price?.zh_CN || 0) || undefined;
+        const discountRate =
+          typeof stat.discount_rate === 'number' && stat.discount_rate > 0
+            ? stat.discount_rate
+            : officialPrice > price && officialPrice > 0
+              ? Math.round(((officialPrice - price) / officialPrice) * 100)
+              : 0;
+        const isTranslated = Boolean(
+          stat.translation_info?.is_child ||
+            stat.translation_info?.original_workno ||
+            (stat.translation_info?.lang && stat.translation_info.lang.toUpperCase() !== 'JPN')
+        );
+        return {
+          workId: id,
+          title: stat.work_name,
+          circleName: '',
+          makerId: stat.maker_id || undefined,
+          siteId: stat.site_id || site,
+          workType: mapDlsiteTypeToWorkType(stat.work_type || ''),
+          dlsiteTypeCode: stat.work_type || '',
+          coverUrl,
+          sampleImages: [],
+          productUrl: `https://www.dlsite.com/${stat.site_id || site}/work/=/product_id/${id}.html`,
+          price,
+          officialPrice,
+          priceCny,
+          officialPriceCny,
+          discountRate,
+          dlCount: typeof stat.dl_count === 'number' ? stat.dl_count : undefined,
+          rateAverage: typeof stat.rate_average_2dp === 'number' ? stat.rate_average_2dp : undefined,
+          rateCount: typeof stat.rate_count === 'number' ? stat.rate_count : undefined,
+          reviewCount: typeof stat.review_count === 'number' ? stat.review_count : undefined,
+          tags: [],
+          summary: '',
+          remoteUpdatedAt: '',
+          isOwned,
+          isTranslated
+        } as StoreWorkItem;
+      }
       if (!stat) return base;
       const nextDiscount =
         typeof stat.discount_rate === 'number' && stat.discount_rate > 0

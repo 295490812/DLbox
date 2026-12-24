@@ -879,11 +879,11 @@ export default function CollectionView({
                       item.workType === 'game'
                         ? '游戏'
                         : item.workType === 'voice'
-                          ? '音声·ASMR'
-                          : item.workType === 'comic'
-                            ? '漫画'
-                            : item.workType === 'cg'
-                              ? 'CG·插画'
+                          ? '语音/ASMR'
+                          : item.workType === 'video'
+                            ? '动画'
+                            : item.workType === 'comic'
+                              ? '漫画/CG'
                               : '其他';
                     return (
                       <div

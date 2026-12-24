@@ -1,0 +1,485 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { PlayTreeNode, SubtitleOverlayState, WorkRecord } from '../shared/types';
+
+export interface GlobalLyricLine {
+  time: number;
+  text: string;
+}
+
+const WORK_QUEUE_STORAGE_KEY = 'dlsite_audio_work_queue_v1';
+
+function stripExt(name: string): string {
+  return name.replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+}
+
+function collectAudioFilesFromTree(nodes: PlayTreeNode[]): PlayTreeNode[] {
+  const out: PlayTreeNode[] = [];
+  const walk = (list: PlayTreeNode[]) => {
+    const sorted = [...list].sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }));
+    for (const n of sorted) {
+      if (n.type === 'file' && n.mediaKind === 'audio' && n.mediaUrl) {
+        out.push(n);
+      } else if (n.type === 'folder' && n.children) {
+        walk(n.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+function isSeOffTrack(file: PlayTreeNode): boolean {
+  const target = `${file.path} ${file.name}`;
+  return /(?:se\s*(?:なし|無し|無|无|off|cut|カット|ぬき|抜き)|(?:无|無|なし|無し)\s*se|no[\s_-]*se|without[\s_-]*se|(?:効果音|效果音|音效|bgm|環境音|环境音|背景音)\s*(?:なし|無し|無|无|off|cut|カット|ぬき|抜き)|(?:无|無|没有|不含|去)\s*(?:効果音|效果音|音效|bgm|環境音|环境音|背景音)|声のみ|音声のみ|ボイスのみ|纯人声|純人聲|纯语音|純語音|仅人声|僅人聲|voice[\s_-]*only)/i.test(
+    target
+  );
+}
+
+function loadSavedWorkQueue(): WorkRecord[] {
+  try {
+    const raw = localStorage.getItem(WORK_QUEUE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((w) => w && typeof w.workId === 'string');
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export interface AudioPlayerContextValue {
+  playingWork: WorkRecord | null;
+  activeTrack: PlayTreeNode | null;
+  playlist: PlayTreeNode[];
+  isPlaying: boolean;
+  audioTime: number;
+  audioDuration: number;
+  audioSpeed: number;
+  audioVolume: number;
+  isSubtitleOpen: boolean;
+  workQueue: WorkRecord[];
+  playWorkTrack: (
+    work: WorkRecord,
+    track: PlayTreeNode,
+    playlist: PlayTreeNode[],
+    startSec?: number,
+    autoPlay?: boolean
+  ) => void;
+  updatePlaylistForPlayingWork: (workId: string, nextPlaylist: PlayTreeNode[]) => void;
+  updateLyricsForPlayingWork: (workId: string, lines: GlobalLyricLine[]) => void;
+  togglePlayPause: () => void;
+  pauseAudio: () => void;
+  stopAudio: () => void;
+  seekTo: (sec: number) => void;
+  seekBy: (deltaSec: number) => void;
+  setSpeed: (rate: number) => void;
+  setVolume: (vol: number) => void;
+  playAdjacentTrack: (delta: number) => void;
+  openDesktopSubtitle: () => void;
+  toggleDesktopSubtitle: () => void;
+  enqueueWork: (work: WorkRecord) => 'added' | 'exists';
+  removeQueuedWork: (workId: string) => void;
+  clearWorkQueue: () => void;
+  playQueuedWork: (work: WorkRecord) => Promise<void>;
+}
+
+const AudioPlayerContext = createContext<AudioPlayerContextValue | null>(null);
+
+export function AudioPlayerProvider({ children }: { children: React.ReactNode }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const pendingSeekRef = useRef<{ time: number; autoPlay: boolean } | null>(null);
+
+  const [playingWork, setPlayingWork] = useState<WorkRecord | null>(null);
+  const [activeTrack, setActiveTrack] = useState<PlayTreeNode | null>(null);
+  const [playlist, setPlaylist] = useState<PlayTreeNode[]>([]);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [audioTime, setAudioTime] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [audioSpeed, setAudioSpeed] = useState(1);
+  const [audioVolume, setAudioVolume] = useState(0.9);
+  const [isSubtitleOpen, setIsSubtitleOpen] = useState(false);
+  const [lyricLines, setLyricLines] = useState<GlobalLyricLine[]>([]);
+  const [workQueue, setWorkQueue] = useState<WorkRecord[]>(loadSavedWorkQueue);
+
+  // Persist work queue
+  useEffect(() => {
+    try {
+      localStorage.setItem(WORK_QUEUE_STORAGE_KEY, JSON.stringify(workQueue));
+    } catch {
+      // ignore
+    }
+  }, [workQueue]);
+
+  // Keep audio element playbackRate & volume synced
+  useEffect(() => {
+    const el = audioRef.current;
+    if (el) {
+      el.playbackRate = audioSpeed;
+      el.volume = audioVolume;
+    }
+  }, [audioSpeed, audioVolume, activeTrack]);
+
+  const playWorkTrack = useCallback(
+    (
+      work: WorkRecord,
+      track: PlayTreeNode,
+      nextPlaylist: PlayTreeNode[],
+      startSec = 0,
+      autoPlay = true
+    ) => {
+      const switchingWork = playingWork?.workId !== work.workId;
+      if (switchingWork) {
+        setLyricLines([]);
+      }
+      setPlayingWork(work);
+      setPlaylist(nextPlaylist);
+      pendingSeekRef.current = { time: startSec, autoPlay };
+      setActiveTrack(track);
+      setAudioTime(startSec);
+      setAudioDuration(track.durationSec || 0);
+
+      window.setTimeout(() => {
+        const el = audioRef.current;
+        if (!el) return;
+        el.playbackRate = audioSpeed;
+        el.volume = audioVolume;
+        if (startSec > 0 && Number.isFinite(el.duration) && el.duration > startSec) {
+          el.currentTime = startSec;
+        }
+        if (autoPlay) {
+          void el.play().catch(() => {});
+        }
+      }, 30);
+    },
+    [playingWork?.workId, audioSpeed, audioVolume]
+  );
+
+  const updatePlaylistForPlayingWork = useCallback(
+    (workId: string, nextPlaylist: PlayTreeNode[]) => {
+      if (playingWork?.workId === workId) {
+        setPlaylist(nextPlaylist);
+      }
+    },
+    [playingWork?.workId]
+  );
+
+  const updateLyricsForPlayingWork = useCallback(
+    (workId: string, lines: GlobalLyricLine[]) => {
+      if (playingWork?.workId === workId) {
+        setLyricLines(lines);
+      }
+    },
+    [playingWork?.workId]
+  );
+
+  const togglePlayPause = useCallback(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      void el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  }, []);
+
+  const pauseAudio = useCallback(() => {
+    const el = audioRef.current;
+    if (el && !el.paused) el.pause();
+  }, []);
+
+  const stopAudio = useCallback(() => {
+    const el = audioRef.current;
+    if (el) {
+      el.pause();
+      try {
+        el.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    }
+    pendingSeekRef.current = null;
+    setIsPlaying(false);
+    setPlayingWork(null);
+    setActiveTrack(null);
+    setPlaylist([]);
+    setLyricLines([]);
+    setAudioTime(0);
+    setAudioDuration(0);
+    window.dlsiteApi.updateSubtitleState({
+      workId: '',
+      text: '',
+      trackTitle: '',
+      isPlaying: false,
+      updatedAtMs: Date.now()
+    });
+  }, []);
+
+  const seekTo = useCallback(
+    (targetSec: number) => {
+      const el = audioRef.current;
+      const maxDur = el?.duration || audioDuration || activeTrack?.durationSec || 0;
+      const clamped = Math.max(0, maxDur > 0 ? Math.min(maxDur, targetSec) : targetSec);
+      if (el) {
+        el.currentTime = clamped;
+      }
+      setAudioTime(clamped);
+    },
+    [audioDuration, activeTrack?.durationSec]
+  );
+
+  const seekBy = useCallback(
+    (deltaSec: number) => {
+      const el = audioRef.current;
+      if (!el) return;
+      seekTo(el.currentTime + deltaSec);
+    },
+    [seekTo]
+  );
+
+  const playQueuedWork = useCallback(
+    async (work: WorkRecord) => {
+      try {
+        const res = await window.dlsiteApi.fetchPlayWorkContent(work.workId);
+        if (!res.ok) return;
+        const allAudios = collectAudioFilesFromTree(res.tree);
+        if (allAudios.length === 0) return;
+
+        // Prefer primary quality (MP3 / WAV / FLAC) and SE-on tracks
+        const seOn = allAudios.filter((t) => !isSeOffTrack(t));
+        const baseList = seOn.length > 0 ? seOn : allAudios;
+        const firstExt = baseList[0].name.match(/\.([a-z0-9]{2,5})$/i)?.[1]?.toUpperCase() || '';
+        const sameExt = firstExt
+          ? baseList.filter((t) => t.name.toUpperCase().endsWith(`.${firstExt}`))
+          : baseList;
+        const chosenList = sameExt.length > 0 ? sameExt : baseList;
+
+        playWorkTrack(work, chosenList[0], chosenList, 0, true);
+      } catch {
+        // ignore
+      }
+    },
+    [playWorkTrack]
+  );
+
+  const playAdjacentTrack = useCallback(
+    (delta: number) => {
+      if (!playingWork || !activeTrack || playlist.length === 0) return;
+      const idx = playlist.findIndex((f) => f.path === activeTrack.path);
+      if (idx < 0) return;
+      const nextIdx = idx + delta;
+      if (nextIdx >= 0 && nextIdx < playlist.length) {
+        playWorkTrack(playingWork, playlist[nextIdx], playlist, 0, true);
+      } else if (delta > 0 && workQueue.length > 0) {
+        const qIdx = workQueue.findIndex((w) => w.workId === playingWork.workId);
+        const nextWork =
+          qIdx >= 0 ? workQueue[qIdx + 1] : workQueue[0];
+        if (nextWork) {
+          void playQueuedWork(nextWork);
+        }
+      }
+    },
+    [playingWork, activeTrack, playlist, playWorkTrack, workQueue, playQueuedWork]
+  );
+
+  const enqueueWork = useCallback((work: WorkRecord): 'added' | 'exists' => {
+    let result: 'added' | 'exists' = 'added';
+    setWorkQueue((prev) => {
+      if (prev.some((w) => w.workId === work.workId)) {
+        result = 'exists';
+        return prev;
+      }
+      return [...prev, work];
+    });
+    return result;
+  }, []);
+
+  const removeQueuedWork = useCallback((workId: string) => {
+    setWorkQueue((prev) => prev.filter((w) => w.workId !== workId));
+  }, []);
+
+  const clearWorkQueue = useCallback(() => {
+    setWorkQueue([]);
+  }, []);
+
+  const activeLyricIdx = useMemo(() => {
+    if (lyricLines.length === 0) return -1;
+    let idx = 0;
+    for (let i = 0; i < lyricLines.length; i++) {
+      if (lyricLines[i].time <= audioTime + 0.15) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  }, [lyricLines, audioTime]);
+
+  const buildSubtitlePayload = useCallback((): SubtitleOverlayState => {
+    const curLine = activeLyricIdx >= 0 ? lyricLines[activeLyricIdx] : null;
+    const nextLine =
+      activeLyricIdx >= 0 && activeLyricIdx + 1 < lyricLines.length
+        ? lyricLines[activeLyricIdx + 1]
+        : null;
+    const totalDur = audioDuration || activeTrack?.durationSec || 0;
+    const lineStartSec = curLine ? curLine.time : 0;
+    const lineEndSec = curLine
+      ? nextLine
+        ? Math.max(curLine.time + 0.35, nextLine.time)
+        : Math.max(curLine.time + 3, totalDur > curLine.time ? totalDur : curLine.time + 6)
+      : Math.max(1, totalDur);
+    const curSec = audioRef.current ? audioRef.current.currentTime : audioTime;
+    return {
+      workId: playingWork?.workId || '',
+      text: curLine?.text || (activeTrack ? stripExt(activeTrack.name) : playingWork?.title || ''),
+      trackTitle: activeTrack ? stripExt(activeTrack.name) : playingWork?.title || '',
+      isPlaying,
+      lineStartSec,
+      lineEndSec,
+      audioTimeSec: curSec,
+      playbackRate: audioSpeed,
+      updatedAtMs: Date.now()
+    };
+  }, [activeLyricIdx, lyricLines, audioDuration, activeTrack, audioTime, playingWork, isPlaying, audioSpeed]);
+
+  // Continuously push live subtitle state to external KTV floating window (even when viewing other works!)
+  useEffect(() => {
+    if (!activeTrack) return;
+    window.dlsiteApi.updateSubtitleState(buildSubtitlePayload());
+  }, [activeTrack, buildSubtitlePayload]);
+
+  // Global listener for click-to-pause/resume from external KTV subtitle window
+  useEffect(() => {
+    const off = window.dlsiteApi.onToggleAudioFromSubtitle(() => {
+      togglePlayPause();
+    });
+    return off;
+  }, [togglePlayPause]);
+
+  // Sync external KTV subtitle window open/closed state
+  useEffect(() => {
+    window.dlsiteApi
+      .isSubtitleWindowOpen()
+      .then((open) => setIsSubtitleOpen(Boolean(open)))
+      .catch(() => {});
+    const off = window.dlsiteApi.onSubtitleVisibilityChange((open) => {
+      setIsSubtitleOpen(Boolean(open));
+    });
+    return off;
+  }, []);
+
+  const openDesktopSubtitle = useCallback(() => {
+    setIsSubtitleOpen(true);
+    void window.dlsiteApi.openSubtitleWindow(buildSubtitlePayload());
+  }, [buildSubtitlePayload]);
+
+  const toggleDesktopSubtitle = useCallback(() => {
+    if (isSubtitleOpen) {
+      setIsSubtitleOpen(false);
+      void window.dlsiteApi.closeSubtitleWindow();
+    } else {
+      setIsSubtitleOpen(true);
+      void window.dlsiteApi.openSubtitleWindow(buildSubtitlePayload());
+    }
+  }, [isSubtitleOpen, buildSubtitlePayload]);
+
+  const value = useMemo<AudioPlayerContextValue>(
+    () => ({
+      playingWork,
+      activeTrack,
+      playlist,
+      isPlaying,
+      audioTime,
+      audioDuration,
+      audioSpeed,
+      audioVolume,
+      isSubtitleOpen,
+      workQueue,
+      playWorkTrack,
+      updatePlaylistForPlayingWork,
+      updateLyricsForPlayingWork,
+      togglePlayPause,
+      pauseAudio,
+      stopAudio,
+      seekTo,
+      seekBy,
+      setSpeed: setAudioSpeed,
+      setVolume: setAudioVolume,
+      playAdjacentTrack,
+      openDesktopSubtitle,
+      toggleDesktopSubtitle,
+      enqueueWork,
+      removeQueuedWork,
+      clearWorkQueue,
+      playQueuedWork
+    }),
+    [
+      playingWork,
+      activeTrack,
+      playlist,
+      isPlaying,
+      audioTime,
+      audioDuration,
+      audioSpeed,
+      audioVolume,
+      isSubtitleOpen,
+      workQueue,
+      playWorkTrack,
+      updatePlaylistForPlayingWork,
+      updateLyricsForPlayingWork,
+      togglePlayPause,
+      pauseAudio,
+      stopAudio,
+      seekTo,
+      seekBy,
+      playAdjacentTrack,
+      openDesktopSubtitle,
+      toggleDesktopSubtitle,
+      enqueueWork,
+      removeQueuedWork,
+      clearWorkQueue,
+      playQueuedWork
+    ]
+  );
+
+  return (
+    <AudioPlayerContext.Provider value={value}>
+      <audio
+        ref={audioRef}
+        src={activeTrack?.mediaUrl || ''}
+        style={{ display: 'none' }}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onTimeUpdate={(e) => setAudioTime(e.currentTarget.currentTime)}
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          setAudioDuration(el.duration || activeTrack?.durationSec || 0);
+          el.playbackRate = audioSpeed;
+          el.volume = audioVolume;
+          const pending = pendingSeekRef.current;
+          if (pending) {
+            pendingSeekRef.current = null;
+            if (pending.time > 0 && Number.isFinite(el.duration) && pending.time < el.duration) {
+              el.currentTime = pending.time;
+            }
+            if (pending.autoPlay) {
+              void el.play().catch(() => {});
+            }
+          }
+        }}
+        onEnded={() => playAdjacentTrack(1)}
+      />
+      {children}
+    </AudioPlayerContext.Provider>
+  );
+}
+
+export function useGlobalAudio(): AudioPlayerContextValue {
+  const ctx = useContext(AudioPlayerContext);
+  if (!ctx) {
+    throw new Error('useGlobalAudio must be used within AudioPlayerProvider');
+  }
+  return ctx;
+}

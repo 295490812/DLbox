@@ -410,8 +410,8 @@ const ORDER_OPTIONS: { value: StoreSortOrder; label: string }[] = [
 const TYPE_BADGE: Record<WorkType, string> = {
   game: '游戏',
   voice: '语音',
-  comic: '漫画',
-  cg: 'CG',
+  video: '动画',
+  comic: '漫画/CG',
   other: '作品'
 };
 

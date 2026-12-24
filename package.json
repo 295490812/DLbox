@@ -33,9 +33,18 @@
       {
         "from": "resources/locale-emulator",
         "to": "locale-emulator"
+      },
+      {
+        "from": "resources/icon.ico",
+        "to": "icon.ico"
+      },
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
       }
     ],
     "win": {
+      "icon": "resources/icon.ico",
       "artifactName": "DLsite-Client-Portable-${version}.${ext}",
       "target": [
         {
@@ -62,6 +71,7 @@
   },
   "dependencies": {
     "7zip-bin": "^5.2.0",
+    "hls.js": "^1.7.5",
     "lucide-react": "^0.469.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

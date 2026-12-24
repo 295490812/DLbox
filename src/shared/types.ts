@@ -1,4 +1,4 @@
-export type WorkType = 'game' | 'voice' | 'comic' | 'cg' | 'other';
+export type WorkType = 'game' | 'voice' | 'video' | 'comic' | 'other';
 
 export type LibraryCategory = 'dlsite' | 'trial_cien' | 'local';
 
@@ -105,6 +105,15 @@ export interface DownloadProgressEvent {
   receivedBytes?: number;
   totalBytes?: number;
   message: string;
+}
+
+export interface GameScreenshotItem {
+  id: string;
+  name: string;
+  filePath: string;
+  url: string;
+  mtimeMs: number;
+  source: 'vault' | 'game';
 }
 
 export interface SaveVaultInfo {
@@ -447,6 +456,62 @@ export interface SavedLoginCredentials {
   password: string;
 }
 
+export type PlayMediaKind = 'audio' | 'video' | 'image' | 'pdf' | 'text' | 'other';
+
+export interface PlayTreeNode {
+  type: 'folder' | 'file';
+  name: string;
+  path: string;
+  children?: PlayTreeNode[];
+  hashname?: string;
+  mediaKind?: PlayMediaKind;
+  mediaUrl?: string;
+  durationSec?: number;
+  fileSize?: number;
+  width?: number;
+  height?: number;
+  crypt?: boolean;
+  optimizedName?: string;
+}
+
+export interface PlayWorkContentResult {
+  ok: boolean;
+  workId: string;
+  tree: PlayTreeNode[];
+  totalFiles: number;
+  message?: string;
+}
+
+export interface MediaViewerPayload {
+  kind: 'video' | 'image' | 'pdf';
+  workId: string;
+  workTitle: string;
+  coverUrl?: string;
+  items: PlayTreeNode[];
+  initialIndex: number;
+}
+
+export interface SubtitlePrefs {
+  opacity: number;
+  activeColor: string;
+  baseColor: string;
+  bgColor: string;
+  fontSize: number;
+  locked: boolean;
+}
+
+export interface SubtitleOverlayState {
+  workId?: string;
+  text: string;
+  trackTitle?: string;
+  isPlaying: boolean;
+  lineStartSec?: number;
+  lineEndSec?: number;
+  audioTimeSec?: number;
+  playbackRate?: number;
+  updatedAtMs?: number;
+}
+
 export interface DlsiteClientApi {
   // Settings
   getSettings: () => Promise<AppSettings>;
@@ -548,14 +613,41 @@ export interface DlsiteClientApi {
   uninstallWork: (workId: string, deleteSaves: boolean) => Promise<{ ok: boolean; message: string }>;
 
   // Launch & Save Vault
-  launchWork: (workId: string) => Promise<{ ok: boolean; message: string }>;
+  fetchPlayWorkContent: (workId: string) => Promise<PlayWorkContentResult>;
+  openPlayViewer: (workId: string, title?: string) => Promise<{ ok: boolean; message?: string }>;
+  openMediaWindow: (payload: MediaViewerPayload) => Promise<{ ok: boolean }>;
+  getMediaViewerPayload: (sessionId: string) => Promise<MediaViewerPayload | null>;
+  toggleMediaWindowFullscreen: () => Promise<boolean>;
+  closeMediaWindow: () => Promise<void>;
+  openSubtitleWindow: (initialState?: SubtitleOverlayState) => Promise<{ ok: boolean }>;
+  closeSubtitleWindow: () => Promise<void>;
+  isSubtitleWindowOpen: () => Promise<boolean>;
+  updateSubtitleState: (state: SubtitleOverlayState) => void;
+  getSubtitleState: () => Promise<SubtitleOverlayState>;
+  toggleAudioFromSubtitle: () => void;
+  focusSubtitleWork: () => void;
+  moveSubtitleWindow: (dx: number, dy: number) => void;
+  showSubtitleContextMenu: (prefs: SubtitlePrefs) => void;
+  launchWork: (
+    workId: string,
+    options?: { forceLocaleEmulator?: boolean }
+  ) => Promise<{ ok: boolean; message: string }>;
   createDesktopShortcut: (workId: string) => Promise<{ ok: boolean; message: string }>;
   getSaveVaultInfo: (workId: string) => Promise<SaveVaultInfo>;
   syncSavesToVault: (workId: string) => Promise<{ ok: boolean; message: string }>;
   restoreSavesFromVault: (workId: string) => Promise<{ ok: boolean; message: string }>;
+  listGameScreenshots: (workId: string) => Promise<{ ok: boolean; dir: string; items: GameScreenshotItem[] }>;
+  importGameScreenshots: (workId: string) => Promise<{ ok: boolean; added: number; items: GameScreenshotItem[] }>;
+  deleteGameScreenshot: (workId: string, filePath: string) => Promise<{ ok: boolean; message: string }>;
+  openGameScreenshotsDir: (workId: string) => Promise<{ ok: boolean }>;
 
   // Events
   onDownloadProgress: (cb: (event: DownloadProgressEvent) => void) => () => void;
   onWorkUpdated: (cb: (work: WorkRecord) => void) => () => void;
   onOpenStoreWorkById: (cb: (payload: { workId: string; site?: StoreSite }) => void) => () => void;
+  onSubtitleState: (cb: (state: SubtitleOverlayState) => void) => () => void;
+  onToggleAudioFromSubtitle: (cb: () => void) => () => void;
+  onFocusSubtitleWork: (cb: (workId: string) => void) => () => void;
+  onSubtitlePrefsChange: (cb: (patch: Partial<SubtitlePrefs>) => void) => () => void;
+  onSubtitleVisibilityChange: (cb: (open: boolean) => void) => () => void;
 }

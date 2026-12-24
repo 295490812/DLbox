@@ -1,6 +1,7 @@
 import { BrowserWindow, net, session } from 'electron';
 import type { LoginResult, LoginStatus, UpdateCheckResult, WorkRecord, WorkType } from '../shared/types';
-import { getWork, listWorks, upsertWork } from './db';
+import { deleteWorkRow, getWork, listWorks, upsertWork } from './db';
+import { fetchBatchInfoAjax } from './store';
 
 const WORK_ID_REGEX = /\b([RVB]J\d{6,8})\b/i;
 
@@ -14,14 +15,14 @@ export function mapDlsiteTypeToWorkType(code: string): WorkType {
   if (['ACN', 'ADV', 'DNV', 'PZL', 'QIZ', 'RPG', 'SLN', 'STG', 'TBL', 'TYP', 'ETC'].includes(upper)) {
     return 'game';
   }
-  if (['SOU', 'MUS', 'MOV'].includes(upper)) {
+  if (['SOU', 'MUS'].includes(upper)) {
     return 'voice';
   }
-  if (['MNG', 'SCM', 'NRE'].includes(upper)) {
-    return 'comic';
+  if (['MOV'].includes(upper)) {
+    return 'video';
   }
-  if (['ICG'].includes(upper)) {
-    return 'cg';
+  if (['MNG', 'SCM', 'NRE', 'ICG', 'WBT', 'KSV'].includes(upper)) {
+    return 'comic';
   }
   return 'other';
 }
@@ -463,6 +464,235 @@ export async function fetchWorkMetadata(rawId: string): Promise<Partial<WorkReco
   };
 }
 
+export interface PlayWorkMeta {
+  title?: string;
+  circleName?: string;
+  coverUrl?: string;
+  workTypeCode?: string;
+  siteId?: string;
+  remoteUpdatedAt?: string;
+}
+
+function pickLocalizedPlayText(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    for (const k of ['zh_CN', 'zh_TW', 'ja_JP', 'en_US']) {
+      if (typeof rec[k] === 'string' && rec[k].trim()) return (rec[k] as string).trim();
+    }
+    for (const v of Object.values(rec)) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+  }
+  return '';
+}
+
+async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: string[]; status: number; contentType: string }> {
+  try {
+    const res = await session.defaultSession.fetch('https://play.dlsite.com/api/v3/content/sales?last=0', {
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        Referer: 'https://play.dlsite.com/'
+      }
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !contentType.includes('application/json')) {
+      return { ok: false, salesIds: [], status: res.status, contentType };
+    }
+    const json = (await res.json()) as unknown;
+    const arr = Array.isArray(json)
+      ? json
+      : json && typeof json === 'object' && Array.isArray((json as Record<string, unknown>).sales)
+        ? ((json as Record<string, unknown>).sales as unknown[])
+        : null;
+    if (!arr) {
+      return { ok: false, salesIds: [], status: res.status, contentType };
+    }
+    const salesIds = arr
+      .map((item) => (item && typeof item === 'object' ? String((item as Record<string, unknown>).workno || '') : ''))
+      .filter((id) => /^[RVB]J\d{6,8}$/i.test(id))
+      .map((id) => id.toUpperCase());
+    return { ok: true, salesIds, status: res.status, contentType };
+  } catch {
+    return { ok: false, salesIds: [], status: 0, contentType: '' };
+  }
+}
+
+/**
+ * Ensures the Electron defaultSession is authenticated with play.dlsite.com via SSO.
+ */
+export async function ensureDlsitePlaySession(timeoutMs = 15000): Promise<{ ok: boolean; salesIds: string[] }> {
+  const direct = await checkDlsitePlayApiAuthed();
+  if (direct.ok) {
+    return { ok: true, salesIds: direct.salesIds };
+  }
+
+  const hidden = new BrowserWindow({
+    width: 1000,
+    height: 700,
+    show: false,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true
+    }
+  });
+
+  try {
+    await hidden.loadURL('https://play.dlsite.com/login').catch(() => {});
+    let lastClickAt = 0;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !hidden.isDestroyed()) {
+      const probe = await checkDlsitePlayApiAuthed();
+      if (probe.ok) {
+        console.log('[dlsitePlay] SSO authenticated, sales count:', probe.salesIds.length);
+        return { ok: true, salesIds: probe.salesIds };
+      }
+
+      const curUrl = hidden.webContents.getURL();
+      if (/^https:\/\/play\.dlsite\.com/i.test(curUrl) && Date.now() - lastClickAt > 2500) {
+        const clicked = await hidden.webContents
+          .executeJavaScript(`
+            (function() {
+              const directLink = document.querySelector('a[href*="login.dlsite.com"], a[href*="/authorize"], a[href*="oauth"]');
+              if (directLink) { directLink.click(); return 'link:' + directLink.getAttribute('href'); }
+              const btns = Array.from(document.querySelectorAll('button, a'));
+              const b = btns.find((el) => /ログイン|Log in|登录|Sign in/i.test((el.textContent || '').trim()));
+              if (b) { b.click(); return 'btn:' + (b.textContent || '').trim().slice(0, 30); }
+              return '';
+            })()
+          `)
+          .catch(() => '');
+        if (clicked) {
+          lastClickAt = Date.now();
+          console.log('[dlsitePlay] clicked login trigger:', clicked);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    const finalProbe = await checkDlsitePlayApiAuthed();
+    console.log('[dlsitePlay] auth ended:', {
+      ok: finalProbe.ok,
+      url: hidden.isDestroyed() ? '' : hidden.webContents.getURL(),
+      status: finalProbe.status,
+      contentType: finalProbe.contentType
+    });
+    return { ok: finalProbe.ok, salesIds: finalProbe.salesIds };
+  } catch {
+    return { ok: false, salesIds: [] };
+  } finally {
+    if (!hidden.isDestroyed()) {
+      hidden.destroy();
+    }
+  }
+}
+
+function parsePlayWorkItem(w: Record<string, any>): { wid: string; meta: PlayWorkMeta } | null {
+  const wid = String(w.workno || w.work_id || w.id || '').toUpperCase();
+  if (!wid) return null;
+  const title = pickLocalizedPlayText(w.name || w.work_name);
+  const circleName = pickLocalizedPlayText(w.maker?.name || w.maker_name);
+  let coverUrl = String(
+    w.work_files?.main ||
+      w.work_files?.sam ||
+      w.work_image ||
+      w.image_main?.url ||
+      ''
+  );
+  if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+  const workTypeCode =
+    typeof w.work_type === 'string'
+      ? w.work_type
+      : typeof w.work_type?.value === 'string'
+        ? w.work_type.value
+        : typeof w.work_type?.id === 'string'
+          ? w.work_type.id
+          : undefined;
+  const siteId = typeof w.site_id === 'string' ? w.site_id : undefined;
+  const remoteUpdatedAt =
+    typeof w.upgrade_date === 'string' && w.upgrade_date
+      ? w.upgrade_date
+      : typeof w.regist_date === 'string' && w.regist_date
+        ? w.regist_date
+        : undefined;
+  if (!title && !circleName && !coverUrl) return null;
+  return {
+    wid,
+    meta: { title, circleName, coverUrl, workTypeCode, siteId, remoteUpdatedAt }
+  };
+}
+
+export async function fetchMetaViaDlsitePlay(ids: string[]): Promise<Map<string, PlayWorkMeta>> {
+  const result = new Map<string, PlayWorkMeta>();
+  if (ids.length === 0) return result;
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) {
+    console.log('[syncOwnedLibrary] DLsite Play auth unavailable, requested:', ids.length);
+    return result;
+  }
+
+  let lastStatus = 0;
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    try {
+      const res = await session.defaultSession.fetch('https://play.dlsite.com/api/v3/content/works', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        },
+        body: JSON.stringify(chunk)
+      });
+      lastStatus = res.status;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !ct.includes('application/json')) continue;
+      const json = (await res.json()) as Record<string, unknown> | unknown[];
+      const list = Array.isArray(json)
+        ? json
+        : Array.isArray((json as Record<string, unknown>)?.works)
+          ? ((json as Record<string, unknown>).works as unknown[])
+          : [];
+      for (const raw of list) {
+        if (!raw || typeof raw !== 'object') continue;
+        const parsed = parsePlayWorkItem(raw as Record<string, any>);
+        if (parsed) result.set(parsed.wid, parsed.meta);
+      }
+    } catch {
+      // Ignore chunk error
+    }
+  }
+
+  // Individual /api/work/<id> fallback for any IDs missing from batch (e.g. up to 30 delisted items)
+  const missing = ids.filter((id) => !result.has(id)).slice(0, 30);
+  for (const id of missing) {
+    try {
+      const res = await session.defaultSession.fetch(`https://play.dlsite.com/api/work/${id}`, {
+        credentials: 'include',
+        headers: { Accept: 'application/json', Referer: 'https://play.dlsite.com/' }
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !ct.includes('application/json')) continue;
+      const json = (await res.json()) as Record<string, any>;
+      const parsed = parsePlayWorkItem({ workno: id, ...json });
+      if (parsed) result.set(parsed.wid, parsed.meta);
+    } catch {
+      // Ignore
+    }
+  }
+
+  console.log('[syncOwnedLibrary] DLsite Play meta fetched:', {
+    requested: ids.length,
+    lastStatus,
+    returned: result.size
+  });
+
+  return result;
+}
+
 /**
  * Syncs owned works from DLsite using the logged-in Electron session cookies.
  */
@@ -477,17 +707,28 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
     };
   }
 
-  const candidateUrls = [
+  const jsonEndpoints = [
     'https://www.dlsite.com/maniax/load/bought/product',
-    'https://www.dlsite.com/home/load/bought/product',
-    'https://www.dlsite.com/maniax/mypage/userbuy'
+    'https://www.dlsite.com/home/load/bought/product'
   ];
 
   const foundIds = new Set<string>();
+  const userbuyMeta = new Map<string, { title?: string; circleName?: string; coverUrl?: string }>();
 
-  for (const url of candidateUrls) {
+  // 1) Primary source: DLsite Play purchased list (includes active + delisted/sales-ended works)
+  const playAuth = await ensureDlsitePlaySession();
+  const playSalesSet = new Set<string>();
+  if (playAuth.ok) {
+    for (const id of playAuth.salesIds) {
+      playSalesSet.add(id);
+      foundIds.add(id);
+    }
+  }
+
+  for (const url of jsonEndpoints) {
     try {
-      const res = await net.fetch(url, {
+      const res = await session.defaultSession.fetch(url, {
+        credentials: 'include',
         headers: {
           'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
           'X-Requested-With': 'XMLHttpRequest'
@@ -495,13 +736,58 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
       });
       if (!res.ok) continue;
       const text = await res.text();
-      const matches = text.matchAll(/\b([RVB]J\d{6,8})\b/gi);
+      const matches = text.matchAll(/["']([RVB]J\d{6,8})["']/gi);
       for (const m of matches) {
         foundIds.add(m[1].toUpperCase());
       }
     } catch {
       // Ignore individual endpoint failures
     }
+  }
+
+  // Also fetch mypage/userbuy HTML to extract real product_id links (NEVER image-bucket URLs like /RJ01441000/)
+  // and fallback titles/covers for delisted/sales-ended works that product/info/ajax no longer returns.
+  try {
+    const res = await session.defaultSession.fetch('https://www.dlsite.com/maniax/mypage/userbuy', {
+      credentials: 'include',
+      headers: {
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
+      }
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const linkRe = /product_id[=/]([RVB]J\d{6,8})(?:\.html|["'&])/gi;
+      const hitIndices: { id: string; index: number }[] = [];
+      const seenInHtml = new Set<string>();
+      let m: RegExpExecArray | null;
+      while ((m = linkRe.exec(html)) !== null) {
+        const id = m[1].toUpperCase();
+        foundIds.add(id);
+        if (!seenInHtml.has(id)) {
+          seenInHtml.add(id);
+          hitIndices.push({ id, index: m.index });
+        }
+      }
+      for (let i = 0; i < hitIndices.length; i++) {
+        const cur = hitIndices[i];
+        const nextIdx = i + 1 < hitIndices.length ? hitIndices[i + 1].index : html.length;
+        const block = html.slice(Math.max(0, cur.index - 400), Math.min(nextIdx, cur.index + 2400));
+        const titleM =
+          block.match(/class="[^"]*work_name[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) ||
+          block.match(/class="[^"]*work_name[^"]*"[^>]*title="([^"]{2,180})"/i);
+        const circleM = block.match(/class="[^"]*maker_name[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i);
+        const imgM = block.match(/(?:data-src|src)="((?:https?:)?\/\/img\.dlsite\.jp\/(?:modpub|resize)\/images2\/[^"]+)"/i);
+        const cleanTitle = titleM?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        const cleanCircle = circleM?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        let coverUrl = imgM?.[1] || '';
+        if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+        if (cleanTitle || cleanCircle || coverUrl) {
+          userbuyMeta.set(cur.id, { title: cleanTitle, circleName: cleanCircle, coverUrl });
+        }
+      }
+    }
+  } catch {
+    // Ignore userbuy HTML fallback failure
   }
 
   if (foundIds.size === 0) {
@@ -513,34 +799,121 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
     };
   }
 
+  // Clean up bogus image-bucket rows (e.g. RJ01441000, RJ01687000) previously polluted by broad HTML regex
+  let cleanedBogus = 0;
+  for (const w of listWorks()) {
+    if (
+      w.isOwned &&
+      w.status === 'not_installed' &&
+      w.title === w.workId &&
+      !w.coverUrl &&
+      !foundIds.has(w.workId.toUpperCase())
+    ) {
+      deleteWorkRow(w.workId);
+      cleanedBogus += 1;
+    }
+  }
+
+  // Primary metadata & cover source: DLsite Play API v3 (works for both active and delisted works)
+  const allIds = [...foundIds];
+  const playMetaMap = await fetchMetaViaDlsitePlay(allIds);
+
+  // Fallback to store product/info/ajax only for IDs missing title or cover in DLsite Play
+  const missingFromPlay = allIds.filter((id) => {
+    const pm = playMetaMap.get(id);
+    return !pm?.title || !pm?.coverUrl;
+  });
+  const maniaxStats =
+    missingFromPlay.length > 0 ? await fetchBatchInfoAjax(missingFromPlay, 'maniax') : {};
+  const missingFromManiax = missingFromPlay.filter((id) => !maniaxStats[id]?.work_name);
+  const homeStats =
+    missingFromManiax.length > 0 ? await fetchBatchInfoAjax(missingFromManiax, 'home') : {};
+  const stillMissing = missingFromManiax.filter((id) => !homeStats[id]?.work_name);
+  const aiStats = stillMissing.length > 0 ? await fetchBatchInfoAjax(stillMissing, 'ai') : {};
+
   let added = 0;
   let updated = 0;
+  let skippedUnresolved = 0;
+  const unresolvedIds: string[] = [];
 
-  for (const id of foundIds) {
+  for (const id of allIds) {
     const existing = getWork(id);
-    const meta = await fetchWorkMetadata(id);
-    const hasUpdate =
-      Boolean(existing?.status === 'installed') &&
-      Boolean(meta.remoteUpdatedAt) &&
-      Boolean(existing?.installedVersion) &&
-      meta.remoteUpdatedAt !== existing?.installedVersion;
+    const playMeta = playMetaMap.get(id);
+    const stat = maniaxStats[id] || homeStats[id] || aiStats[id];
+    const htmlFallback = userbuyMeta.get(id);
+
+    let title = playMeta?.title || stat?.work_name?.trim() || htmlFallback?.title || '';
+    if (!title) {
+      // Never overwrite an existing real title with a bare RJ ID
+      title = existing?.title && existing.title !== id ? existing.title : id;
+    }
+
+    // Prioritize DLsite Play cover URL across the entire library
+    let coverUrl = playMeta?.coverUrl || stat?.work_image || htmlFallback?.coverUrl || '';
+    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+    if (!coverUrl) coverUrl = existing?.coverUrl || '';
+
+    // Skip & clean up unresolvable ghost/deleted RJ IDs that have no title or cover in Play, Store, or userbuy
+    const isUnresolvableGhost =
+      title === id && !coverUrl && existing?.status !== 'installed' && !playMeta;
+    if (isUnresolvableGhost && playAuth.ok) {
+      unresolvedIds.push(id);
+      skippedUnresolved += 1;
+      if (existing && existing.status === 'not_installed') {
+        deleteWorkRow(id);
+        cleanedBogus += 1;
+      }
+      continue;
+    }
+
+    const circleName = playMeta?.circleName || existing?.circleName || htmlFallback?.circleName || '';
+    const dlsiteTypeCode = playMeta?.workTypeCode || stat?.work_type || existing?.dlsiteTypeCode || '';
+    const workType = playMeta?.workTypeCode
+      ? mapDlsiteTypeToWorkType(playMeta.workTypeCode)
+      : stat?.work_type
+        ? mapDlsiteTypeToWorkType(stat.work_type)
+        : existing?.workType || 'other';
+    const siteSlug = playMeta?.siteId || stat?.site_id || (homeStats[id] ? 'home' : aiStats[id] ? 'ai' : 'maniax');
+    const productUrl =
+      existing?.productUrl || `https://www.dlsite.com/${siteSlug}/work/=/product_id/${id}.html`;
+    const downloadUrl =
+      existing?.downloadUrl || `https://www.dlsite.com/${siteSlug}/download/=/product_id/${id}.html`;
 
     upsertWork({
-      ...meta,
       workId: id,
+      title,
+      circleName,
+      coverUrl,
+      workType,
+      dlsiteTypeCode,
+      productUrl,
+      downloadUrl,
+      remoteUpdatedAt: playMeta?.remoteUpdatedAt || existing?.remoteUpdatedAt || '',
       isOwned: true,
-      hasUpdate
+      hasUpdate: existing?.hasUpdate ?? false
     });
 
     if (existing) updated += 1;
     else added += 1;
   }
 
+  if (unresolvedIds.length > 0) {
+    console.log('[syncOwnedLibrary] skipped unresolvable/deleted RJ IDs:', {
+      count: unresolvedIds.length,
+      inPlaySales: unresolvedIds.filter((id) => playSalesSet.has(id)).length,
+      ids: unresolvedIds.slice(0, 30)
+    });
+  }
+
+  const validTotal = allIds.length - skippedUnresolved;
   return {
     added,
     updated,
-    total: foundIds.size,
-    message: `同步完成：共发现 ${foundIds.size} 部已购作品（新增 ${added}，更新 ${updated}）`
+    total: validTotal,
+    message:
+      cleanedBogus > 0
+        ? `同步完成：共 ${validTotal} 部有效已购作品（新增 ${added}，更新 ${updated}，已清理 ${cleanedBogus} 条已失效/无信息的占位编号）`
+        : `同步完成：共发现 ${validTotal} 部有效已购作品（新增 ${added}，更新 ${updated}）`
   };
 }
 

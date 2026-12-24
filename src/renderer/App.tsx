@@ -3,7 +3,9 @@ import {
   ArrowLeft,
   ArrowRight,
   Bell,
+  Camera,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Coins,
@@ -16,10 +18,14 @@ import {
   HardDrive,
   Heart,
   LayoutGrid,
+  ListPlus,
   Lock,
   LogIn,
   LogOut,
+  Maximize2,
+  Minimize2,
   Minus,
+  Pause,
   Play,
   PlayCircle,
   Plus,
@@ -29,11 +35,15 @@ import {
   Search,
   Settings as SettingsIcon,
   ShoppingCart,
+  SkipBack,
+  SkipForward,
   Square,
   Star,
   Store,
   Trash2,
   User,
+  Volume2,
+  VolumeX,
   X
 } from 'lucide-react';
 import type {
@@ -44,15 +54,21 @@ import type {
   LibraryCategory,
   LibraryCollection,
   LoginStatus,
+  GameScreenshotItem,
   SaveVaultInfo,
+  StoreSite,
+  StoreWorkUpdateEntry,
+  StoreWorkItem,
   UpgradeNotification,
   UserProfile,
   WorkRecord,
   WorkType
 } from '../shared/types';
 import CollectionView from './CollectionView';
+import { useGlobalAudio } from './AudioPlayerContext';
 import LoginGate from './LoginGate';
 import MyPageView from './MyPageView';
+import { PlayMediaBrowser } from './PlayMediaBrowser';
 import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
 
 type TabKey = 'store' | 'cien' | 'downloads' | 'library' | 'wishlist' | 'cart' | 'mypage' | 'points' | 'settings';
@@ -88,8 +104,8 @@ function isSameNavEntry(a: AppNavEntry, b: AppNavEntry): boolean {
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
   voice: '语音/ASMR',
-  comic: '漫画',
-  cg: 'CG图集',
+  video: '动画',
+  comic: '漫画/CG',
   other: '其他'
 };
 
@@ -118,6 +134,54 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+const ONLINE_VIEWABLE_TYPE_CODES = new Set([
+  'SOU',
+  'MUS',
+  'MNG',
+  'ICG',
+  'SCM',
+  'WBT',
+  'VCM',
+  'NRE',
+  'PBC',
+  'MOV',
+  'AMT',
+  'IMT',
+  'ET3'
+]);
+
+function isOnlineViewableWork(work: WorkRecord): boolean {
+  if (!work.isOwned || !/^[RVB]J\d{6,8}$/i.test(work.workId)) return false;
+  if (work.workType === 'voice' || work.workType === 'video' || work.workType === 'comic' || work.workType === 'other') {
+    return true;
+  }
+  return Boolean(work.dlsiteTypeCode && ONLINE_VIEWABLE_TYPE_CODES.has(work.dlsiteTypeCode.toUpperCase()));
+}
+
+function getOnlineViewLabel(work: WorkRecord): string {
+  const code = (work.dlsiteTypeCode || '').toUpperCase();
+  if (work.workType === 'voice' || code === 'SOU' || code === 'MUS') {
+    return '在线播放';
+  }
+  if (work.workType === 'video' || code === 'MOV' || code === 'AMT') {
+    return '在线观看';
+  }
+  if (work.workType === 'comic' || code === 'MNG' || code === 'ICG' || code === 'NRE' || code === 'PBC' || code === 'SCM' || code === 'WBT' || code === 'VCM') {
+    return '在线阅读';
+  }
+  return '在线观看';
+}
+
+function getOnlineMediaCategoryLabel(work: WorkRecord): string {
+  const code = (work.dlsiteTypeCode || '').toUpperCase();
+  if (work.workType === 'voice' || code === 'SOU' || code === 'MUS') return '音声 / ASMR';
+  if (work.workType === 'video' || code === 'MOV' || code === 'AMT') return '动画 / 视频';
+  if (code === 'NRE' || code === 'PBC') return '小说 / 轻小说';
+  if (code === 'ICG') return 'CG 图集';
+  if (work.workType === 'comic' || code === 'MNG' || code === 'SCM' || code === 'WBT' || code === 'VCM') return '漫画 / CG';
+  return '多媒体作品';
+}
+
 export default function App() {
   if (window.location.hash === '#login') {
     return <LoginGate />;
@@ -126,6 +190,7 @@ export default function App() {
 }
 
 function MainApp() {
+  const globalAudio = useGlobalAudio();
   const initialHash = window.location.hash;
   const [navStack, setNavStack] = useState<{ entries: AppNavEntry[]; index: number }>(() => ({
     entries: [
@@ -168,6 +233,12 @@ function MainApp() {
   const [progressMap, setProgressMap] = useState<Record<string, DownloadProgressEvent>>({});
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>([]);
   const [vaultInfo, setVaultInfo] = useState<SaveVaultInfo | null>(null);
+  const [gameRecentUpdates, setGameRecentUpdates] = useState<StoreWorkUpdateEntry[]>([]);
+  const [gameScreenshots, setGameScreenshots] = useState<GameScreenshotItem[]>([]);
+  const [lightboxShotIdx, setLightboxShotIdx] = useState<number | null>(null);
+  const [gameManageOpen, setGameManageOpen] = useState(false);
+  const gameManageRef = useRef<HTMLDivElement | null>(null);
+  const gameUpdatesCacheRef = useRef<Map<string, StoreWorkUpdateEntry[]>>(new Map());
   const [toast, setToast] = useState<string>('');
   const [userProfile, setUserProfile] = useState<UserProfile>({
     loggedIn: false,
@@ -184,7 +255,7 @@ function MainApp() {
   // Library Steam-style view & filters
   const [libraryViewMode, setLibraryViewMode] = useState<'home' | 'detail'>('home');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTypes, setSelectedTypes] = useState<WorkType[]>(['game', 'voice', 'comic', 'cg', 'other']);
+  const [selectedTypes, setSelectedTypes] = useState<WorkType[]>(['game']);
   const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
   const typeDropdownRef = useRef<HTMLDivElement | null>(null);
   const [groupByCollections, setGroupByCollections] = useState(true);
@@ -301,6 +372,34 @@ function MainApp() {
     });
   };
 
+  const lastVolumeRef = useRef<number>(0.9);
+
+  const focusWorkInLibrary = (workId: string) => {
+    const targetId = workId || globalAudio.playingWork?.workId || '';
+    if (!targetId) return;
+    setSelectedWorkId(targetId);
+    setLibraryViewMode('detail');
+    setNavStack((prev) => {
+      const next: AppNavEntry = { tab: 'library', workId: targetId };
+      const cur = prev.entries[prev.index];
+      if (cur && isSameNavEntry(cur, next)) return prev;
+      const sliced = prev.entries.slice(0, prev.index + 1);
+      return { entries: [...sliced, next], index: sliced.length };
+    });
+    window.setTimeout(() => {
+      const el = document.querySelector('.pm-audio-studio');
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 180);
+  };
+
+  // Double-clicking the external KTV subtitle jumps straight to that work's player in Library
+  useEffect(() => {
+    const off = window.dlsiteApi.onFocusSubtitleWork((workId) => {
+      focusWorkInLibrary(workId);
+    });
+    return off;
+  }, [globalAudio.playingWork?.workId]);
+
   const setActiveTab = (tab: TabKey, workId?: string) => {
     if (tab === 'store') {
       pushNav({ tab: 'store', storeRoute: lastStoreRoute });
@@ -363,17 +462,6 @@ function MainApp() {
         window.dlsiteApi
           .fetchUpgradeNotifications()
           .then(setUpgrades)
-          .catch(() => {});
-      }
-      if (initialHash === '#main-loggedin' && login.loggedIn) {
-        showToast('正在后台同步已购库...');
-        window.dlsiteApi
-          .syncOwnedLibrary()
-          .then(async (res) => {
-            const refreshed = await window.dlsiteApi.listWorks();
-            setWorks(refreshed);
-            if (res.total > 0) showToast(res.message);
-          })
           .catch(() => {});
       }
     })();
@@ -462,18 +550,75 @@ function MainApp() {
   };
 
   const workTypeCounts = useMemo(() => {
-    const counts: Record<WorkType, number> = { game: 0, voice: 0, comic: 0, cg: 0, other: 0 };
+    const counts: Record<WorkType, number> = { game: 0, voice: 0, video: 0, comic: 0, other: 0 };
     for (const w of works) {
       counts[w.workType] = (counts[w.workType] || 0) + 1;
     }
     return counts;
   }, [works]);
 
+  const handleOpenLibraryWorkDetail = (w: WorkRecord) => {
+    const id = w.workId.toUpperCase();
+    if (/^[RVB]J\d{6,9}$/i.test(id)) {
+      const targetSite: StoreSite = w.productUrl?.includes('/home/') ? 'home' : storeSite;
+      const workItem: StoreWorkItem = {
+        workId: id,
+        title: w.title || id,
+        circleName: w.circleName || '',
+        siteId: targetSite,
+        workType: w.workType,
+        dlsiteTypeCode: w.dlsiteTypeCode || '',
+        coverUrl: w.coverUrl || '',
+        sampleImages: [],
+        productUrl:
+          w.productUrl || `https://www.dlsite.com/${targetSite}/work/=/product_id/${id}.html`,
+        price: 0,
+        officialPrice: 0,
+        discountRate: 0,
+        tags: w.tags || [],
+        summary: '',
+        remoteUpdatedAt: w.remoteUpdatedAt || '',
+        isOwned: w.isOwned
+      };
+      pushNav({ tab: 'store', storeRoute: { kind: 'work', work: workItem } });
+      return;
+    }
+    if (w.productUrl) {
+      window.dlsiteApi.openExternal(w.productUrl);
+    }
+  };
+
+  const handleOpenLibraryCircleDetail = async (w: WorkRecord) => {
+    const circleName = (w.circleName || '').trim();
+    const id = w.workId.toUpperCase();
+    if (/^[RVB]J\d{6,9}$/i.test(id)) {
+      const targetSite: StoreSite = w.productUrl?.includes('/home/') ? 'home' : storeSite;
+      showToast(`正在打开社团 ${circleName || id}...`);
+      const fetched = await window.dlsiteApi
+        .fetchSingleStoreWork(targetSite, id)
+        .catch(() => null);
+      if (fetched?.makerId) {
+        pushNav({
+          tab: 'store',
+          storeRoute: {
+            kind: 'circle',
+            makerId: fetched.makerId,
+            circleName: fetched.circleName || circleName || fetched.makerId
+          }
+        });
+        return;
+      }
+    }
+    if (circleName) {
+      pushNav({ tab: 'store', storeRoute: { kind: 'search', query: circleName } });
+    }
+  };
+
   const toggleWorkType = (t: WorkType) => {
     setSelectedTypes((prev) => {
       if (prev.includes(t)) {
         const next = prev.filter((x) => x !== t);
-        return next.length === 0 ? ['game', 'voice', 'comic', 'cg', 'other'] : next;
+        return next.length === 0 ? prev : next;
       }
       return [...prev, t];
     });
@@ -481,7 +626,7 @@ function MainApp() {
 
   const typeDropdownLabel = useMemo(() => {
     if (selectedTypes.length === 5 || selectedTypes.length === 0) return '全部作品';
-    const order: WorkType[] = ['game', 'voice', 'comic', 'cg', 'other'];
+    const order: WorkType[] = ['game', 'voice', 'video', 'comic', 'other'];
     const labels = order.filter((t) => selectedTypes.includes(t)).map((t) => WORK_TYPE_LABELS[t]);
     if (labels.length <= 2) return labels.join('、');
     return `${labels.slice(0, 2).join('、')} +${labels.length - 2}`;
@@ -742,9 +887,122 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     }
   };
 
-  const handleLaunch = async (work: WorkRecord) => {
-    const res = await window.dlsiteApi.launchWork(work.workId);
+  useEffect(() => {
+    setGameManageOpen(false);
+    setLightboxShotIdx(null);
+    if (!selectedWork || isOnlineViewableWork(selectedWork)) {
+      setGameRecentUpdates([]);
+      setGameScreenshots([]);
+      return;
+    }
+    let cancelled = false;
+    const wid = selectedWork.workId;
+
+    // 1) Load local / vault game screenshots
+    window.dlsiteApi
+      .listGameScreenshots(wid)
+      .then((res) => {
+        if (!cancelled && res.ok) setGameScreenshots(res.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) setGameScreenshots([]);
+      });
+
+    // 2) Load up to 3 recent updates from store detail (cached per workId)
+    if (/^[RVB]J\d{6,9}$/i.test(wid)) {
+      const cached = gameUpdatesCacheRef.current.get(wid);
+      if (cached) {
+        setGameRecentUpdates(cached);
+      } else {
+        setGameRecentUpdates([]);
+        const targetSite: StoreSite = selectedWork.productUrl?.includes('/home/')
+          ? 'home'
+          : effectiveR18
+            ? 'maniax'
+            : 'home';
+        window.dlsiteApi
+          .fetchStoreWorkDetail(targetSite, wid)
+          .then((detail) => {
+            const recent = Array.isArray(detail?.updates) ? detail.updates.slice(0, 3) : [];
+            gameUpdatesCacheRef.current.set(wid, recent);
+            if (!cancelled) setGameRecentUpdates(recent);
+          })
+          .catch(() => {
+            if (!cancelled) setGameRecentUpdates([]);
+          });
+      }
+    } else {
+      setGameRecentUpdates([]);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedWork?.workId, selectedWork?.installDir, effectiveR18]);
+
+  useEffect(() => {
+    if (!gameManageOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (gameManageRef.current && !gameManageRef.current.contains(e.target as Node)) {
+        setGameManageOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocClick);
+    return () => window.removeEventListener('mousedown', onDocClick);
+  }, [gameManageOpen]);
+
+  useEffect(() => {
+    if (lightboxShotIdx === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxShotIdx(null);
+      } else if (e.key === 'ArrowLeft') {
+        setLightboxShotIdx((prev) =>
+          prev === null || gameScreenshots.length === 0
+            ? null
+            : (prev - 1 + gameScreenshots.length) % gameScreenshots.length
+        );
+      } else if (e.key === 'ArrowRight') {
+        setLightboxShotIdx((prev) =>
+          prev === null || gameScreenshots.length === 0
+            ? null
+            : (prev + 1) % gameScreenshots.length
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxShotIdx, gameScreenshots.length]);
+
+  const handleLaunch = async (work: WorkRecord, forceLocaleEmulator?: boolean) => {
+    const res = await window.dlsiteApi.launchWork(
+      work.workId,
+      typeof forceLocaleEmulator === 'boolean' ? { forceLocaleEmulator } : undefined
+    );
     showToast(res.message);
+  };
+
+  const handleImportScreenshots = async (work: WorkRecord) => {
+    const res = await window.dlsiteApi.importGameScreenshots(work.workId);
+    if (res.ok) {
+      setGameScreenshots(res.items || []);
+      if (res.added > 0) {
+        showToast(`已导入 ${res.added} 张游戏截图`);
+      }
+    }
+  };
+
+  const handleDeleteScreenshot = async (work: WorkRecord, shot: GameScreenshotItem) => {
+    const res = await window.dlsiteApi.deleteGameScreenshot(work.workId, shot.filePath);
+    showToast(res.message);
+    if (res.ok) {
+      const next = gameScreenshots.filter((s) => s.id !== shot.id);
+      setGameScreenshots(next);
+      if (lightboxShotIdx !== null) {
+        if (next.length === 0) setLightboxShotIdx(null);
+        else if (lightboxShotIdx >= next.length) setLightboxShotIdx(next.length - 1);
+      }
+    }
   };
 
   const handleInstallOrUpdate = async (work: WorkRecord, localArchive = false) => {
@@ -1252,6 +1510,111 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               <span className="steam-tab-count">{works.length}</span>
             </button>
           </nav>
+
+          {globalAudio.playingWork && globalAudio.activeTrack && (
+            <div
+              className="mini-audio-bar no-drag"
+              onDoubleClick={() => focusWorkInLibrary(globalAudio.playingWork?.workId || '')}
+              title={`正在播放：${globalAudio.playingWork.title} · 双击跳转到库中作品`}
+            >
+              <div className="mini-audio-info">
+                {globalAudio.playingWork.coverUrl ? (
+                  <img
+                    className="mini-audio-cover"
+                    src={globalAudio.playingWork.coverUrl}
+                    alt=""
+                  />
+                ) : null}
+                <div className="mini-audio-meta">
+                  <div className="mini-audio-track">
+                    {globalAudio.activeTrack.name.replace(/\.[a-z0-9]{2,5}$/i, '')}
+                  </div>
+                  <div className="mini-audio-work">{globalAudio.playingWork.title}</div>
+                </div>
+              </div>
+
+              <div
+                className="mini-audio-controls"
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="mini-audio-btn"
+                  title="上一首"
+                  onClick={() => globalAudio.playAdjacentTrack(-1)}
+                >
+                  <SkipBack size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="mini-audio-btn mini-audio-play"
+                  title={globalAudio.isPlaying ? '暂停' : '继续播放'}
+                  onClick={() => globalAudio.togglePlayPause()}
+                >
+                  {globalAudio.isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="mini-audio-btn"
+                  title="下一首"
+                  onClick={() => globalAudio.playAdjacentTrack(1)}
+                >
+                  <SkipForward size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="mini-audio-btn mini-audio-stop"
+                  title="停止播放"
+                  onClick={() => globalAudio.stopAudio()}
+                >
+                  <Square size={11} />
+                </button>
+                <button
+                  type="button"
+                  className={`mini-audio-btn mini-audio-sub-btn ${globalAudio.isSubtitleOpen ? 'active' : ''}`}
+                  title={globalAudio.isSubtitleOpen ? '关闭桌面字幕' : '打开桌面字幕'}
+                  onClick={() => globalAudio.toggleDesktopSubtitle()}
+                >
+                  字
+                </button>
+              </div>
+
+              <div
+                className="mini-audio-volume"
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="mini-audio-btn mini-audio-vol-btn"
+                  title={globalAudio.audioVolume <= 0 ? '取消静音' : '静音'}
+                  onClick={() => {
+                    if (globalAudio.audioVolume > 0) {
+                      lastVolumeRef.current = globalAudio.audioVolume;
+                      globalAudio.setVolume(0);
+                    } else {
+                      globalAudio.setVolume(lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.9);
+                    }
+                  }}
+                >
+                  {globalAudio.audioVolume <= 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                </button>
+                <input
+                  type="range"
+                  className="mini-audio-slider"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={globalAudio.audioVolume}
+                  title={`音量 ${Math.round(globalAudio.audioVolume * 100)}%`}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (v > 0) lastVolumeRef.current = v;
+                    globalAudio.setVolume(v);
+                  }}
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Row 3: Steam-style subtle reload + lock + URL line (shown on Store & Ci-en) */}
@@ -1534,7 +1897,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
                     {typeDropdownOpen && (
                       <div className="lib-type-popover">
-                        {(['game', 'voice', 'comic', 'cg', 'other'] as WorkType[]).map((t) => {
+                        {(['game', 'voice', 'video', 'comic', 'other'] as WorkType[]).map((t) => {
                           const checked = selectedTypes.includes(t);
                           return (
                             <label key={t} className="lib-type-option">
@@ -2140,9 +2503,27 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           <span>{selectedWork.workId}</span>
                           {selectedWork.hasUpdate && <span className="update-pill">检测到新版本</span>}
                         </div>
-                        <h1 className="hero-title">{selectedWork.title}</h1>
+                        <h1
+                          className={`hero-title ${/^[RVB]J\d{6,9}$/i.test(selectedWork.workId) || selectedWork.productUrl ? 'hero-clickable' : ''}`}
+                          title="点击查看作品详情页"
+                          onClick={() => handleOpenLibraryWorkDetail(selectedWork)}
+                        >
+                          {selectedWork.title}
+                        </h1>
                         <div className="hero-circle">
-                          社团：{selectedWork.circleName || '未知社团'}
+                          <span>社团：</span>
+                          {selectedWork.circleName ? (
+                            <button
+                              type="button"
+                              className="hero-circle-link"
+                              title="点击查看社团详情页"
+                              onClick={() => void handleOpenLibraryCircleDetail(selectedWork)}
+                            >
+                              {selectedWork.circleName}
+                            </button>
+                          ) : (
+                            <span>未知社团</span>
+                          )}
                         </div>
                         <div className="tag-list">
                           {selectedWork.tags.slice(0, 10).map((tag) => (
@@ -2159,9 +2540,23 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   <div className="action-strip">
                     {selectedWork.status === 'installed' ? (
                       <>
-                        <button className="btn btn-play" onClick={() => handleLaunch(selectedWork)}>
+                        <button
+                          className="btn btn-play"
+                          onClick={() =>
+                            handleLaunch(selectedWork, selectedWork.workType === 'game' ? false : undefined)
+                          }
+                        >
                           <Play size={16} /> {selectedWork.workType === 'game' ? '开始游戏' : '打开目录'}
                         </button>
+                        {selectedWork.workType === 'game' && (
+                          <button
+                            className="btn btn-le-launch"
+                            onClick={() => handleLaunch(selectedWork, true)}
+                            title="使用 Locale Emulator 日区转区启动游戏"
+                          >
+                            <Globe size={15} /> 日区转区启动
+                          </button>
+                        )}
                         {selectedWork.hasUpdate && (
                           <button
                             className="btn btn-warn"
@@ -2211,10 +2606,12 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       </button>
                     )}
 
-                    <div className="stat-block">
-                      <span className="stat-label">游玩时长</span>
-                      <span className="stat-value">{formatPlayTime(selectedWork.playTimeSec)}</span>
-                    </div>
+                    {!isOnlineViewableWork(selectedWork) && (
+                      <div className="stat-block">
+                        <span className="stat-label">游玩时长</span>
+                        <span className="stat-value">{formatPlayTime(selectedWork.playTimeSec)}</span>
+                      </div>
+                    )}
 
                     <div className="stat-block">
                       <span className="stat-label">本地版本 / 官网更新</span>
@@ -2228,112 +2625,317 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           : '未知'}
                       </span>
                     </div>
+
+                    {!isOnlineViewableWork(selectedWork) && (
+                      <div className="game-manage-wrap" ref={gameManageRef}>
+                        <button
+                          type="button"
+                          className={`btn btn-secondary game-manage-trigger ${gameManageOpen ? 'active' : ''}`}
+                          onClick={() => setGameManageOpen((v) => !v)}
+                          title="启动程序、本地目录与存档仓库"
+                        >
+                          <SettingsIcon size={14} /> 管理
+                        </button>
+
+                        {gameManageOpen && (
+                          <div className="game-manage-popover">
+                            <div className="game-manage-section">
+                              <div className="game-manage-heading">
+                                <Gamepad2 size={14} /> 本地文件与启动项
+                              </div>
+                              <div className="game-manage-kv">
+                                <span>安装目录</span>
+                                <strong title={selectedWork.installDir || '未安装'}>
+                                  {selectedWork.installDir || '未安装'}
+                                </strong>
+                              </div>
+                              <div className="game-manage-kv">
+                                <span>启动程序</span>
+                                <strong title={selectedWork.exePath || '未指定'}>
+                                  {selectedWork.exePath || '未指定'}
+                                </strong>
+                              </div>
+                              <div className="game-manage-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => {
+                                    setGameManageOpen(false);
+                                    void handlePickExe(selectedWork);
+                                  }}
+                                >
+                                  指定启动程序 (.exe)
+                                </button>
+                                {selectedWork.installDir && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => window.dlsiteApi.openPath(selectedWork.installDir)}
+                                  >
+                                    <FolderOpen size={13} /> 打开游戏目录
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="game-manage-section">
+                              <div className="game-manage-heading">
+                                <Save size={14} /> 独立存档仓库
+                              </div>
+                              <div className="game-manage-kv">
+                                <span>识别引擎</span>
+                                <strong>{ENGINE_LABELS[vaultInfo?.detectedEngine || selectedWork.saveEngine]}</strong>
+                              </div>
+                              <div className="game-manage-kv">
+                                <span>仓库状态</span>
+                                <strong>
+                                  {vaultInfo?.hasVaultFiles
+                                    ? `${vaultInfo.fileCount} 个文件 (${formatBytes(vaultInfo.totalBytes)})`
+                                    : '暂无备份'}
+                                </strong>
+                              </div>
+                              <div className="game-manage-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={async () => {
+                                    const res = await window.dlsiteApi.syncSavesToVault(selectedWork.workId);
+                                    const info = await window.dlsiteApi.getSaveVaultInfo(selectedWork.workId);
+                                    setVaultInfo(info);
+                                    showToast(res.message);
+                                  }}
+                                >
+                                  立即备份
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={async () => {
+                                    const res = await window.dlsiteApi.restoreSavesFromVault(selectedWork.workId);
+                                    showToast(res.message);
+                                  }}
+                                >
+                                  恢复存档
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => {
+                                    setGameManageOpen(false);
+                                    void handlePickSaveFolder(selectedWork);
+                                  }}
+                                >
+                                  绑定存档目录
+                                </button>
+                                {vaultInfo?.vaultPath && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => window.dlsiteApi.openPath(vaultInfo.vaultPath)}
+                                  >
+                                    <FolderOpen size={13} /> 打开仓库
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  {/* Detail Cards */}
-                  <div className="detail-body">
-                    <div className="card">
-                      <h3 className="card-title">
-                        <Gamepad2 size={16} /> 启动与日区转区设置
-                      </h3>
-                      <label className="toggle-label">
-                        <input
-                          type="checkbox"
-                          checked={selectedWork.useLocaleEmulator}
-                          onChange={(e) => handleToggleLE(selectedWork, e.target.checked)}
-                        />
-                        <span>启用 Locale Emulator 日区转区启动</span>
-                      </label>
-                      <div className="kv-row">
-                        <span className="kv-label">安装目录</span>
-                        <span className="kv-val">{selectedWork.installDir || '未安装'}</span>
-                      </div>
-                      <div className="kv-row">
-                        <span className="kv-label">启动程序</span>
-                        <span className="kv-val">{selectedWork.exePath || '未指定'}</span>
-                      </div>
-                      <div className="card-actions">
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => handlePickExe(selectedWork)}
-                        >
-                          指定启动程序 (.exe)
-                        </button>
-                        {selectedWork.installDir && (
+                  {/* Detail Body: Native Media Explorer & Player for Media vs Updates + Screenshots Hub for Games */}
+                  {isOnlineViewableWork(selectedWork) ? (
+                    <div className="detail-body detail-body-media">
+                      <PlayMediaBrowser
+                        work={selectedWork}
+                        onSelectWork={(wid) => {
+                          setSelectedWorkId(wid);
+                          setLibraryViewMode('detail');
+                        }}
+                      />
+
+                      {selectedWork.installDir && (
+                        <div className="card play-local-strip">
+                          <div className="kv-row" style={{ marginBottom: 0 }}>
+                            <span className="kv-label">本地已下载目录</span>
+                            <span className="kv-val">{selectedWork.installDir}</span>
+                          </div>
                           <button
                             className="btn btn-secondary btn-sm"
                             onClick={() => window.dlsiteApi.openPath(selectedWork.installDir)}
                           >
-                            <FolderOpen size={13} /> 打开游戏目录
+                            <FolderOpen size={13} /> 打开本地目录
                           </button>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
+                  ) : (
+                    <div className="detail-body detail-body-game">
+                      {gameRecentUpdates.length > 0 && (
+                        <section className="game-hub-card game-updates-card">
+                          <div className="game-hub-header">
+                            <h3 className="game-hub-title">
+                              <span className="game-hub-accent" />
+                              <Clock size={15} /> 近期更新
+                            </h3>
+                            <button
+                              type="button"
+                              className="game-hub-link-btn"
+                              onClick={() => handleOpenLibraryWorkDetail(selectedWork)}
+                            >
+                              查看完整详情 <ChevronRight size={13} />
+                            </button>
+                          </div>
+                          <div className="game-update-list">
+                            {gameRecentUpdates.slice(0, 3).map((upd, idx) => (
+                              <div key={`${upd.date}-${idx}`} className="game-update-row">
+                                <span className="game-update-date">{upd.date}</span>
+                                <span className="game-update-note">
+                                  {upd.note || '作品文件更新'}
+                                  {upd.fileName ? ` · ${upd.fileName}` : ''}
+                                </span>
+                                {upd.fileSize && <span className="game-update-size">{upd.fileSize}</span>}
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      )}
 
-                    <div className="card">
-                      <h3 className="card-title">
-                        <Save size={16} /> 统一独立存档仓库
-                      </h3>
-                      <div className="kv-row">
-                        <span className="kv-label">识别引擎</span>
-                        <span className="kv-val">
-                          {ENGINE_LABELS[vaultInfo?.detectedEngine || selectedWork.saveEngine]}
-                        </span>
-                      </div>
-                      <div className="kv-row">
-                        <span className="kv-label">游戏存档路径</span>
-                        <span className="kv-val">{vaultInfo?.gameSavePath || '未绑定'}</span>
-                      </div>
-                      <div className="kv-row">
-                        <span className="kv-label">独立仓库状态</span>
-                        <span className="kv-val">
-                          {vaultInfo?.hasVaultFiles
-                            ? `${vaultInfo.fileCount} 个文件 (${formatBytes(vaultInfo.totalBytes)})`
-                            : '暂无备份（卸载游戏不会自动删除此处存档）'}
-                        </span>
-                      </div>
-                      <div className="kv-row">
-                        <span className="kv-label">仓库位置</span>
-                        <span className="kv-val">{vaultInfo?.vaultPath || '-'}</span>
-                      </div>
-                      <div className="card-actions">
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={async () => {
-                            const res = await window.dlsiteApi.syncSavesToVault(selectedWork.workId);
-                            const info = await window.dlsiteApi.getSaveVaultInfo(selectedWork.workId);
-                            setVaultInfo(info);
-                            showToast(res.message);
-                          }}
-                        >
-                          立即备份到仓库
-                        </button>
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={async () => {
-                            const res = await window.dlsiteApi.restoreSavesFromVault(selectedWork.workId);
-                            showToast(res.message);
-                          }}
-                        >
-                          从仓库恢复到游戏
-                        </button>
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => handlePickSaveFolder(selectedWork)}
-                        >
-                          手动绑定存档目录
-                        </button>
-                        {vaultInfo?.vaultPath && (
-                          <button
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => window.dlsiteApi.openPath(vaultInfo.vaultPath)}
-                          >
-                            <FolderOpen size={13} /> 打开仓库
-                          </button>
+                      <section className="game-hub-card game-shots-card">
+                        <div className="game-hub-header">
+                          <h3 className="game-hub-title">
+                            <span className="game-hub-accent" />
+                            <Camera size={15} /> 游戏截图
+                            {gameScreenshots.length > 0 && (
+                              <span className="game-shots-count">{gameScreenshots.length}</span>
+                            )}
+                          </h3>
+                          <div className="game-shots-actions">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void handleImportScreenshots(selectedWork)}
+                            >
+                              <Plus size={13} /> 添加截图
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void window.dlsiteApi.openGameScreenshotsDir(selectedWork.workId)}
+                            >
+                              <FolderOpen size={13} /> 打开截图目录
+                            </button>
+                          </div>
+                        </div>
+
+                        {gameScreenshots.length === 0 ? (
+                          <div className="game-shots-empty">
+                            <Camera size={28} className="game-shots-empty-icon" />
+                            <div className="game-shots-empty-title">还没有游戏截图</div>
+                            <div className="game-shots-empty-sub">
+                              点击上方「添加截图」导入，或直接把截图放进该游戏的截图目录（也会自动读取游戏目录内的 screenshots 文件夹）
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="game-shots-grid">
+                            {gameScreenshots.map((shot, idx) => (
+                              <div
+                                key={shot.id}
+                                className="game-shot-item"
+                                onClick={() => setLightboxShotIdx(idx)}
+                                title={shot.name}
+                              >
+                                <img
+                                  className="game-shot-img"
+                                  src={shot.url}
+                                  alt={shot.name}
+                                  loading="lazy"
+                                />
+                                <div className="game-shot-overlay">
+                                  <span className="game-shot-date">
+                                    {new Date(shot.mtimeMs).toLocaleDateString('zh-CN')}
+                                  </span>
+                                  {shot.source === 'vault' && (
+                                    <button
+                                      type="button"
+                                      className="game-shot-del"
+                                      title="删除截图"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleDeleteScreenshot(selectedWork, shot);
+                                      }}
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
                         )}
-                      </div>
+                      </section>
+
+                      {lightboxShotIdx !== null && gameScreenshots[lightboxShotIdx] && (
+                        <div
+                          className="game-shot-lightbox"
+                          onClick={() => setLightboxShotIdx(null)}
+                        >
+                          <div
+                            className="game-shot-lightbox-inner"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="game-shot-lb-close"
+                              onClick={() => setLightboxShotIdx(null)}
+                              title="关闭预览 (ESC)"
+                            >
+                              <X size={18} />
+                            </button>
+                            {gameScreenshots.length > 1 && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="game-shot-lb-nav prev"
+                                  onClick={() =>
+                                    setLightboxShotIdx(
+                                      (lightboxShotIdx - 1 + gameScreenshots.length) % gameScreenshots.length
+                                    )
+                                  }
+                                  title="上一张"
+                                >
+                                  <ChevronLeft size={22} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="game-shot-lb-nav next"
+                                  onClick={() =>
+                                    setLightboxShotIdx((lightboxShotIdx + 1) % gameScreenshots.length)
+                                  }
+                                  title="下一张"
+                                >
+                                  <ChevronRight size={22} />
+                                </button>
+                              </>
+                            )}
+                            <img
+                              className="game-shot-lb-img"
+                              src={gameScreenshots[lightboxShotIdx].url}
+                              alt={gameScreenshots[lightboxShotIdx].name}
+                            />
+                            <div className="game-shot-lb-caption">
+                              <span>{gameScreenshots[lightboxShotIdx].name}</span>
+                              <span>
+                                {lightboxShotIdx + 1} / {gameScreenshots.length} ·{' '}
+                                {new Date(gameScreenshots[lightboxShotIdx].mtimeMs).toLocaleString('zh-CN')}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
+                  )}
                 </>
               )}
             </div>
@@ -2642,9 +3244,9 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                 onChange={(e) => setImportWorkType(e.target.value as WorkType)}
               >
                 <option value="game">游戏</option>
-                <option value="voice">音声</option>
-                <option value="comic">漫画</option>
-                <option value="cg">CG·插画</option>
+                <option value="voice">语音/ASMR</option>
+                <option value="video">动画</option>
+                <option value="comic">漫画/CG</option>
                 <option value="other">其他</option>
               </select>
             </div>
@@ -2722,6 +3324,46 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             <ExternalLink size={14} />
             <span>在桌面创建快捷方式</span>
           </button>
+
+          {isOnlineViewableWork(ctxMenu.work) && (
+            <button
+              type="button"
+              className="lib-ctx-item"
+              onClick={() => {
+                const targetWork = ctxMenu.work;
+                setCtxMenu(null);
+                setSelectedWorkId(targetWork.workId);
+                setLibraryViewMode('detail');
+              }}
+            >
+              <PlayCircle size={14} />
+              <span>应用内{getOnlineViewLabel(ctxMenu.work)}</span>
+            </button>
+          )}
+
+          {(ctxMenu.work.workType === 'voice' || (ctxMenu.work.dlsiteTypeCode || '').toUpperCase() === 'SOU') && (() => {
+            const inQueue = globalAudio.workQueue.some((w) => w.workId === ctxMenu.work.workId);
+            return (
+              <button
+                type="button"
+                className="lib-ctx-item"
+                onClick={() => {
+                  const targetWork = ctxMenu.work;
+                  setCtxMenu(null);
+                  if (inQueue) {
+                    globalAudio.removeQueuedWork(targetWork.workId);
+                    showToast(`已从播放队列移除：${targetWork.title}`);
+                  } else {
+                    globalAudio.enqueueWork(targetWork);
+                    showToast(`已添加到播放队列：${targetWork.title}`);
+                  }
+                }}
+              >
+                <ListPlus size={14} />
+                <span>{inQueue ? '从播放队列移除' : '添加到播放队列'}</span>
+              </button>
+            );
+          })()}
 
           {(ctxMenu.work.isOwned || Boolean(ctxMenu.work.downloadUrl)) && (
             <button

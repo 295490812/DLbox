@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import type { DlsiteClientApi } from '../shared/types';
 
 declare global {

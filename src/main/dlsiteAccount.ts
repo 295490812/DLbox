@@ -12,7 +12,12 @@ import type {
 } from '../shared/types';
 import { getWork } from './db';
 import { getLoginStatus } from './dlsite';
-import { ensureAdultCookie, extractProductIdsFromHtml, hydrateWorkIds } from './store';
+import {
+  ensureAdultCookie,
+  extractProductIdsFromHtml,
+  fetchBatchInfoAjax,
+  hydrateWorkIds
+} from './store';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -814,11 +819,15 @@ function parseCouponConditions(
     if (/work_type_category[^/]*\/game/i.test(url)) types.add('game');
     if (/work_type_category[^/]*\/audio/i.test(url)) types.add('voice');
     if (/work_type_category[^/]*\/manga/i.test(url)) types.add('comic');
-    if (/work_type_category[^/]*\/illust/i.test(url)) types.add('cg');
+    if (/work_type_category[^/]*\/illust/i.test(url)) types.add('comic');
+    if (/work_type_category[^/]*\/movie/i.test(url)) types.add('video');
   }
   if (types.size === 0) {
     if (/(?:仅限|限定|対象).*(?:音声|ASMR|ボイス)/i.test(combined) || /ASMR.*(?:券|クーポン)|音声.*(?:券|クーポン)/i.test(title)) {
       types.add('voice');
+    }
+    if (/(?:仅限|限定|対象).*(?:动画|動画|アニメ)/i.test(combined) || /動画.*(?:券|クーポン)/i.test(title)) {
+      types.add('video');
     }
     if (/(?:仅限|限定|対象).*(?:漫画|マンガ|コミック)/i.test(combined) || /漫画.*(?:券|クーポン)|コミック.*(?:券|クーポン)/i.test(title)) {
       types.add('comic');
@@ -827,7 +836,7 @@ function parseCouponConditions(
       types.add('game');
     }
     if (/(?:仅限|限定|対象).*(?:CG|插画|イラスト)/i.test(combined) || /CG.*(?:券|クーポン)/i.test(title)) {
-      types.add('cg');
+      types.add('comic');
     }
   }
   if (types.size > 0) out.workTypes = [...types];
@@ -1082,12 +1091,28 @@ export async function fetchOwnedCoupons(): Promise<OwnedCoupon[]> {
 
 interface WishlistHtmlEntry {
   workId: string;
+  siteId: StoreSite;
   title?: string;
   circleName?: string;
+  makerId?: string;
   coverUrl?: string;
   productUrl?: string;
+  price?: number;
+  officialPrice?: number;
+  discountRate?: number;
   releaseNote?: string;
   isBought: boolean;
+}
+
+function mapWishlistWorkType(code?: string): WorkType {
+  const c = (code || '').toUpperCase();
+  if (c === 'SOU' || c === 'MUS') return 'voice';
+  if (c === 'MOV') return 'video';
+  if (c === 'MNG' || c === 'SCM' || c === 'WBT' || c === 'KSV' || c === 'NRE' || c === 'ICG') return 'comic';
+  if (['RPG', 'ACN', 'SLN', 'ADV', 'STG', 'PZL', 'QIZ', 'TBL', 'DNV', 'TYP', 'RPY'].includes(c)) {
+    return 'game';
+  }
+  return 'other';
 }
 
 function buildAnnounceCoverUrl(workId: string): string {
@@ -1141,9 +1166,21 @@ function parseWishlistEntriesFromHtml(html: string, site: StoreSite): WishlistHt
       block.match(/class="[^"]*work_name[^"]*"[^>]*title="([^"]{2,180})"/i) ||
       block.match(/title="([^"]{2,180})"[^>]*>[\s\S]*?product_id\/[RVB]J/i);
     const circleMatch = block.match(/class="[^"]*maker_name[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i);
+    const makerIdMatch = block.match(/maker_id\/([RVB]G\d{4,7})/i);
     const imgMatch =
       block.match(/(?:data-src|src)="((?:https?:)?\/\/img\.dlsite\.jp\/(?:modpub|resize)\/images2\/[^"]+)"/i);
     const releaseMatch = block.match(/(\d{4}年\d{1,2}月(?:上旬|中旬|下旬|\d{1,2}日)?\s*(?:发售预定|発売予定))/);
+    const priceMatch =
+      block.match(/class="[^"]*work_price[^"]*"[^>]*>[\s\S]{0,120}?([\d,]+)\s*(?:円|日元)/i) ||
+      block.match(/class="[^"]*work_price[^"]*"[^>]*>[\s\S]{0,80}?[¥￥]\s*([\d,]+)/i);
+    const oldPriceMatch =
+      block.match(/class="[^"]*work_price_base[^"]*"[^>]*>[\s\S]{0,120}?([\d,]+)/i) ||
+      block.match(/<del[^>]*>[\s\S]{0,60}?([\d,]+)/i);
+    const discountMatch = block.match(/(\d{1,2})\s*%\s*OFF/i);
+
+    const parsedPrice = priceMatch?.[1] ? Number(priceMatch[1].replace(/,/g, '')) : undefined;
+    const parsedOldPrice = oldPriceMatch?.[1] ? Number(oldPriceMatch[1].replace(/,/g, '')) : undefined;
+    const parsedDiscount = discountMatch?.[1] ? Number(discountMatch[1]) : undefined;
 
     let coverUrl = imgMatch?.[1] || '';
     if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
@@ -1153,12 +1190,17 @@ function parseWishlistEntriesFromHtml(html: string, site: StoreSite): WishlistHt
 
     entries.push({
       workId: cur.workId,
+      siteId: site,
       title: titleMatch?.[1] ? normalizeCouponText(titleMatch[1].replace(/<[^>]+>/g, ' ')) : undefined,
       circleName: circleMatch?.[1] ? normalizeCouponText(circleMatch[1].replace(/<[^>]+>/g, ' ')) : undefined,
+      makerId: makerIdMatch?.[1]?.toUpperCase(),
       coverUrl: coverUrl || undefined,
       productUrl: isAnnounce
         ? `https://www.dlsite.com/${site}/announce/=/product_id/${cur.workId}.html`
         : `https://www.dlsite.com/${site}/work/=/product_id/${cur.workId}.html`,
+      price: parsedPrice,
+      officialPrice: parsedOldPrice,
+      discountRate: parsedDiscount,
       releaseNote: releaseMatch?.[1] || (isAnnounce ? '发售预定' : undefined),
       isBought
     });
@@ -1192,8 +1234,8 @@ async function fetchAllWishlistEntriesForSite(
   const allEntries: WishlistHtmlEntry[] = [...firstEntries];
   const seen = new Set(firstEntries.map((e) => e.workId));
 
-  // Fetch remaining pages in parallel batches of 5
-  const batchSize = 5;
+  // Fetch remaining pages in gentle batches of 2 to avoid DLsite HTTP 429 rate-limiting
+  const batchSize = 2;
   for (let start = 2; start <= totalPages; start += batchSize) {
     const pages: number[] = [];
     for (let p = start; p < start + batchSize && p <= totalPages; p++) {
@@ -1257,46 +1299,69 @@ export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
     return true;
   });
 
-  const hydrated = await hydrateWorkIds(unpurchasedIds, 'maniax', 16);
-  const hydratedMap = new Map<string, StoreWorkItem>();
-  for (const item of hydrated) {
-    if (!item.isOwned) {
-      hydratedMap.set(item.workId.toUpperCase(), item);
-    }
-  }
+  // Use batch info/ajax (50 works per request, max 2 concurrent) instead of per-work product.json
+  // so large wishlists (500+ works) only make ~10 requests instead of 500-2000 and never trigger HTTP 429.
+  const statsMap = await fetchBatchInfoAjax(unpurchasedIds, 'maniax');
 
   const finalItems: StoreWorkItem[] = [];
   for (const id of unpurchasedIds) {
     const entry = entryMap.get(id);
-    const full = hydratedMap.get(id);
-    if (full) {
-      if (!full.price && entry?.releaseNote && !full.releaseNote) {
-        finalItems.push({ ...full, releaseNote: entry.releaseNote });
-      } else {
-        finalItems.push(full);
-      }
-    } else if (entry && (entry.title || entry.releaseNote)) {
-      // Preserve unreleased preorder/announce works that product.json doesn't return yet
-      finalItems.push({
-        workId: id,
-        title: entry.title || id,
-        circleName: entry.circleName || '',
-        siteId: 'maniax',
-        workType: 'other',
-        dlsiteTypeCode: '',
-        coverUrl: entry.coverUrl || '',
-        sampleImages: [],
-        productUrl: entry.productUrl || `https://www.dlsite.com/maniax/announce/=/product_id/${id}.html`,
-        price: 0,
-        officialPrice: 0,
-        discountRate: 0,
-        tags: [],
-        summary: '',
-        remoteUpdatedAt: '',
-        isOwned: false,
-        releaseNote: entry.releaseNote || '发售预定'
-      });
-    }
+    const stat = statsMap[id];
+    const siteId: StoreSite =
+      stat?.site_id === 'home' || entry?.siteId === 'home' ? 'home' : 'maniax';
+
+    let coverUrl = stat?.work_image || entry?.coverUrl || '';
+    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+
+    const price =
+      typeof stat?.price === 'number' && stat.price >= 0 ? stat.price : entry?.price || 0;
+    const officialPrice =
+      typeof stat?.official_price === 'number' && stat.official_price > 0
+        ? stat.official_price
+        : entry?.officialPrice || price;
+    const priceCny = Number(stat?.locale_price?.zh_CN || 0) || undefined;
+    const officialPriceCny = Number(stat?.locale_official_price?.zh_CN || 0) || undefined;
+    const discountRate =
+      typeof stat?.discount_rate === 'number' && stat.discount_rate > 0
+        ? stat.discount_rate
+        : entry?.discountRate ||
+          (officialPrice > price && officialPrice > 0
+            ? Math.round(((officialPrice - price) / officialPrice) * 100)
+            : 0);
+    const isTranslated = Boolean(
+      stat?.translation_info?.is_child ||
+        stat?.translation_info?.original_workno ||
+        (stat?.translation_info?.lang && stat.translation_info.lang.toUpperCase() !== 'JPN')
+    );
+
+    finalItems.push({
+      workId: id,
+      title: stat?.work_name || entry?.title || id,
+      circleName: entry?.circleName || '',
+      makerId: stat?.maker_id || entry?.makerId,
+      siteId,
+      workType: mapWishlistWorkType(stat?.work_type),
+      dlsiteTypeCode: stat?.work_type || '',
+      coverUrl,
+      sampleImages: [],
+      productUrl:
+        entry?.productUrl || `https://www.dlsite.com/${siteId}/work/=/product_id/${id}.html`,
+      price,
+      officialPrice,
+      priceCny,
+      officialPriceCny,
+      discountRate,
+      dlCount: typeof stat?.dl_count === 'number' ? stat.dl_count : undefined,
+      rateAverage: typeof stat?.rate_average_2dp === 'number' ? stat.rate_average_2dp : undefined,
+      rateCount: typeof stat?.rate_count === 'number' ? stat.rate_count : undefined,
+      reviewCount: typeof stat?.review_count === 'number' ? stat.review_count : undefined,
+      tags: [],
+      summary: '',
+      remoteUpdatedAt: '',
+      isOwned: false,
+      isTranslated,
+      releaseNote: !price && entry?.releaseNote ? entry.releaseNote : undefined
+    });
   }
 
   return {
