@@ -1,12 +1,19 @@
 import { session } from 'electron';
 import type {
   AppLocale,
+  StoreCircleProfile,
   StoreFeedMode,
   StoreFloor,
   StoreHomeData,
   StoreSearchFilters,
   StoreSite,
-  StoreWorkItem
+  StoreSortOrder,
+  StoreWorkContentSection,
+  StoreWorkDetail,
+  StoreWorkItem,
+  StoreWorkReview,
+  StoreWorkSpecRow,
+  StoreWorkUpdateEntry
 } from '../shared/types';
 import { getSettings, getWork } from './db';
 import { mapDlsiteTypeToWorkType } from './dlsite';
@@ -25,7 +32,11 @@ export function getAcceptLanguageHeader(locale?: AppLocale): string {
 interface ProductJsonItem {
   workno?: string;
   work_name?: string;
+  maker_id?: string;
   maker_name?: string;
+  site_id?: string;
+  bulkbuy_key?: string | null;
+  bulkbuy_title?: string | null;
   work_type?: string;
   image_main?: { url?: string };
   image_samples?: { url?: string }[];
@@ -37,6 +48,11 @@ interface ProductJsonItem {
   intro_s?: string;
   update_date?: string;
   regist_date?: string;
+  translation_info?: {
+    is_child?: boolean;
+    original_workno?: string | null;
+    lang?: string | null;
+  };
 }
 
 interface InfoAjaxEntry {
@@ -131,18 +147,36 @@ function buildFeedUrl(
     segs.push(`keyword/${encodeURIComponent(query.trim())}`);
   }
 
-  // Category filter from mode, scope, or floor
-  let cat = mapScopeToCategory(filters?.scope);
-  if (!cat) {
-    if (mode === 'game' || floor === 'netgame') cat = 'game';
-    else if (mode === 'video') cat = 'movie';
-    else if (mode === 'voice' || floor === 'voice') cat = 'audio';
-    else if (mode === 'comic') cat = 'manga';
-    else if (mode === 'cg') cat = 'illust';
-    else if (floor === 'tool') cat = 'etc';
-  }
-  if (cat) {
-    segs.push(`work_type_category%5B0%5D/${cat}`);
+  // Category or specific work_type filter from mode, scope, or floor
+  const WORK_TYPE_MODES: Partial<Record<StoreFeedMode, string>> = {
+    adv: 'ADV',
+    rpg: 'RPG',
+    sln: 'SLN',
+    act: 'ACN',
+    other_game: 'ETC',
+    music: 'MUS',
+    material: 'IMT',
+    software: 'TOL'
+  };
+
+  const specificWorkType = WORK_TYPE_MODES[mode];
+  if (specificWorkType) {
+    segs.push(`work_type%5B0%5D/${specificWorkType}`);
+  } else if (mode === 'indie') {
+    segs.push('work_type_category%5B0%5D/game');
+  } else {
+    let cat = mapScopeToCategory(filters?.scope);
+    if (!cat) {
+      if (mode === 'game' || floor === 'netgame') cat = 'game';
+      else if (mode === 'video') cat = 'movie';
+      else if (mode === 'voice' || floor === 'voice') cat = 'audio';
+      else if (mode === 'comic') cat = 'manga';
+      else if (mode === 'cg') cat = 'illust';
+      else if (floor === 'tool') cat = 'etc';
+    }
+    if (cat) {
+      segs.push(`work_type_category%5B0%5D/${cat}`);
+    }
   }
 
   if (mode === 'sale' || filters?.isSale) {
@@ -248,10 +282,21 @@ export async function fetchSingleProduct(
           ? Math.round(((officialPrice - price) / officialPrice) * 100)
           : 0;
 
+      const isTranslated = Boolean(
+        p.translation_info?.is_child ||
+          p.translation_info?.original_workno ||
+          (p.translation_info?.lang && p.translation_info.lang.toUpperCase() !== 'JPN')
+      );
+
       const item: StoreWorkItem = {
         workId: id,
         title: p.work_name,
         circleName: p.maker_name || '',
+        makerId: p.maker_id || undefined,
+        siteId: p.site_id || s,
+        bulkbuyKey: typeof p.bulkbuy_key === 'string' && p.bulkbuy_key ? p.bulkbuy_key : undefined,
+        bulkbuyTitle:
+          typeof p.bulkbuy_title === 'string' && p.bulkbuy_title ? p.bulkbuy_title : undefined,
         workType: mapDlsiteTypeToWorkType(p.work_type || ''),
         dlsiteTypeCode: p.work_type || '',
         coverUrl,
@@ -267,7 +312,8 @@ export async function fetchSingleProduct(
           : [],
         summary: (p.intro_s || '').replace(/<[^>]+>/g, '').trim(),
         remoteUpdatedAt: p.update_date || p.regist_date || '',
-        isOwned
+        isOwned,
+        isTranslated
       };
 
       workCache.set(cacheKey, { item, fetchedAt: Date.now() });
@@ -285,21 +331,34 @@ async function fetchBatchInfoAjax(
   slug: string
 ): Promise<Record<string, InfoAjaxEntry>> {
   if (workIds.length === 0) return {};
-  try {
-    const url = `https://www.dlsite.com/${slug}/product/info/ajax?product_id=${workIds.join(',')}`;
-    const res = await session.defaultSession.fetch(url, {
-      credentials: 'include',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': getAcceptLanguageHeader()
-      }
-    });
-    if (!res.ok) return {};
-    const json = (await res.json()) as Record<string, InfoAjaxEntry>;
-    return json && typeof json === 'object' ? json : {};
-  } catch {
-    return {};
+  const merged: Record<string, InfoAjaxEntry> = {};
+  const chunkSize = 50;
+  const chunks: string[][] = [];
+  for (let i = 0; i < workIds.length; i += chunkSize) {
+    chunks.push(workIds.slice(i, i + chunkSize));
   }
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const url = `https://www.dlsite.com/${slug}/product/info/ajax?product_id=${chunk.join(',')}`;
+        const res = await session.defaultSession.fetch(url, {
+          credentials: 'include',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            'Accept-Language': getAcceptLanguageHeader()
+          }
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as Record<string, InfoAjaxEntry>;
+        if (json && typeof json === 'object') {
+          Object.assign(merged, json);
+        }
+      } catch {
+        // Ignore single chunk error
+      }
+    })
+  );
+  return merged;
 }
 
 export async function hydrateWorkIds(
@@ -421,4 +480,502 @@ export async function fetchStoreHome(
     fetchStoreFeed(site, 'sale', undefined, baseFilters, 12).catch(() => [])
   ]);
   return { ranking, newest, sale };
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function htmlToPlainText(fragment: string): string {
+  const withBreaks = fragment
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return decodeHtmlEntities(withBreaks)
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function normalizeUrl(raw?: string): string {
+  if (!raw) return '';
+  if (raw.startsWith('//')) return `https:${raw}`;
+  return raw;
+}
+
+function mapAppLocaleToCookie(locale?: AppLocale): string {
+  switch (locale) {
+    case 'zh-tw':
+      return 'zh_TW';
+    case 'ja-jp':
+      return 'ja_JP';
+    case 'en-us':
+      return 'en_US';
+    default:
+      return 'zh_CN';
+  }
+}
+
+function parseDetailSectionsFromHtml(html: string): StoreWorkContentSection[] {
+  const sections: StoreWorkContentSection[] = [];
+  const sectionRegex = /<section[^>]*class="[^"]*c-productContent[^"]*"[^>]*>([\s\S]*?)<\/section>/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = sectionRegex.exec(html)) !== null) {
+    const block = m[1];
+    const headingMatch = block.match(/<h3[^>]*class="[^"]*headline__title[^"]*"[^>]*>([\s\S]*?)<\/h3>/i);
+    const heading = headingMatch ? htmlToPlainText(headingMatch[1]) : undefined;
+
+    const images: string[] = [];
+    const seenImgs = new Set<string>();
+    const imgRegex = /<img[^>]+src="([^"]+)"[^>]*>/gi;
+    let im: RegExpExecArray | null;
+    while ((im = imgRegex.exec(block)) !== null) {
+      const src = normalizeUrl(im[1]);
+      if (src && !seenImgs.has(src)) {
+        seenImgs.add(src);
+        images.push(src);
+      }
+    }
+
+    const textParts: string[] = [];
+    const textRegex = /<div[^>]*class="[^"]*c-productContent__text[^"]*"[^>]*>([\s\S]*?)<\/div>/gi;
+    let tm: RegExpExecArray | null;
+    while ((tm = textRegex.exec(block)) !== null) {
+      const cleaned = htmlToPlainText(tm[1]);
+      if (cleaned) textParts.push(cleaned);
+    }
+
+    const text = textParts.join('\n\n');
+    if (heading || images.length > 0 || text) {
+      sections.push({ heading, images, text });
+    }
+  }
+
+  return sections;
+}
+
+function parseSpecsFromHtml(html: string): StoreWorkSpecRow[] {
+  const specs: StoreWorkSpecRow[] = [];
+  const seenLabels = new Set<string>();
+  const dtDdRegex =
+    /<dt[^>]*class="[^"]*c-productInfo__key[^"]*"[^>]*>([\s\S]*?)<\/dt>\s*<dd[^>]*class="[^"]*c-productInfo__value[^"]*"[^>]*>([\s\S]*?)<\/dd>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = dtDdRegex.exec(html)) !== null) {
+    const label = htmlToPlainText(m[1]).replace(/\s+/g, ' ').trim();
+    const rawDd = m[2];
+    const value = htmlToPlainText(rawDd).replace(/\s+/g, ' ').trim();
+    if (!label || !value || seenLabels.has(label)) continue;
+    seenLabels.add(label);
+
+    const isCircleRow = /社团|サークル|Circle|Maker|品牌|ブランド/i.test(label);
+    const isSearchableRow =
+      /声优|声優|Voice|插画|イラスト|Illust|剧本|シナリオ|Scenario|音乐|音楽|Music|作者|作家|系列|シリーズ|Series|分类|ジャンル|Genre/i.test(
+        label
+      );
+
+    let items: string[] | undefined;
+    if (isSearchableRow) {
+      const linkTexts = [...rawDd.matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)]
+        .map((am) => htmlToPlainText(am[1]).replace(/\s+/g, ' ').trim())
+        .filter((t) => t && t.length <= 40);
+      if (linkTexts.length > 0) {
+        items = [...new Set(linkTexts)];
+      } else {
+        items = value
+          .split(/[\s/／、,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+    }
+
+    specs.push({
+      label,
+      value,
+      linkType: isCircleRow ? 'circle' : isSearchableRow ? 'search' : undefined,
+      items
+    });
+  }
+  return specs;
+}
+
+function formatFileSize(bytes?: number | string): string | undefined {
+  const n = typeof bytes === 'string' ? Number(bytes) : bytes;
+  if (!n || Number.isNaN(n) || n <= 0) return undefined;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.round(n / 1024)} KB`;
+}
+
+export async function fetchStoreWorkDetail(
+  site: StoreSite,
+  workId: string
+): Promise<StoreWorkDetail> {
+  const id = workId.toUpperCase();
+  await ensureAdultCookie();
+
+  const localeCookie = mapAppLocaleToCookie(getSettings().locale);
+  try {
+    await session.defaultSession.cookies.set({
+      url: 'https://www.dlsite.com',
+      name: 'locale',
+      value: localeCookie,
+      domain: '.dlsite.com',
+      path: '/'
+    });
+  } catch {
+    // Ignore cookie error
+  }
+
+  const workUrl = `https://www.dlsite.com/${site}/work/=/product_id/${id}.html`;
+  const announceUrl = `https://www.dlsite.com/${site}/announce/=/product_id/${id}.html`;
+  const jsonUrl = `https://www.dlsite.com/${site}/api/=/product.json?workno=${id}`;
+  const reviewUrl = `https://www.dlsite.com/${site}/api/=/review.json?product_id=${id}&limit=10&sort=date`;
+  const alsoBoughtUrl = `https://www.dlsite.com/${site}/load/recommend/v2/=/type/buy/product_id/${id}.html`;
+
+  const reqHeaders = {
+    'User-Agent': BROWSER_UA,
+    'Accept-Language': getAcceptLanguageHeader()
+  };
+
+  const [workHtmlRes, jsonRes, statsMap, reviewJson, alsoBoughtHtml] = await Promise.all([
+    session.defaultSession
+      .fetch(workUrl, { credentials: 'include', headers: reqHeaders })
+      .then((r) => (r.ok ? r.text() : ''))
+      .catch(() => ''),
+    session.defaultSession
+      .fetch(jsonUrl, { credentials: 'include', headers: reqHeaders })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetchBatchInfoAjax([id], site).catch(() => ({} as Awaited<ReturnType<typeof fetchBatchInfoAjax>>)),
+    session.defaultSession
+      .fetch(reviewUrl, { credentials: 'include', headers: reqHeaders })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    session.defaultSession
+      .fetch(alsoBoughtUrl, { credentials: 'include', headers: reqHeaders })
+      .then((r) => (r.ok ? r.text() : ''))
+      .catch(() => '')
+  ]);
+
+  let htmlRes = workHtmlRes;
+  if (!htmlRes) {
+    htmlRes = await session.defaultSession
+      .fetch(announceUrl, { credentials: 'include', headers: reqHeaders })
+      .then((r) => (r.ok ? r.text() : ''))
+      .catch(() => '');
+  }
+
+  const raw = (Array.isArray(jsonRes) ? jsonRes[0] : null) as Record<string, unknown> | null;
+  const stat = statsMap[id];
+  const htmlMakerMatch = htmlRes ? htmlRes.match(/maker_id\/(RG\d{4,10})/i) : null;
+  const makerId =
+    (typeof raw?.maker_id === 'string' && raw.maker_id ? raw.maker_id : undefined) ||
+    (htmlMakerMatch?.[1] ? htmlMakerMatch[1].toUpperCase() : undefined);
+
+  const sections = htmlRes ? parseDetailSectionsFromHtml(htmlRes) : [];
+  const specs = htmlRes ? parseSpecsFromHtml(htmlRes) : [];
+
+  // Fallback section from product.json intro / intro_s
+  if (sections.length === 0 && raw) {
+    const fallbackIntro = String(raw.intro || raw.intro_s || '').trim();
+    if (fallbackIntro) {
+      sections.push({ images: [], text: fallbackIntro });
+    }
+  }
+
+  // Extract structured creators (voice actors, illustrators, scenario writers, musicians)
+  const creators: { role: string; names: string[] }[] = [];
+  if (raw?.creaters && typeof raw.creaters === 'object' && !Array.isArray(raw.creaters)) {
+    const roleMap: Record<string, string> = {
+      voice_by: '声优',
+      illust_by: '插画',
+      scenario_by: '剧本',
+      music_by: '音乐',
+      created_by: '制作',
+      others_by: '其他制作'
+    };
+    const cObj = raw.creaters as Record<string, { name?: string }[]>;
+    for (const [key, list] of Object.entries(cObj)) {
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const names = list.map((x) => (x?.name || '').trim()).filter(Boolean);
+      if (names.length > 0) {
+        creators.push({ role: roleMap[key] || key, names: [...new Set(names)] });
+      }
+    }
+  }
+
+  // Extract update / version history from product.json contents & dates
+  const updates: StoreWorkUpdateEntry[] = [];
+  if (Array.isArray(raw?.contents)) {
+    for (const c of raw.contents as {
+      file_name?: string;
+      file_size_unit?: string;
+      file_size?: string;
+      update_date?: string;
+    }[]) {
+      if (c?.update_date) {
+        updates.push({
+          date: c.update_date.slice(0, 16),
+          fileName: c.file_name || undefined,
+          fileSize: c.file_size_unit || formatFileSize(c.file_size),
+          note: '作品文件更新'
+        });
+      }
+    }
+  }
+  if (updates.length === 0 && typeof raw?.update_date === 'string' && raw.update_date) {
+    updates.push({
+      date: raw.update_date.slice(0, 16),
+      fileSize: formatFileSize(raw?.contents_file_size as number | string | undefined),
+      note: '最新更新'
+    });
+  }
+  if (typeof raw?.regist_date === 'string' && raw.regist_date) {
+    const rel = raw.regist_date.slice(0, 10);
+    if (!updates.some((u) => u.date.startsWith(rel))) {
+      updates.push({
+        date: rel,
+        note: '作品初次发售'
+      });
+    }
+  }
+
+  // Parse real user reviews from review.json
+  const reviews: StoreWorkReview[] = [];
+  const rawReviewList = (reviewJson as { review_list?: Record<string, unknown>[] } | null)
+    ?.review_list;
+  if (Array.isArray(rawReviewList)) {
+    for (const rv of rawReviewList.slice(0, 10)) {
+      const text = String(rv.review_text || '').trim();
+      const title = String(rv.review_title || '').trim();
+      if (!text && !title) continue;
+      reviews.push({
+        id: String(rv.member_review_id || Math.random()),
+        author: String(rv.nick_name || '匿名用户'),
+        title,
+        text,
+        rating: Number(rv.rate || rv.rate_num || 0),
+        date: String(rv.entry_date || rv.regist_date || '').slice(0, 10),
+        goodCount: Number(rv.good_review || 0),
+        isPurchased: Boolean(rv.is_purchased),
+        spoiler: String(rv.spoiler || '0') === '1'
+      });
+    }
+  }
+
+  // Hydrate "Also Bought" + "Other Works by Circle" in parallel
+  const alsoBoughtIds = alsoBoughtHtml
+    ? extractProductIdsFromHtml(alsoBoughtHtml, 12)
+        .filter((wid) => wid !== id)
+        .slice(0, 8)
+    : [];
+
+  const circleWorksPromise = makerId
+    ? session.defaultSession
+        .fetch(`https://www.dlsite.com/${site}/circle/profile/=/maker_id/${makerId}.html`, {
+          credentials: 'include',
+          headers: reqHeaders
+        })
+        .then((r) => (r.ok ? r.text() : ''))
+        .then((chtml) => {
+          const cids = extractProductIdsFromHtml(chtml, 12)
+            .filter((wid) => wid !== id)
+            .slice(0, 8);
+          return cids.length > 0 ? hydrateWorkIds(cids, site, 6) : [];
+        })
+        .catch(() => [] as StoreWorkItem[])
+    : Promise.resolve([] as StoreWorkItem[]);
+
+  const alsoBoughtPromise =
+    alsoBoughtIds.length > 0
+      ? hydrateWorkIds(alsoBoughtIds, site, 6).catch(() => [] as StoreWorkItem[])
+      : Promise.resolve([] as StoreWorkItem[]);
+
+  const [circleWorks, alsoBoughtWorks] = await Promise.all([
+    circleWorksPromise,
+    alsoBoughtPromise
+  ]);
+
+  const coverUrl = normalizeUrl((raw?.image_main as { url?: string } | undefined)?.url);
+  const sampleImages = Array.isArray(raw?.image_samples)
+    ? (raw.image_samples as { url?: string }[])
+        .map((s) => normalizeUrl(s?.url))
+        .filter(Boolean)
+    : [];
+
+  let trialUrl: string | undefined;
+  let trialSize: string | undefined;
+  if (Array.isArray(raw?.trials) && raw.trials.length > 0) {
+    const t0 = raw.trials[0] as { url?: string; file_size_unit?: string; file_size?: string };
+    trialUrl = normalizeUrl(t0?.url);
+    trialSize = t0?.file_size_unit || formatFileSize(t0?.file_size);
+  }
+
+  const ratingBreakdown =
+    raw?.rate_count_detail && typeof raw.rate_count_detail === 'object'
+      ? (raw.rate_count_detail as Record<string, number>)
+      : undefined;
+
+  return {
+    workId: id,
+    title: String(raw?.work_name || id),
+    circleName: String(raw?.maker_name || ''),
+    makerId,
+    productUrl: workUrl,
+    coverUrl,
+    sampleImages,
+    specs,
+    creators,
+    sections,
+    updates,
+    reviews,
+    circleWorks,
+    alsoBoughtWorks,
+    ratingBreakdown,
+    trialUrl,
+    trialSize,
+    fileSize: formatFileSize(raw?.contents_file_size as number | string | undefined),
+    releaseDate: typeof raw?.regist_date === 'string' ? raw.regist_date.slice(0, 10) : undefined,
+    updateDate: typeof raw?.update_date === 'string' ? raw.update_date.slice(0, 10) : undefined,
+    dlCount: typeof stat?.dl_count === 'number' ? stat.dl_count : undefined,
+    rateAverage: typeof stat?.rate_average_2dp === 'number' ? stat.rate_average_2dp : undefined,
+    rateCount: typeof stat?.rate_count === 'number' ? stat.rate_count : undefined,
+    reviewCount: typeof stat?.review_count === 'number' ? stat.review_count : undefined
+  };
+}
+
+async function lookupCircleCienUrl(makerId: string): Promise<string | undefined> {
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://media.ci-en.jp/dlsite/lookup/${encodeURIComponent(makerId.toUpperCase())}.json`,
+      {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': getAcceptLanguageHeader()
+        }
+      }
+    );
+    if (!res.ok) return undefined;
+    const list = (await res.json()) as { id?: number | string; rating?: string }[];
+    const first = Array.isArray(list) ? list[0] : undefined;
+    if (!first?.id) return undefined;
+    const host = first.rating === 'everyone' ? 'ci-en.net' : 'ci-en.dlsite.com';
+    return `https://${host}/creator/${first.id}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fetchCircleProfile(
+  site: StoreSite,
+  makerId: string,
+  order: StoreSortOrder = 'release_d',
+  page = 1,
+  lang?: string
+): Promise<StoreCircleProfile> {
+  await ensureAdultCookie();
+  const localeCookie = mapAppLocaleToCookie(getSettings().locale);
+  try {
+    await session.defaultSession.cookies.set({
+      url: 'https://www.dlsite.com',
+      name: 'locale',
+      value: localeCookie,
+      domain: '.dlsite.com',
+      path: '/'
+    });
+  } catch {
+    // Ignore
+  }
+
+  const segs: string[] = [];
+  if (order) segs.push(`order/${order}`);
+  if (lang && lang !== 'all') {
+    segs.push(`options%5B0%5D/${lang}`);
+  }
+  if (page > 1) segs.push(`page/${page}`);
+  segs.push(`maker_id/${makerId}.html`);
+
+  const url = `https://www.dlsite.com/${site}/circle/profile/=/${segs.join('/')}`;
+  const [res, cienUrl] = await Promise.all([
+    session.defaultSession.fetch(url, {
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': getAcceptLanguageHeader()
+      }
+    }),
+    lookupCircleCienUrl(makerId)
+  ]);
+  const html = res.ok ? await res.text() : '';
+
+  const nameMatch =
+    html.match(/<strong[^>]*class="[^"]*prof_maker_name[^"]*"[^>]*>([\s\S]*?)<\/strong>/i) ||
+    html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const circleName = nameMatch
+    ? htmlToPlainText(nameMatch[1])
+        .replace(/「|」|的档案|のプロフィール/g, '')
+        .trim()
+    : makerId;
+
+  const totalMatch = html.match(/<strong[^>]*>(\d+)<\/strong>\s*(?:件|作品)/i) || html.match(/(\d+)\s*件中/);
+  const ids = extractProductIdsFromHtml(html, 30);
+  const works = await hydrateWorkIds(ids, site, 8);
+  const totalWorks = totalMatch?.[1] ? Number(totalMatch[1]) : works.length;
+
+  return {
+    makerId,
+    circleName: circleName || works[0]?.circleName || makerId,
+    site,
+    cienUrl,
+    totalWorks,
+    works
+  };
+}
+
+export async function followCircle(
+  site: StoreSite,
+  makerId: string
+): Promise<{ ok: boolean; message: string }> {
+  await ensureAdultCookie();
+  try {
+    const res = await session.defaultSession.fetch(`https://www.dlsite.com/${site}/follow/regist`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': getAcceptLanguageHeader(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://www.dlsite.com',
+        Referer: `https://www.dlsite.com/${site}/circle/profile/=/maker_id/${makerId}.html`
+      },
+      body: new URLSearchParams({ follow_key: makerId, mail: '0' }).toString()
+    });
+    if (!res.ok) {
+      return { ok: false, message: `关注失败 (HTTP ${res.status})` };
+    }
+    const json = (await res.json()) as { result?: boolean; msg?: string; error?: string };
+    if (json.result) {
+      return { ok: true, message: '已关注该社团' };
+    }
+    if (json.error === 'duplicated') {
+      return { ok: true, message: '你已经关注过该社团了' };
+    }
+    return { ok: false, message: json.msg || '请先登录 DLsite 账号后再关注社团' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `关注失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
 }

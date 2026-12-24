@@ -1,5 +1,13 @@
 import { BrowserWindow, session } from 'electron';
-import type { StoreSite, StoreWorkItem, UpgradeNotification, UserProfile } from '../shared/types';
+import type {
+  OwnedCoupon,
+  StoreSite,
+  StoreWorkItem,
+  UpgradeNotification,
+  UserProfile,
+  WishlistData,
+  WorkType
+} from '../shared/types';
 import { getWork } from './db';
 import { getLoginStatus } from './dlsite';
 import { ensureAdultCookie, extractProductIdsFromHtml, hydrateWorkIds } from './store';
@@ -222,7 +230,81 @@ export async function fetchUpgradeNotifications(): Promise<UpgradeNotification[]
   });
 }
 
-export async function fetchWishlist(): Promise<StoreWorkItem[]> {
+function extractCartIdsFromHtml(html: string): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  const patterns = [
+    /data-component="cart-now-item"[^>]*data-(?:workno|product-id)="([A-Z]{2}\d{5,9})"/gi,
+    /id="buy_now_([A-Z]{2}\d{5,9})"/gi
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+      const id = m[1].toUpperCase();
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
+}
+
+async function getDlsiteCsrfToken(site: StoreSite = 'maniax'): Promise<string | null> {
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://www.dlsite.com/${site}/load/member/status`,
+      {
+        credentials: 'include',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `https://www.dlsite.com/${site}/`
+        }
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { csrf_token?: string | null };
+    return typeof data?.csrf_token === 'string' && data.csrf_token ? data.csrf_token : null;
+  } catch {
+    return null;
+  }
+}
+
+async function postCartAjax(
+  site: StoreSite,
+  params: Record<string, string>,
+  needCsrf: boolean
+): Promise<{ ok: boolean; code: string; msg: string }> {
+  const csrfToken = needCsrf ? await getDlsiteCsrfToken(site) : null;
+  const body = new URLSearchParams(params).toString();
+  const res = await session.defaultSession.fetch(`https://www.dlsite.com/${site}/cart/ajax`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'X-Requested-With': 'XMLHttpRequest',
+      Origin: 'https://www.dlsite.com',
+      Referer: `https://www.dlsite.com/${site}/`,
+      ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {})
+    },
+    body
+  });
+  if (!res.ok) {
+    return { ok: false, code: '-1', msg: `HTTP ${res.status}` };
+  }
+  const xml = await res.text();
+  const codeMatch = xml.match(/<result_code>([^<]*)<\/result_code>/i);
+  const msgMatch = xml.match(/<res_msg>([^<]*)<\/res_msg>/i);
+  const code = codeMatch?.[1]?.trim() ?? '-1';
+  const msg = msgMatch?.[1]?.trim() ?? '';
+  return { ok: code !== '-1', code, msg };
+}
+
+async function fetchWishlistIds(): Promise<string[]> {
   await ensureAdultCookie();
   const urls = [
     'https://www.dlsite.com/maniax/mypage/wishlist',
@@ -236,7 +318,7 @@ export async function fetchWishlist(): Promise<StoreWorkItem[]> {
     try {
       const html = await fetchAuthedHtml(url);
       if (!html) continue;
-      for (const id of extractProductIdsFromHtml(html, 40)) {
+      for (const id of extractProductIdsFromHtml(html, 60)) {
         if (!seen.has(id)) {
           seen.add(id);
           ids.push(id);
@@ -246,11 +328,10 @@ export async function fetchWishlist(): Promise<StoreWorkItem[]> {
       // Ignore
     }
   }
-
-  return hydrateWorkIds(ids.slice(0, 30), 'maniax', 6);
+  return ids;
 }
 
-export async function fetchCart(): Promise<StoreWorkItem[]> {
+async function fetchCartIds(): Promise<string[]> {
   await ensureAdultCookie();
   const urls = [
     'https://www.dlsite.com/maniax/cart',
@@ -264,7 +345,7 @@ export async function fetchCart(): Promise<StoreWorkItem[]> {
     try {
       const html = await fetchAuthedHtml(url);
       if (!html) continue;
-      for (const id of extractProductIdsFromHtml(html, 30)) {
+      for (const id of extractCartIdsFromHtml(html)) {
         if (!seen.has(id)) {
           seen.add(id);
           ids.push(id);
@@ -274,7 +355,655 @@ export async function fetchCart(): Promise<StoreWorkItem[]> {
       // Ignore
     }
   }
+  return ids;
+}
 
+export async function getCartAndWishlistIds(): Promise<{
+  cartIds: string[];
+  wishlistIds: string[];
+}> {
+  const [cartIds, wishlistIds] = await Promise.all([fetchCartIds(), fetchWishlistIds()]);
+  return { cartIds, wishlistIds };
+}
+
+export async function fetchWishlist(): Promise<StoreWorkItem[]> {
+  const ids = await fetchWishlistIds();
+  return hydrateWorkIds(ids.slice(0, 50), 'maniax', 8);
+}
+
+function normalizeCouponText(s: string): string {
+  return s.replace(/[\s\u3000]+/g, ' ').trim();
+}
+
+function pickBestCouponTargetUrl(links: { href: string; text: string }[]): string | undefined {
+  const valid = links
+    .map((l) => ({
+      href: l.href.startsWith('/') ? `https://www.dlsite.com${l.href}` : l.href,
+      text: normalizeCouponText(l.text)
+    }))
+    .filter(
+      (l) =>
+        /^https?:\/\//i.test(l.href) &&
+        !/\/mypage\/coupon(?:\/|$|\?)/i.test(l.href) &&
+        !/javascript:/i.test(l.href)
+    );
+  if (valid.length === 0) return undefined;
+
+  const priorityMatchers: ((l: { href: string; text: string }) => boolean)[] = [
+    (l) => /\/work\/=\/product_id\/[RVB]J\d+/i.test(l.href),
+    (l) => /\/circle\/profile\//i.test(l.href),
+    (l) => /查看对象作品|対象作品|作品詳細|詳細ページ/i.test(l.text),
+    (l) => /\/(?:fsr|campaign|coupon)\//i.test(l.href) || /coupon_id|series_id|maker_id/i.test(l.href),
+    (l) => /dlsite\.com|comipo/i.test(l.href)
+  ];
+  for (const matcher of priorityMatchers) {
+    const hit = valid.find(matcher);
+    if (hit) return hit.href;
+  }
+  return valid[0]?.href;
+}
+
+function parseCouponConditions(
+  title: string,
+  conditionText: string,
+  targetUrls: string[] = []
+): Partial<OwnedCoupon> {
+  const urlsText = targetUrls.join(' ');
+  const combined = `${title} ${conditionText} ${urlsText}`;
+  const out: Partial<OwnedCoupon> = {};
+
+  // Specific circle IDs (RG...)
+  const makerMatches = [...combined.matchAll(/\b(RG\d{4,10})\b/gi)].map((m) => m[1].toUpperCase());
+  if (makerMatches.length > 0) {
+    out.makerIds = [...new Set(makerMatches)];
+  }
+
+  // Specific work IDs (RJ.../VJ.../BJ...)
+  const workMatches = [...combined.matchAll(/\b([RVB]J\d{6,9})\b/gi)].map((m) => m[1].toUpperCase());
+  if (workMatches.length > 0) {
+    out.workIds = [...new Set(workMatches)];
+  }
+
+  // Minimum price (e.g. 500円以上 / 满500日元 / 1,000円以上)
+  const minPriceMatch =
+    combined.match(/([0-9,]+)\s*(?:円|日元|JPY)\s*(?:以上|起)/i) ||
+    combined.match(/满\s*([0-9,]+)\s*(?:円|日元|JPY)?/i);
+  if (minPriceMatch?.[1]) {
+    const n = Number(minPriceMatch[1].replace(/,/g, ''));
+    if (!Number.isNaN(n) && n > 0) out.minPriceJpy = n;
+  }
+
+  // Maximum price cap (e.g. 最高1,099日元 / 1,099円以下 / 上限1,099円)
+  const maxPriceMatch =
+    combined.match(/(?:最高|上限|最多)\s*([0-9,]+)\s*(?:円|日元|JPY)/i) ||
+    combined.match(/([0-9,]+)\s*(?:円|日元|JPY)\s*(?:以下|以内|まで|上限)/i);
+  if (maxPriceMatch?.[1]) {
+    const n = Number(maxPriceMatch[1].replace(/,/g, ''));
+    if (!Number.isNaN(n) && n > 0) out.maxPriceJpy = n;
+  }
+
+  // Official translation works only
+  if (/翻译作品|翻訳作品|公式翻訳|translated\s*work/i.test(combined)) {
+    out.translatedOnly = true;
+  }
+
+  // Exclude already-discounted works
+  if (
+    /割引.*(?:対象外|不可|併用不可)|セール.*(?:対象外|不可)|不可与.*折扣|打折.*不可用|不能.*折扣.*并用/i.test(
+      combined
+    )
+  ) {
+    out.excludeSale = true;
+  }
+
+  // Site / floor scopes
+  const scopes = new Set<string>();
+  const isComipo = /comipo|コミポ|\/books\/|\/comic\//i.test(combined);
+  if (isComipo) {
+    scopes.add('books');
+    scopes.add('comic');
+  }
+  for (const url of targetUrls) {
+    if (/\/mypage\//i.test(url)) continue;
+    if (/\/maniax\//i.test(url)) scopes.add('maniax');
+    if (/\/home\//i.test(url)) scopes.add('home');
+    if (/\/pro\/|\/soft\//i.test(url)) {
+      scopes.add('pro');
+      scopes.add('soft');
+    }
+    if (/\/appx\/|\/app\//i.test(url)) {
+      scopes.add('appx');
+      scopes.add('app');
+    }
+    if (/\/ai\//i.test(url)) scopes.add('ai');
+    if (/\/books\/|\/comic\//i.test(url)) {
+      scopes.add('books');
+      scopes.add('comic');
+    }
+    if (/\/girls\//i.test(url)) scopes.add('girls');
+    if (/\/bl\//i.test(url)) scopes.add('bl');
+  }
+
+  const isBroadCoupon = /全站|全フロア|すべての作品|全作品|対象フロア全|全商品/i.test(combined);
+  if (scopes.size === 0 && !isBroadCoupon) {
+    if (/同人|doujin/i.test(combined)) {
+      scopes.add('maniax');
+      scopes.add('home');
+    }
+    if (/PC\s*软件|PC\s*ソフト|美少女ゲーム/i.test(combined)) {
+      scopes.add('pro');
+      scopes.add('soft');
+    }
+    if (/手机游戏|スマホゲーム|アプリ/i.test(combined)) {
+      scopes.add('appx');
+      scopes.add('app');
+    }
+    if (/AI\s*生成|AI作品/i.test(combined)) {
+      scopes.add('ai');
+    }
+  }
+  if (scopes.size > 0) out.siteScopes = [...scopes];
+
+  // Work type restrictions
+  const types = new Set<WorkType>();
+  for (const url of targetUrls) {
+    if (/work_type_category[^/]*\/game/i.test(url)) types.add('game');
+    if (/work_type_category[^/]*\/audio/i.test(url)) types.add('voice');
+    if (/work_type_category[^/]*\/manga/i.test(url)) types.add('comic');
+    if (/work_type_category[^/]*\/illust/i.test(url)) types.add('cg');
+  }
+  if (types.size === 0) {
+    if (/(?:仅限|限定|対象).*(?:音声|ASMR|ボイス)/i.test(combined) || /ASMR.*(?:券|クーポン)|音声.*(?:券|クーポン)/i.test(title)) {
+      types.add('voice');
+    }
+    if (/(?:仅限|限定|対象).*(?:漫画|マンガ|コミック)/i.test(combined) || /漫画.*(?:券|クーポン)|コミック.*(?:券|クーポン)/i.test(title)) {
+      types.add('comic');
+    }
+    if (/(?:仅限|限定|対象).*(?:游戏|ゲーム)/i.test(combined) || /游戏.*(?:券|クーポン)|ゲーム.*(?:券|クーポン)/i.test(title)) {
+      types.add('game');
+    }
+    if (/(?:仅限|限定|対象).*(?:CG|插画|イラスト)/i.test(combined) || /CG.*(?:券|クーポン)/i.test(title)) {
+      types.add('cg');
+    }
+  }
+  if (types.size > 0) out.workTypes = [...types];
+
+  // Single-work or specific-series quoted titles like 『FX戦士くるみちゃん 1』
+  if (!isBroadCoupon && (!out.workIds || out.workIds.length === 0) && (!out.makerIds || out.makerIds.length === 0)) {
+    const quoted = [
+      ...title.matchAll(/[『「]([^』」]{2,60})[』」]/g),
+      ...conditionText.matchAll(/『([^』]{2,60})』/g)
+    ]
+      .map((m) => normalizeCouponText(m[1]))
+      .filter(
+        (kw) =>
+          kw.length >= 2 &&
+          !/^(?:クーポン|割引|キャンペーン|限定|対象|先着|DLsite|comipo|PR|OFF|詳細|全作品)$/i.test(kw)
+      );
+    if (quoted.length > 0) {
+      out.titleKeywords = [...new Set(quoted)];
+    }
+  }
+
+  if (/R18\s*(?:限定|专用|のみ)|成人向/i.test(combined)) out.r18Only = true;
+  if (/全年龄\s*(?:限定|专用|のみ)|全年齢のみ/i.test(combined)) out.allAgesOnly = true;
+
+  return out;
+}
+
+function parseCouponsFromHtml(html: string): OwnedCoupon[] {
+  const coupons: OwnedCoupon[] = [];
+  const seen = new Set<string>();
+  const cardBlocks = html.split(/class="[^"]*(?:coupon_item|coupon_box|coupon_card|couponList__item)[^"]*"/i).slice(1);
+
+  for (let i = 0; i < cardBlocks.length; i++) {
+    const block = cardBlocks[i].slice(0, 6000);
+    const plain = normalizeCouponText(
+      block
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+    );
+    if (!plain || plain.length < 4) continue;
+
+    const titleMatch =
+      block.match(/class="[^"]*(?:coupon_name|coupon_title|title)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|p|h[1-6]|span|a)>/i) ||
+      block.match(/<(?:h3|h4|strong)[^>]*>([\s\S]*?)<\/(?:h3|h4|strong)>/i);
+    const title = titleMatch
+      ? normalizeCouponText(titleMatch[1].replace(/<[^>]+>/g, ' '))
+      : plain.slice(0, 60);
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+
+    const discountMatch = plain.match(/(\d+%\s*OFF|\d+\s*(?:円|日元|pt)\s*(?:OFF|割引|减))/i);
+    const expireMatch = plain.match(/(\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2}[^\s]*)/);
+
+    const links: { href: string; text: string }[] = [];
+    for (const m of block.matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+      const href = m[1];
+      const text = m[2].replace(/<[^>]+>/g, ' ').trim();
+      links.push({ href, text });
+    }
+    const targetUrl = pickBestCouponTargetUrl(links);
+    const allUrls = links
+      .map((l) => (l.href.startsWith('/') ? `https://www.dlsite.com${l.href}` : l.href))
+      .filter((u) => /^https?:\/\//i.test(u));
+
+    const parsedCond = parseCouponConditions(title, plain, allUrls);
+    coupons.push({
+      id: `coupon-${i}-${title.slice(0, 16)}`,
+      title,
+      discountText: discountMatch?.[1] || '优惠券',
+      expiresAt: expireMatch?.[1],
+      conditionText: plain.slice(0, 220),
+      targetUrl,
+      ...parsedCond
+    });
+  }
+  return coupons;
+}
+
+async function fetchCouponsViaHiddenWindow(): Promise<OwnedCoupon[]> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const win = new BrowserWindow({
+      show: false,
+      width: 1100,
+      height: 800,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false
+      }
+    });
+
+    const finish = (list: OwnedCoupon[]) => {
+      if (settled) return;
+      settled = true;
+      if (!win.isDestroyed()) win.destroy();
+      resolve(list);
+    };
+
+    const timer = setTimeout(() => finish([]), 8500);
+
+    win.webContents.on('did-finish-load', async () => {
+      try {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (settled || win.isDestroyed()) return;
+          const rawCoupons = (await win.webContents.executeJavaScript(`
+            (() => {
+              const items = Array.from(document.querySelectorAll(
+                '[class*="coupon_item"], [class*="coupon_box"], [class*="coupon_card"], .coupon_list > li, .coupon_list_item, tr.coupon'
+              ));
+              const out = [];
+              for (const el of items) {
+                const text = (el.textContent || el.innerText || '').replace(/[\\s\\u3000]+/g, ' ').trim();
+                if (!text || text.length < 4) continue;
+                const titleEl = el.querySelector('[class*="name"], [class*="title"], h3, h4, strong');
+                const title = titleEl ? (titleEl.textContent || '').replace(/[\\s\\u3000]+/g, ' ').trim() : text.slice(0, 60);
+                const links = Array.from(el.querySelectorAll('a[href]')).map((a) => ({
+                  href: a.href || a.getAttribute('href') || '',
+                  text: (a.textContent || '').replace(/[\\s\\u3000]+/g, ' ').trim()
+                }));
+                out.push({ title, text: text.slice(0, 360), links });
+              }
+              return out;
+            })()
+          `)) as { title: string; text: string; links: { href: string; text: string }[] }[];
+
+          if (Array.isArray(rawCoupons) && rawCoupons.length > 0) {
+            clearTimeout(timer);
+            const seen = new Set<string>();
+            const mapped: OwnedCoupon[] = [];
+            for (let i = 0; i < rawCoupons.length; i++) {
+              const r = rawCoupons[i];
+              if (!r.title || seen.has(r.title)) continue;
+              seen.add(r.title);
+              const discountMatch = r.text.match(/(\d+%\s*OFF|\d+\s*(?:円|日元|pt)\s*(?:OFF|割引|减))/i);
+              const expireMatch = r.text.match(/(\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2}[^\s]*)/);
+              const targetUrl = pickBestCouponTargetUrl(r.links || []);
+              const allUrls = (r.links || []).map((l) => l.href).filter((u) => /^https?:\/\//i.test(u));
+              const cond = parseCouponConditions(r.title, r.text, allUrls);
+              mapped.push({
+                id: `dom-coupon-${i}`,
+                title: r.title,
+                discountText: discountMatch?.[1] || '优惠券',
+                expiresAt: expireMatch?.[1],
+                conditionText: r.text.slice(0, 220),
+                targetUrl,
+                ...cond
+              });
+            }
+            finish(mapped);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 450));
+        }
+        clearTimeout(timer);
+        finish([]);
+      } catch {
+        clearTimeout(timer);
+        finish([]);
+      }
+    });
+
+    win.webContents.on('did-fail-load', () => {
+      clearTimeout(timer);
+      finish([]);
+    });
+
+    void win.loadURL('https://www.dlsite.com/home/mypage/coupon/list');
+  });
+}
+
+async function enrichCouponsWithTargetWorkIds(coupons: OwnedCoupon[]): Promise<OwnedCoupon[]> {
+  const targetsToFetch = coupons
+    .filter(
+      (c) =>
+        (!c.workIds || c.workIds.length === 0) &&
+        (!c.makerIds || c.makerIds.length === 0) &&
+        c.targetUrl &&
+        /dlsite\.com/i.test(c.targetUrl) &&
+        /\/(?:work|fsr|circle|campaign|coupon)\/|coupon_id|series_id|maker_id|product_id|keyword/i.test(
+          c.targetUrl
+        )
+    )
+    .slice(0, 10);
+
+  await Promise.all(
+    targetsToFetch.map(async (coupon) => {
+      try {
+        const html = await fetchAuthedHtml(coupon.targetUrl!);
+        if (!html) return;
+
+        // If targetUrl is a circle page, extract RG maker IDs
+        if (/\/circle\//i.test(coupon.targetUrl!)) {
+          const rgMatches = [...html.matchAll(/maker_id\/(RG\d{4,10})/gi)].map((m) => m[1].toUpperCase());
+          if (rgMatches.length > 0) {
+            coupon.makerIds = [...new Set(rgMatches)];
+            return;
+          }
+        }
+
+        // Extract product_ids from search/campaign/work page
+        const found = new Set<string>();
+        for (const m of html.matchAll(/(?:product_id[=/]|data-product_id=")\s*([RVB]J\d{6,9})/gi)) {
+          found.add(m[1].toUpperCase());
+          if (found.size >= 120) break;
+        }
+        if (found.size > 0 && found.size < 120) {
+          coupon.workIds = [...found];
+        }
+      } catch {
+        // Ignore individual coupon target fetch failures
+      }
+    })
+  );
+
+  // Guard restricted/PR/campaign coupons that still have no extractable constraints
+  // so they don't falsely match every unrelated work in the wishlist
+  for (const c of coupons) {
+    const combined = `${c.title} ${c.conditionText}`;
+    const isBroad = /全站|全フロア|すべての作品|全作品|対象フロア全|全商品/i.test(combined);
+    const hasAnyConstraint =
+      (c.workIds && c.workIds.length > 0) ||
+      (c.makerIds && c.makerIds.length > 0) ||
+      (c.titleKeywords && c.titleKeywords.length > 0) ||
+      (c.siteScopes && c.siteScopes.length > 0) ||
+      (c.workTypes && c.workTypes.length > 0) ||
+      Boolean(c.minPriceJpy) ||
+      Boolean(c.r18Only) ||
+      Boolean(c.allAgesOnly);
+    const looksRestricted =
+      /【PR】|先着[\d,]+名|対象作品限定|指定作品|一部作品|comipo|コミポ/i.test(combined);
+    if (!isBroad && !hasAnyConstraint && looksRestricted) {
+      c.strictNoMatch = true;
+    }
+  }
+
+  return coupons;
+}
+
+export async function fetchOwnedCoupons(): Promise<OwnedCoupon[]> {
+  const status = await getLoginStatus();
+  if (!status.loggedIn) return [];
+  await ensureAdultCookie();
+
+  const html = await fetchAuthedHtml('https://www.dlsite.com/home/mypage/coupon/list');
+  let parsed = html ? parseCouponsFromHtml(html) : [];
+  if (parsed.length === 0) {
+    parsed = await fetchCouponsViaHiddenWindow();
+  }
+  return enrichCouponsWithTargetWorkIds(parsed);
+}
+
+interface WishlistHtmlEntry {
+  workId: string;
+  title?: string;
+  circleName?: string;
+  coverUrl?: string;
+  productUrl?: string;
+  releaseNote?: string;
+  isBought: boolean;
+}
+
+function buildAnnounceCoverUrl(workId: string): string {
+  const m = workId.match(/^([RVB]J)(\d+)$/i);
+  if (!m) return '';
+  const prefix = m[1].toUpperCase();
+  const numStr = m[2];
+  const bucketNum = Math.ceil(Number(numStr) / 1000) * 1000;
+  const bucket = `${prefix}${String(bucketNum).padStart(numStr.length, '0')}`;
+  const category = prefix === 'VJ' ? 'professional' : prefix === 'BJ' ? 'books' : 'doujin';
+  return `https://img.dlsite.jp/modpub/images2/ana/${category}/${bucket}/${workId}_ana_img_main.jpg`;
+}
+
+function parseWishlistEntriesFromHtml(html: string, site: StoreSite): WishlistHtmlEntry[] {
+  const entries: WishlistHtmlEntry[] = [];
+  const seen = new Set<string>();
+
+  // Locate each unique workId occurrence in document order, then slice its enclosing card cleanly
+  // without breaking on nested <li> tags inside a single work card.
+  const idMatches: { workId: string; index: number; isAnnounce: boolean }[] = [];
+  const idRe = /(?:(work|announce)\/=\/product_id\/|data-product_id=["'])([RVB]J\d{6,9})/gi;
+  let m: RegExpExecArray | null;
+  while ((m = idRe.exec(html)) !== null) {
+    const workId = m[2].toUpperCase();
+    const isAnnounce = (m[1] || '').toLowerCase() === 'announce';
+    if (!seen.has(workId)) {
+      seen.add(workId);
+      idMatches.push({ workId, index: m.index, isAnnounce });
+    } else if (isAnnounce) {
+      const existing = idMatches.find((x) => x.workId === workId);
+      if (existing) existing.isAnnounce = true;
+    }
+  }
+
+  for (let i = 0; i < idMatches.length; i++) {
+    const cur = idMatches[i];
+    const prevEnd = i > 0 ? idMatches[i - 1].index + 40 : 0;
+    const nextStart = i + 1 < idMatches.length ? idMatches[i + 1].index : html.length;
+    const sliceStart = Math.max(prevEnd, cur.index - 600);
+    const sliceEnd = Math.min(nextStart, cur.index + 3200);
+    const block = html.slice(sliceStart, sliceEnd);
+
+    const isAnnounce = cur.isAnnounce || /\/announce\/=\/product_id\//i.test(block);
+    // Only treat explicit bought markers as already purchased (NEVER btn_dl, which is also used for free trials)
+    const isBought =
+      /class="[^"]*(?:icon_bought|already_bought|type_bought|work_bought)[^"]*"/i.test(block) ||
+      (/(?:已购买|購入済み)/.test(block) && !/(?:隐藏已购买|購入済みを非表示)/.test(block));
+
+    const titleMatch =
+      block.match(/class="[^"]*work_name[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) ||
+      block.match(/class="[^"]*work_name[^"]*"[^>]*title="([^"]{2,180})"/i) ||
+      block.match(/title="([^"]{2,180})"[^>]*>[\s\S]*?product_id\/[RVB]J/i);
+    const circleMatch = block.match(/class="[^"]*maker_name[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i);
+    const imgMatch =
+      block.match(/(?:data-src|src)="((?:https?:)?\/\/img\.dlsite\.jp\/(?:modpub|resize)\/images2\/[^"]+)"/i);
+    const releaseMatch = block.match(/(\d{4}年\d{1,2}月(?:上旬|中旬|下旬|\d{1,2}日)?\s*(?:发售预定|発売予定))/);
+
+    let coverUrl = imgMatch?.[1] || '';
+    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+    if (!coverUrl && isAnnounce) {
+      coverUrl = buildAnnounceCoverUrl(cur.workId);
+    }
+
+    entries.push({
+      workId: cur.workId,
+      title: titleMatch?.[1] ? normalizeCouponText(titleMatch[1].replace(/<[^>]+>/g, ' ')) : undefined,
+      circleName: circleMatch?.[1] ? normalizeCouponText(circleMatch[1].replace(/<[^>]+>/g, ' ')) : undefined,
+      coverUrl: coverUrl || undefined,
+      productUrl: isAnnounce
+        ? `https://www.dlsite.com/${site}/announce/=/product_id/${cur.workId}.html`
+        : `https://www.dlsite.com/${site}/work/=/product_id/${cur.workId}.html`,
+      releaseNote: releaseMatch?.[1] || (isAnnounce ? '发售预定' : undefined),
+      isBought
+    });
+  }
+
+  return entries;
+}
+
+async function fetchAllWishlistEntriesForSite(
+  site: StoreSite,
+  maxPages = 30
+): Promise<{ entries: WishlistHtmlEntry[]; reportedTotal: number }> {
+  const buildUrl = (page: number) =>
+    `https://www.dlsite.com/${site}/mypage/wishlist/=/per_page/100/page/${page}`;
+
+  const firstHtml = await fetchAuthedHtml(buildUrl(1)).catch(() => '');
+  if (!firstHtml) return { entries: [], reportedTotal: 0 };
+
+  const totalMatch =
+    firstHtml.match(/<strong[^>]*>(\d+)<\/strong>\s*(?:件|作品)/i) ||
+    firstHtml.match(/(\d+)\s*件中/);
+  const reportedTotal = totalMatch?.[1] ? Number(totalMatch[1]) : 0;
+
+  const firstEntries = parseWishlistEntriesFromHtml(firstHtml, site);
+  const perPage = Math.max(firstEntries.length, 30);
+  const totalPages =
+    reportedTotal > firstEntries.length
+      ? Math.min(Math.ceil(reportedTotal / perPage), maxPages)
+      : 1;
+
+  const allEntries: WishlistHtmlEntry[] = [...firstEntries];
+  const seen = new Set(firstEntries.map((e) => e.workId));
+
+  // Fetch remaining pages in parallel batches of 5
+  const batchSize = 5;
+  for (let start = 2; start <= totalPages; start += batchSize) {
+    const pages: number[] = [];
+    for (let p = start; p < start + batchSize && p <= totalPages; p++) {
+      pages.push(p);
+    }
+    const htmlBatch = await Promise.all(
+      pages.map((p) => fetchAuthedHtml(buildUrl(p)).catch(() => ''))
+    );
+    let addedAny = false;
+    for (const html of htmlBatch) {
+      if (!html) continue;
+      for (const entry of parseWishlistEntriesFromHtml(html, site)) {
+        if (!seen.has(entry.workId)) {
+          seen.add(entry.workId);
+          allEntries.push(entry);
+          addedAny = true;
+        }
+      }
+    }
+    if (!addedAny) break;
+  }
+
+  return { entries: allEntries, reportedTotal };
+}
+
+export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
+  await ensureAdultCookie();
+
+  const [coupons, maniaxRes, homeFirstHtml] = await Promise.all([
+    fetchOwnedCoupons().catch(() => [] as OwnedCoupon[]),
+    fetchAllWishlistEntriesForSite('maniax', 30),
+    fetchAuthedHtml('https://www.dlsite.com/home/mypage/wishlist/=/per_page/100/page/1').catch(() => '')
+  ]);
+
+  const entryMap = new Map<string, WishlistHtmlEntry>();
+  const orderedIds: string[] = [];
+
+  for (const e of maniaxRes.entries) {
+    if (!entryMap.has(e.workId)) {
+      entryMap.set(e.workId, e);
+      orderedIds.push(e.workId);
+    }
+  }
+
+  // Merge any home-only wishlist entries not already covered by maniax
+  if (homeFirstHtml) {
+    for (const e of parseWishlistEntriesFromHtml(homeFirstHtml, 'home')) {
+      if (!entryMap.has(e.workId)) {
+        entryMap.set(e.workId, e);
+        orderedIds.push(e.workId);
+      }
+    }
+  }
+
+  // Pre-filter already-purchased works before hydration (both local library DB & HTML markers)
+  const unpurchasedIds = orderedIds.filter((id) => {
+    const entry = entryMap.get(id);
+    if (entry?.isBought) return false;
+    const local = getWork(id);
+    if (local?.isOwned || local?.status === 'installed') return false;
+    return true;
+  });
+
+  const hydrated = await hydrateWorkIds(unpurchasedIds, 'maniax', 16);
+  const hydratedMap = new Map<string, StoreWorkItem>();
+  for (const item of hydrated) {
+    if (!item.isOwned) {
+      hydratedMap.set(item.workId.toUpperCase(), item);
+    }
+  }
+
+  const finalItems: StoreWorkItem[] = [];
+  for (const id of unpurchasedIds) {
+    const entry = entryMap.get(id);
+    const full = hydratedMap.get(id);
+    if (full) {
+      if (!full.price && entry?.releaseNote && !full.releaseNote) {
+        finalItems.push({ ...full, releaseNote: entry.releaseNote });
+      } else {
+        finalItems.push(full);
+      }
+    } else if (entry && (entry.title || entry.releaseNote)) {
+      // Preserve unreleased preorder/announce works that product.json doesn't return yet
+      finalItems.push({
+        workId: id,
+        title: entry.title || id,
+        circleName: entry.circleName || '',
+        siteId: 'maniax',
+        workType: 'other',
+        dlsiteTypeCode: '',
+        coverUrl: entry.coverUrl || '',
+        sampleImages: [],
+        productUrl: entry.productUrl || `https://www.dlsite.com/maniax/announce/=/product_id/${id}.html`,
+        price: 0,
+        officialPrice: 0,
+        discountRate: 0,
+        tags: [],
+        summary: '',
+        remoteUpdatedAt: '',
+        isOwned: false,
+        releaseNote: entry.releaseNote || '发售预定'
+      });
+    }
+  }
+
+  return {
+    items: finalItems,
+    totalCount: finalItems.length,
+    coupons
+  };
+}
+
+export async function fetchCart(): Promise<StoreWorkItem[]> {
+  const ids = await fetchCartIds();
   return hydrateWorkIds(ids.slice(0, 30), 'maniax', 6);
 }
 
@@ -284,23 +1013,44 @@ export async function addToCart(
 ): Promise<{ ok: boolean; message: string }> {
   await ensureAdultCookie();
   const id = workId.toUpperCase();
-  const url = `https://www.dlsite.com/${site}/cart/=/mode/cart_in/product_id/${id}`;
   try {
-    const res = await session.defaultSession.fetch(url, {
-      credentials: 'include',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
-      }
-    });
+    const res = await postCartAjax(
+      site,
+      { mode: 'cart', obj_nocheck: '1', product_id: id },
+      false
+    );
     if (res.ok) {
       return { ok: true, message: `已将 ${id} 加入购物车` };
     }
-    return { ok: false, message: `加入购物车失败 (HTTP ${res.status})` };
+    return { ok: false, message: res.msg || `加入购物车失败 (${id})` };
   } catch (err) {
     return {
       ok: false,
       message: `加入购物车失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
+export async function removeFromCart(
+  workId: string,
+  site: StoreSite = 'maniax'
+): Promise<{ ok: boolean; message: string }> {
+  await ensureAdultCookie();
+  const id = workId.toUpperCase();
+  try {
+    const res = await postCartAjax(
+      site,
+      { mode: 'cart_remove', obj_nocheck: '1', product_id: id },
+      false
+    );
+    if (res.ok) {
+      return { ok: true, message: `已将 ${id} 移出购物车` };
+    }
+    return { ok: false, message: res.msg || `移出购物车失败 (${id})` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `移出购物车失败：${err instanceof Error ? err.message : String(err)}`
     };
   }
 }
@@ -315,23 +1065,48 @@ export async function addToWishlist(
   }
   await ensureAdultCookie();
   const id = workId.toUpperCase();
-  const url = `https://www.dlsite.com/${site}/mypage/wishlist/=/product_id/${id}.html`;
   try {
-    const res = await session.defaultSession.fetch(url, {
-      credentials: 'include',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
-      }
-    });
-    if (res.ok && !res.url.includes('/regist/user') && !res.url.includes('login.dlsite.com')) {
+    const res = await postCartAjax(
+      site,
+      { mode: 'wishlist', obj_nocheck: '1', product_id: id },
+      true
+    );
+    if (res.ok) {
       return { ok: true, message: `已收藏 ${id}` };
     }
-    return { ok: false, message: '收藏失败，请确认登录状态有效' };
+    return { ok: false, message: res.msg || '收藏失败，请确认登录状态有效' };
   } catch (err) {
     return {
       ok: false,
       message: `收藏失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
+export async function removeFromWishlist(
+  workId: string,
+  site: StoreSite = 'maniax'
+): Promise<{ ok: boolean; message: string }> {
+  const status = await getLoginStatus();
+  if (!status.loggedIn) {
+    return { ok: false, message: '请先登录 DLsite 账号后再操作收藏' };
+  }
+  await ensureAdultCookie();
+  const id = workId.toUpperCase();
+  try {
+    const res = await postCartAjax(
+      site,
+      { mode: 'wishlist_remove', obj_nocheck: '1', product_id: id },
+      true
+    );
+    if (res.ok) {
+      return { ok: true, message: `已取消收藏 ${id}` };
+    }
+    return { ok: false, message: res.msg || '取消收藏失败，请确认登录状态有效' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `取消收藏失败：${err instanceof Error ? err.message : String(err)}`
     };
   }
 }

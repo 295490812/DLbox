@@ -23,13 +23,24 @@ const api: DlsiteClientApi = {
   fetchStoreHome: (site, floor) => ipcRenderer.invoke('store:home', site, floor),
   fetchStoreFeed: (site, mode, query, filters) =>
     ipcRenderer.invoke('store:feed', site, mode, query, filters),
+  fetchStoreWorkDetail: (site, workId) => ipcRenderer.invoke('store:workDetail', site, workId),
+  fetchSingleStoreWork: (site, workId) => ipcRenderer.invoke('store:singleWork', site, workId),
+  fetchCircleProfile: (site, makerId, order, page, lang) =>
+    ipcRenderer.invoke('store:circleProfile', site, makerId, order, page, lang),
+  followCircle: (site, makerId) => ipcRenderer.invoke('store:followCircle', site, makerId),
+  translateTexts: (texts, targetLocale) =>
+    ipcRenderer.invoke('translate:texts', texts, targetLocale),
   fetchCienFeed: (mode, query) => ipcRenderer.invoke('cien:feed', mode, query),
   getUserProfile: () => ipcRenderer.invoke('account:profile'),
   fetchUpgradeNotifications: () => ipcRenderer.invoke('account:upgrades'),
   fetchWishlist: () => ipcRenderer.invoke('account:wishlist'),
+  fetchWishlistData: (limit) => ipcRenderer.invoke('account:wishlistData', limit),
   fetchCart: () => ipcRenderer.invoke('account:cart'),
+  getCartAndWishlistIds: () => ipcRenderer.invoke('account:cartAndWishlistIds'),
   addToCart: (workId, site) => ipcRenderer.invoke('account:addToCart', workId, site),
+  removeFromCart: (workId, site) => ipcRenderer.invoke('account:removeFromCart', workId, site),
   addToWishlist: (workId, site) => ipcRenderer.invoke('account:addToWishlist', workId, site),
+  removeFromWishlist: (workId, site) => ipcRenderer.invoke('account:removeFromWishlist', workId, site),
   addWorkById: (workId) => ipcRenderer.invoke('dlsite:addById', workId),
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
 
@@ -59,6 +70,15 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, work: WorkRecord) => cb(work);
     ipcRenderer.on('work:updated', listener);
     return () => ipcRenderer.removeListener('work:updated', listener);
+  },
+
+  onOpenStoreWorkById: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: { workId: string; site?: 'maniax' | 'home' }
+    ) => cb(payload);
+    ipcRenderer.on('store:openWorkById', listener);
+    return () => ipcRenderer.removeListener('store:openWorkById', listener);
   }
 };
 

@@ -46,6 +46,33 @@ import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
 
 type TabKey = 'store' | 'cien' | 'library' | 'wishlist' | 'cart' | 'mypage' | 'points' | 'settings';
 
+type AppNavEntry =
+  | { tab: 'store'; storeRoute: StoreRoute }
+  | { tab: 'cien'; url?: string }
+  | { tab: 'library'; workId?: string }
+  | { tab: 'wishlist' }
+  | { tab: 'cart' }
+  | { tab: 'mypage' }
+  | { tab: 'points'; url: string }
+  | { tab: 'settings' };
+
+function isSameNavEntry(a: AppNavEntry, b: AppNavEntry): boolean {
+  if (a.tab !== b.tab) return false;
+  if (a.tab === 'store' && b.tab === 'store') {
+    return JSON.stringify(a.storeRoute) === JSON.stringify(b.storeRoute);
+  }
+  if (a.tab === 'cien' && b.tab === 'cien') {
+    return (a.url || '') === (b.url || '');
+  }
+  if (a.tab === 'library' && b.tab === 'library') {
+    return (a.workId || '') === (b.workId || '');
+  }
+  if (a.tab === 'points' && b.tab === 'points') {
+    return a.url === b.url;
+  }
+  return true;
+}
+
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
   voice: '语音/ASMR',
@@ -88,7 +115,15 @@ export default function App() {
 
 function MainApp() {
   const initialHash = window.location.hash;
-  const [activeTab, setActiveTab] = useState<TabKey>(initialHash === '#main-offline' ? 'library' : 'store');
+  const [navStack, setNavStack] = useState<{ entries: AppNavEntry[]; index: number }>(() => ({
+    entries: [
+      initialHash === '#main-offline'
+        ? { tab: 'library' }
+        : { tab: 'store', storeRoute: { kind: 'top' } }
+    ],
+    index: 0
+  }));
+  const [lastStoreRoute, setLastStoreRoute] = useState<StoreRoute>({ kind: 'top' });
   const [works, setWorks] = useState<WorkRecord[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -120,31 +155,88 @@ function MainApp() {
   const [uninstallTarget, setUninstallTarget] = useState<WorkRecord | null>(null);
   const [deleteSavesChecked, setDeleteSavesChecked] = useState(false);
 
-  // Native Store navigation history stack + Ci-en webview navigation state
-  const [storeHistory, setStoreHistory] = useState<StoreRoute[]>([{ kind: 'top' }]);
-  const [storeHistoryIdx, setStoreHistoryIdx] = useState(0);
+  // Store reload & webview URL display
   const [storeReloadToken, setStoreReloadToken] = useState(0);
   const cienWebviewRef = useRef<any>(null);
-  const [cienNav, setCienNav] = useState<{
-    url: string;
-    canGoBack: boolean;
-    canGoForward: boolean;
-  }>({
-    url: 'https://ci-en.dlsite.com/',
-    canGoBack: false,
-    canGoForward: false
-  });
+  const pendingCienUrlRef = useRef<string | null>(null);
+  const isProgrammaticCienNavRef = useRef(false);
+  const activeTabRef = useRef<TabKey>('store');
+  const storeSiteRef = useRef<'maniax' | 'home'>('maniax');
+  const [cienUrlDisplay, setCienUrlDisplay] = useState('https://ci-en.dlsite.com/');
   const pointsWebviewRef = useRef<any>(null);
   const [pointsUrl, setPointsUrl] = useState('https://www.ptpt-dianshu.com/');
-  const [pointsNav, setPointsNav] = useState<{
-    url: string;
-    canGoBack: boolean;
-    canGoForward: boolean;
-  }>({
-    url: 'https://www.ptpt-dianshu.com/',
-    canGoBack: false,
-    canGoForward: false
-  });
+  const [pointsUrlDisplay, setPointsUrlDisplay] = useState('https://www.ptpt-dianshu.com/');
+
+  const currentNavEntry = navStack.entries[navStack.index] || navStack.entries[0];
+  const activeTab: TabKey = currentNavEntry.tab;
+  activeTabRef.current = activeTab;
+  storeSiteRef.current = (settings?.r18Enabled ?? true) ? 'maniax' : 'home';
+  const currentStoreRoute: StoreRoute =
+    currentNavEntry.tab === 'store' ? currentNavEntry.storeRoute : lastStoreRoute;
+
+  const applyEntrySideEffects = (entry: AppNavEntry) => {
+    if (entry.tab === 'store') {
+      setLastStoreRoute(entry.storeRoute);
+    } else if (entry.tab === 'cien') {
+      const targetUrl = entry.url || cienUrlDisplay || 'https://ci-en.dlsite.com/';
+      if (entry.url) {
+        setCienUrlDisplay(entry.url);
+        pendingCienUrlRef.current = entry.url;
+        if (cienWebviewRef.current?.loadURL) {
+          try {
+            if (cienWebviewRef.current.getURL?.() !== entry.url) {
+              isProgrammaticCienNavRef.current = true;
+              cienWebviewRef.current.loadURL(targetUrl);
+            }
+            pendingCienUrlRef.current = null;
+          } catch {
+            // Will apply on dom-ready
+          }
+        }
+      }
+    } else if (entry.tab === 'library' && entry.workId) {
+      setSelectedWorkId(entry.workId);
+    } else if (entry.tab === 'points') {
+      setPointsUrl(entry.url);
+      setPointsUrlDisplay(entry.url);
+      if (pointsWebviewRef.current?.loadURL) {
+        try {
+          if (pointsWebviewRef.current.getURL?.() !== entry.url) {
+            pointsWebviewRef.current.loadURL(entry.url);
+          }
+        } catch {
+          // Webview not ready yet
+        }
+      }
+    }
+  };
+
+  const pushNav = (next: AppNavEntry) => {
+    applyEntrySideEffects(next);
+    setNavStack((prev) => {
+      const cur = prev.entries[prev.index];
+      if (cur && isSameNavEntry(cur, next)) return prev;
+      const sliced = prev.entries.slice(0, prev.index + 1);
+      return {
+        entries: [...sliced, next],
+        index: sliced.length
+      };
+    });
+  };
+
+  const setActiveTab = (tab: TabKey, workId?: string) => {
+    if (tab === 'store') {
+      pushNav({ tab: 'store', storeRoute: lastStoreRoute });
+    } else if (tab === 'cien') {
+      pushNav({ tab: 'cien', url: cienUrlDisplay || cienHomeUrl });
+    } else if (tab === 'library') {
+      pushNav({ tab: 'library', workId: workId ?? (selectedWorkId || undefined) });
+    } else if (tab === 'points') {
+      pushNav({ tab: 'points', url: pointsUrl });
+    } else {
+      pushNav({ tab });
+    }
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -205,9 +297,37 @@ function MainApp() {
       });
     });
 
+    const offOpenStoreWork = window.dlsiteApi.onOpenStoreWorkById(async ({ workId, site }) => {
+      const targetSite = site || storeSiteRef.current;
+      showToast(`正在打开作品 ${workId}...`);
+      const fetched = await window.dlsiteApi
+        .fetchSingleStoreWork(targetSite, workId)
+        .catch(() => null);
+      const workItem = fetched || {
+        workId: workId.toUpperCase(),
+        title: workId.toUpperCase(),
+        circleName: '',
+        siteId: targetSite,
+        workType: 'other' as const,
+        dlsiteTypeCode: '',
+        coverUrl: '',
+        sampleImages: [],
+        productUrl: `https://www.dlsite.com/${targetSite}/work/=/product_id/${workId.toUpperCase()}.html`,
+        price: 0,
+        officialPrice: 0,
+        discountRate: 0,
+        tags: [],
+        summary: '',
+        remoteUpdatedAt: '',
+        isOwned: false
+      };
+      pushNav({ tab: 'store', storeRoute: { kind: 'work', work: workItem } });
+    });
+
     return () => {
       offProgress();
       offWork();
+      offOpenStoreWork();
     };
   }, []);
 
@@ -368,130 +488,159 @@ function MainApp() {
     settings?.r18Enabled === false ? 'https://ci-en.net/' : 'https://ci-en.dlsite.com/';
   const webviewKey = `${settings?.r18Enabled ?? true}-${settings?.locale ?? 'zh-cn'}`;
 
-  const currentStoreRoute = storeHistory[storeHistoryIdx] || { kind: 'top' };
   const ownedWorkIds = useMemo(() => new Set(works.map((w) => w.workId)), [works]);
 
   const navigateStore = (next: StoreRoute) => {
-    setStoreHistory((prev) => {
-      const sliced = prev.slice(0, storeHistoryIdx + 1);
-      return [...sliced, next];
-    });
-    setStoreHistoryIdx((idx) => idx + 1);
+    pushNav({ tab: 'store', storeRoute: next });
   };
 
   useEffect(() => {
-    setStoreHistory([{ kind: 'top' }]);
-    setStoreHistoryIdx(0);
+    setLastStoreRoute({ kind: 'top' });
     setStoreReloadToken((t) => t + 1);
   }, [webviewKey]);
 
   useEffect(() => {
     const el = cienWebviewRef.current;
-    if (!el) return;
-    const sync = () => {
+    const syncCien = () => {
       try {
-        setCienNav({
-          url: el.getURL?.() || cienHomeUrl,
-          canGoBack: Boolean(el.canGoBack?.()),
-          canGoForward: Boolean(el.canGoForward?.())
-        });
+        const current = el?.getURL ? el.getURL() || cienHomeUrl : cienHomeUrl;
+        setCienUrlDisplay(current);
+        if (isProgrammaticCienNavRef.current) {
+          isProgrammaticCienNavRef.current = false;
+          return;
+        }
+        if (activeTabRef.current === 'cien' && /^https?:\/\//i.test(current)) {
+          setNavStack((prev) => {
+            const cur = prev.entries[prev.index];
+            if (cur && cur.tab === 'cien' && (cur.url || '') === current) return prev;
+            const sliced = prev.entries.slice(0, prev.index + 1);
+            return {
+              entries: [...sliced, { tab: 'cien', url: current }],
+              index: sliced.length
+            };
+          });
+        }
       } catch {
-        // Webview not ready yet
+        // Not ready
       }
     };
-    el.addEventListener('did-navigate', sync);
-    el.addEventListener('did-navigate-in-page', sync);
-    el.addEventListener('did-finish-load', sync);
-    const offPoints = (() => {
-      const pEl = pointsWebviewRef.current;
-      if (!pEl) return () => {};
-      const syncP = () => {
+    const onCienDomReady = () => {
+      if (pendingCienUrlRef.current && el?.loadURL) {
+        const target = pendingCienUrlRef.current;
+        pendingCienUrlRef.current = null;
         try {
-          setPointsNav({
-            url: pEl.getURL?.() || pointsUrl,
-            canGoBack: Boolean(pEl.canGoBack?.()),
-            canGoForward: Boolean(pEl.canGoForward?.())
-          });
+          if (el.getURL?.() !== target) {
+            isProgrammaticCienNavRef.current = true;
+            el.loadURL(target);
+          }
         } catch {
-          // Not ready
+          // Ignore
         }
-      };
-      pEl.addEventListener('did-navigate', syncP);
-      pEl.addEventListener('did-navigate-in-page', syncP);
-      pEl.addEventListener('did-finish-load', syncP);
-      return () => {
-        pEl.removeEventListener('did-navigate', syncP);
-        pEl.removeEventListener('did-navigate-in-page', syncP);
-        pEl.removeEventListener('did-finish-load', syncP);
-      };
-    })();
+      }
+    };
+    if (el) {
+      el.addEventListener('dom-ready', onCienDomReady);
+      el.addEventListener('did-navigate', syncCien);
+      el.addEventListener('did-navigate-in-page', syncCien);
+      el.addEventListener('did-finish-load', syncCien);
+    }
+
+    const pEl = pointsWebviewRef.current;
+    const syncPoints = () => {
+      try {
+        if (pEl?.getURL) setPointsUrlDisplay(pEl.getURL() || pointsUrl);
+      } catch {
+        // Not ready
+      }
+    };
+    if (pEl) {
+      pEl.addEventListener('did-navigate', syncPoints);
+      pEl.addEventListener('did-navigate-in-page', syncPoints);
+      pEl.addEventListener('did-finish-load', syncPoints);
+    }
 
     return () => {
-      el.removeEventListener('did-navigate', sync);
-      el.removeEventListener('did-navigate-in-page', sync);
-      el.removeEventListener('did-finish-load', sync);
-      offPoints();
+      if (el) {
+        el.removeEventListener('dom-ready', onCienDomReady);
+        el.removeEventListener('did-navigate', syncCien);
+        el.removeEventListener('did-navigate-in-page', syncCien);
+        el.removeEventListener('did-finish-load', syncCien);
+      }
+      if (pEl) {
+        pEl.removeEventListener('did-navigate', syncPoints);
+        pEl.removeEventListener('did-navigate-in-page', syncPoints);
+        pEl.removeEventListener('did-finish-load', syncPoints);
+      }
     };
   }, [webviewKey, cienHomeUrl, pointsUrl]);
 
   const openAccountWebUrl = (url = 'https://www.ptpt-dianshu.com/') => {
-    setPointsUrl(url);
-    setPointsNav((prev) => ({ ...prev, url }));
-    setActiveTab('points');
-    if (pointsWebviewRef.current?.loadURL) {
-      try {
-        pointsWebviewRef.current.loadURL(url);
-      } catch {
-        // Fallback to src prop
-      }
-    }
+    pushNav({ tab: 'points', url });
+  };
+
+  const openCienUrl = (url: string) => {
+    pushNav({ tab: 'cien', url });
   };
 
   const isNavTab = activeTab === 'store' || activeTab === 'cien' || activeTab === 'points';
-  const canGoBack =
-    activeTab === 'store'
-      ? storeHistoryIdx > 0
-      : activeTab === 'cien'
-        ? cienNav.canGoBack
-        : activeTab === 'points'
-          ? pointsNav.canGoBack
-          : false;
-  const canGoForward =
-    activeTab === 'store'
-      ? storeHistoryIdx < storeHistory.length - 1
-      : activeTab === 'cien'
-        ? cienNav.canGoForward
-        : activeTab === 'points'
-          ? pointsNav.canGoForward
-          : false;
+  const canGoBack = navStack.index > 0;
+  const canGoForward = navStack.index < navStack.entries.length - 1;
   const activeUrlDisplay =
     activeTab === 'store'
       ? getStoreRouteUrl(storeSite, currentStoreRoute)
       : activeTab === 'cien'
-        ? cienNav.url || cienHomeUrl
+        ? cienUrlDisplay || cienHomeUrl
         : activeTab === 'points'
-          ? pointsNav.url || pointsUrl
+          ? pointsUrlDisplay || pointsUrl
           : '';
 
   const handleNavBack = () => {
-    if (activeTab === 'store' && storeHistoryIdx > 0) {
-      setStoreHistoryIdx((i) => Math.max(0, i - 1));
-    } else if (activeTab === 'cien') {
-      cienWebviewRef.current?.goBack?.();
-    } else if (activeTab === 'points') {
-      pointsWebviewRef.current?.goBack?.();
-    }
+    setNavStack((prev) => {
+      if (prev.index <= 0) return prev;
+      const nextIdx = prev.index - 1;
+      const target = prev.entries[nextIdx];
+      if (target) applyEntrySideEffects(target);
+      return { ...prev, index: nextIdx };
+    });
   };
 
   const handleNavForward = () => {
-    if (activeTab === 'store' && storeHistoryIdx < storeHistory.length - 1) {
-      setStoreHistoryIdx((i) => Math.min(storeHistory.length - 1, i + 1));
-    } else if (activeTab === 'cien') {
-      cienWebviewRef.current?.goForward?.();
-    } else if (activeTab === 'points') {
-      pointsWebviewRef.current?.goForward?.();
-    }
+    setNavStack((prev) => {
+      if (prev.index >= prev.entries.length - 1) return prev;
+      const nextIdx = prev.index + 1;
+      const target = prev.entries[nextIdx];
+      if (target) applyEntrySideEffects(target);
+      return { ...prev, index: nextIdx };
+    });
   };
+
+  // Support mouse side buttons & Alt+Left / Alt+Right just like Steam
+  useEffect(() => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        handleNavBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        handleNavForward();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleNavBack();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleNavForward();
+      }
+    };
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
 
   const handleNavReload = () => {
     if (activeTab === 'store') {
@@ -585,8 +734,7 @@ function MainApp() {
                           className="bell-item"
                           onClick={() => {
                             setBellOpen(false);
-                            setSelectedWorkId(u.workId);
-                            setActiveTab('library');
+                            setActiveTab('library', u.workId);
                           }}
                         >
                           {u.coverUrl ? (
@@ -771,15 +919,18 @@ function MainApp() {
           <StoreView
             site={storeSite}
             locale={settings?.locale}
+            r18Enabled={settings?.r18Enabled ?? true}
             route={currentStoreRoute}
             reloadToken={storeReloadToken}
             ownedWorkIds={ownedWorkIds}
             onNavigate={navigateStore}
             onOpenInLibrary={(workId) => {
-              setSelectedWorkId(workId);
-              setActiveTab('library');
+              setActiveTab('library', workId);
             }}
             onAddWorkToLibrary={handleAddById}
+            onOpenCienUrl={openCienUrl}
+            onChangeLocale={(nextLocale) => void handleSaveSettings({ locale: nextLocale })}
+            onToggleR18={(nextR18) => void handleSaveSettings({ r18Enabled: nextR18 })}
             onNotify={showToast}
           />
         </section>
@@ -794,6 +945,7 @@ function MainApp() {
             key={`cien-${webviewKey}`}
             className="official-webview"
             src={cienHomeUrl}
+            {...({ allowpopups: 'true' } as any)}
           />
         </section>
 
@@ -1172,10 +1324,14 @@ function MainApp() {
         {activeTab === 'wishlist' && (
           <CollectionView
             kind="wishlist"
+            locale={settings?.locale}
             onOpenLibraryWork={(id) => {
-              setSelectedWorkId(id);
-              setActiveTab('library');
+              setActiveTab('library', id);
             }}
+            onOpenStoreWork={(work) => {
+              navigateStore({ kind: 'work', work });
+            }}
+            onNotify={showToast}
           />
         )}
 
@@ -1183,10 +1339,14 @@ function MainApp() {
         {activeTab === 'cart' && (
           <CollectionView
             kind="cart"
+            locale={settings?.locale}
             onOpenLibraryWork={(id) => {
-              setSelectedWorkId(id);
-              setActiveTab('library');
+              setActiveTab('library', id);
             }}
+            onOpenStoreWork={(work) => {
+              navigateStore({ kind: 'work', work });
+            }}
+            onNotify={showToast}
           />
         )}
 

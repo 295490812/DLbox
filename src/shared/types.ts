@@ -120,7 +120,16 @@ export type StoreFeedMode =
   | 'announce'
   | 'calendar'
   | 'cn'
-  | 'search';
+  | 'search'
+  | 'indie'
+  | 'adv'
+  | 'rpg'
+  | 'sln'
+  | 'act'
+  | 'other_game'
+  | 'music'
+  | 'material'
+  | 'software';
 
 export type StoreSearchScope = 'all' | 'game' | 'video' | 'voice' | 'comic' | 'cg' | 'tool';
 export type StoreSortOrder = 'trend' | 'dl_d' | 'release_d' | 'price_a' | 'price_d' | 'rate_d';
@@ -142,6 +151,10 @@ export interface StoreWorkItem {
   workId: string;
   title: string;
   circleName: string;
+  makerId?: string;
+  siteId?: string;
+  bulkbuyKey?: string;
+  bulkbuyTitle?: string;
   workType: WorkType;
   dlsiteTypeCode: string;
   coverUrl: string;
@@ -160,6 +173,77 @@ export interface StoreWorkItem {
   summary: string;
   remoteUpdatedAt: string;
   isOwned: boolean;
+  isTranslated?: boolean;
+  releaseNote?: string;
+}
+
+export interface StoreWorkContentSection {
+  heading?: string;
+  images: string[];
+  text: string;
+}
+
+export interface StoreWorkSpecRow {
+  label: string;
+  value: string;
+  linkType?: 'circle' | 'search';
+  items?: string[];
+}
+
+export interface StoreWorkReview {
+  id: string;
+  author: string;
+  title: string;
+  text: string;
+  rating: number;
+  date: string;
+  goodCount: number;
+  isPurchased: boolean;
+  spoiler: boolean;
+}
+
+export interface StoreWorkUpdateEntry {
+  date: string;
+  fileName?: string;
+  fileSize?: string;
+  note?: string;
+}
+
+export interface StoreCircleProfile {
+  makerId: string;
+  circleName: string;
+  site: StoreSite;
+  description?: string;
+  cienUrl?: string;
+  totalWorks: number;
+  works: StoreWorkItem[];
+}
+
+export interface StoreWorkDetail {
+  workId: string;
+  title: string;
+  circleName: string;
+  makerId?: string;
+  productUrl: string;
+  coverUrl: string;
+  sampleImages: string[];
+  specs: StoreWorkSpecRow[];
+  creators?: { role: string; names: string[] }[];
+  sections: StoreWorkContentSection[];
+  updates?: StoreWorkUpdateEntry[];
+  reviews?: StoreWorkReview[];
+  circleWorks?: StoreWorkItem[];
+  alsoBoughtWorks?: StoreWorkItem[];
+  ratingBreakdown?: Record<string, number>;
+  trialUrl?: string;
+  trialSize?: string;
+  fileSize?: string;
+  releaseDate?: string;
+  updateDate?: string;
+  dlCount?: number;
+  rateAverage?: number;
+  rateCount?: number;
+  reviewCount?: number;
 }
 
 export interface StoreHomeData {
@@ -192,6 +276,33 @@ export interface UserProfile {
   displayName: string;
   avatarUrl: string;
   points?: number;
+}
+
+export interface OwnedCoupon {
+  id: string;
+  title: string;
+  discountText: string;
+  expiresAt?: string;
+  conditionText?: string;
+  targetUrl?: string;
+  makerIds?: string[];
+  workIds?: string[];
+  titleKeywords?: string[];
+  siteScopes?: string[];
+  workTypes?: WorkType[];
+  minPriceJpy?: number;
+  maxPriceJpy?: number;
+  translatedOnly?: boolean;
+  excludeSale?: boolean;
+  r18Only?: boolean;
+  allAgesOnly?: boolean;
+  strictNoMatch?: boolean;
+}
+
+export interface WishlistData {
+  items: StoreWorkItem[];
+  totalCount: number;
+  coupons: OwnedCoupon[];
 }
 
 export interface UpgradeNotification {
@@ -233,13 +344,28 @@ export interface DlsiteClientApi {
     query?: string,
     filters?: StoreSearchFilters
   ) => Promise<StoreWorkItem[]>;
+  fetchStoreWorkDetail: (site: StoreSite, workId: string) => Promise<StoreWorkDetail>;
+  fetchSingleStoreWork: (site: StoreSite, workId: string) => Promise<StoreWorkItem | null>;
+  fetchCircleProfile: (
+    site: StoreSite,
+    makerId: string,
+    order?: StoreSortOrder,
+    page?: number,
+    lang?: string
+  ) => Promise<StoreCircleProfile>;
+  followCircle: (site: StoreSite, makerId: string) => Promise<{ ok: boolean; message: string }>;
+  translateTexts: (texts: string[], targetLocale: AppLocale) => Promise<string[]>;
   fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
   getUserProfile: () => Promise<UserProfile>;
   fetchUpgradeNotifications: () => Promise<UpgradeNotification[]>;
   fetchWishlist: () => Promise<StoreWorkItem[]>;
+  fetchWishlistData: (limit?: number) => Promise<WishlistData>;
   fetchCart: () => Promise<StoreWorkItem[]>;
+  getCartAndWishlistIds: () => Promise<{ cartIds: string[]; wishlistIds: string[] }>;
   addToCart: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
+  removeFromCart: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
   addToWishlist: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
+  removeFromWishlist: (workId: string, site: StoreSite) => Promise<{ ok: boolean; message: string }>;
   addWorkById: (workId: string) => Promise<WorkRecord>;
   scanLocalLibrary: (folderPath?: string) => Promise<{ imported: number; updated: number; message: string }>;
 
@@ -266,4 +392,5 @@ export interface DlsiteClientApi {
   // Events
   onDownloadProgress: (cb: (event: DownloadProgressEvent) => void) => () => void;
   onWorkUpdated: (cb: (work: WorkRecord) => void) => () => void;
+  onOpenStoreWorkById: (cb: (payload: { workId: string; site?: StoreSite }) => void) => () => void;
 }

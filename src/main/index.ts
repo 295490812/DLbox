@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, net, session, shell } from 'electron';
 import type {
+  AppLocale,
   AppSettings,
   CienFeedMode,
   LoginResult,
@@ -19,7 +20,11 @@ import {
   fetchCart,
   fetchUpgradeNotifications,
   fetchWishlist,
-  getUserProfile
+  fetchWishlistData,
+  getCartAndWishlistIds,
+  getUserProfile,
+  removeFromCart,
+  removeFromWishlist
 } from './dlsiteAccount';
 import {
   checkAllInstalledUpdates,
@@ -30,7 +35,16 @@ import {
   logoutDlsite,
   syncOwnedLibrary
 } from './dlsite';
-import { clearStoreCache, fetchStoreFeed, fetchStoreHome } from './store';
+import {
+  clearStoreCache,
+  fetchCircleProfile,
+  fetchSingleProduct,
+  fetchStoreFeed,
+  fetchStoreHome,
+  fetchStoreWorkDetail,
+  followCircle
+} from './store';
+import { translateTexts } from './translate';
 import {
   installOrUpdateWork,
   removeWorkCompletely,
@@ -337,16 +351,41 @@ function registerIpcHandlers(): void {
     (_e, site: StoreSite, mode: StoreFeedMode, query?: string, filters?: StoreSearchFilters) =>
       fetchStoreFeed(site, mode, query, filters)
   );
+  ipcMain.handle('store:workDetail', (_e, site: StoreSite, workId: string) =>
+    fetchStoreWorkDetail(site, workId)
+  );
+  ipcMain.handle('store:singleWork', (_e, site: StoreSite, workId: string) =>
+    fetchSingleProduct(site, workId)
+  );
+  ipcMain.handle(
+    'store:circleProfile',
+    (_e, site: StoreSite, makerId: string, order?: string, page?: number, lang?: string) =>
+      fetchCircleProfile(site, makerId, order as any, page, lang)
+  );
+  ipcMain.handle('store:followCircle', (_e, site: StoreSite, makerId: string) =>
+    followCircle(site, makerId)
+  );
+  ipcMain.handle('translate:texts', (_e, texts: string[], targetLocale: AppLocale) =>
+    translateTexts(texts, targetLocale)
+  );
   ipcMain.handle('cien:feed', (_e, mode: CienFeedMode, query?: string) => fetchCienFeed(mode, query));
   ipcMain.handle('account:profile', () => getUserProfile());
   ipcMain.handle('account:upgrades', () => fetchUpgradeNotifications());
   ipcMain.handle('account:wishlist', () => fetchWishlist());
+  ipcMain.handle('account:wishlistData', (_e, limit?: number) => fetchWishlistData(limit));
   ipcMain.handle('account:cart', () => fetchCart());
+  ipcMain.handle('account:cartAndWishlistIds', () => getCartAndWishlistIds());
   ipcMain.handle('account:addToCart', (_e, workId: string, site: StoreSite) =>
     addToCart(workId, site)
   );
+  ipcMain.handle('account:removeFromCart', (_e, workId: string, site: StoreSite) =>
+    removeFromCart(workId, site)
+  );
   ipcMain.handle('account:addToWishlist', (_e, workId: string, site: StoreSite) =>
     addToWishlist(workId, site)
+  );
+  ipcMain.handle('account:removeFromWishlist', (_e, workId: string, site: StoreSite) =>
+    removeFromWishlist(workId, site)
   );
 
   ipcMain.handle('dlsite:addById', async (_e, workId: string) => {
@@ -397,6 +436,54 @@ function registerIpcHandlers(): void {
     return { ok: res.ok, message: res.message };
   });
 }
+
+function extractDlsiteWorkFromUrl(url: string): { workId: string; site?: StoreSite } | null {
+  if (!/(?:dlsite\.com|dlaf\.jp)/i.test(url)) return null;
+  const idMatch =
+    url.match(/(?:product_id|workno|\/id)[=/]([RVB]J\d{6,9})/i) ||
+    url.match(/\b([RVB]J\d{6,9})\b/i);
+  if (!idMatch?.[1]) return null;
+  const workId = idMatch[1].toUpperCase();
+  const slugMatch = url.match(/(?:dlsite\.com|dlaf\.jp)\/([a-z]+)\//i);
+  const slug = (slugMatch?.[1] || '').toLowerCase();
+  const site: StoreSite | undefined =
+    slug === 'home' || slug === 'soft' || slug === 'app' || slug === 'comic'
+      ? 'home'
+      : slug
+        ? 'maniax'
+        : undefined;
+  return { workId, site };
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() !== 'webview') return;
+
+  contents.setWindowOpenHandler(({ url }) => {
+    const workHit = extractDlsiteWorkFromUrl(url);
+    if (workHit && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('store:openWorkById', workHit);
+      return { action: 'deny' };
+    }
+    if (/^https?:\/\/ci-en\.(?:dlsite\.com|net)\//i.test(url)) {
+      void contents.loadURL(url);
+      return { action: 'deny' };
+    }
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  contents.on('will-navigate', (navEvent, url) => {
+    const currentUrl = contents.getURL() || '';
+    if (!/ci-en\.(?:dlsite\.com|net)/i.test(currentUrl)) return;
+    const workHit = extractDlsiteWorkFromUrl(url);
+    if (workHit && mainWindow && !mainWindow.isDestroyed()) {
+      navEvent.preventDefault();
+      mainWindow.webContents.send('store:openWorkById', workHit);
+    }
+  });
+});
 
 app.whenReady().then(async () => {
   await initDatabase();
