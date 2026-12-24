@@ -29,22 +29,48 @@ async function fetchAuthedHtml(url: string): Promise<string> {
   return res.text();
 }
 
-function parsePointsFromText(text: string): number | undefined {
+function parsePointsFromText(text: string, allowLoosePt = false): number | undefined {
   if (!text) return undefined;
   const patterns = [
-    /"(?:available_point|current_point|user_point|total_point|point)"\s*:\s*(\d+)/i,
-    /(?:点数|ポイント|Points?)\s*[:：]?\s*(?:<[^>]+>\s*)*([0-9,]+)\s*(?:<[^>]+>\s*)*pt\b/i,
-    /class="[^"]*point[^"]*"[^>]*>\s*([0-9,]+)\s*(?:<[^>]+>\s*)*(?:pt)?/i,
-    /\b([0-9,]{1,9})\s*pt\b/i
+    /"(?:available_point|current_point|user_point|total_point|hold_point|point_balance)"\s*:\s*"?(\d{1,10})"?/i,
+    /(?:持有|保有|所持|拥有|可用|当前|剩余)(?:点数|ポイント|DLポイント|Points?)\s*[:：]?\s*(?:<[^>]+>\s*)*([0-9][0-9,]{0,9})\s*(?:<[^>]+>\s*)*pt\b/i,
+    /class="[^"]*(?:point_num|point_total|user_point|dl_point|mypage_point|header_point)[^"]*"[^>]*>\s*(?:<[^>]+>\s*)*([0-9][0-9,]{0,9})\s*(?:<[^>]+>\s*)*(?:pt|円)?/i,
+    /data-(?:point|user-point)="([0-9,]{1,10})"/i
   ];
+  if (allowLoosePt) {
+    patterns.push(/(?:点数|ポイント|Points?)\s*[:：]?\s*(?:<[^>]+>\s*)*([0-9][0-9,]{0,9})\s*(?:<[^>]+>\s*)*pt\b/i);
+    patterns.push(/\b([1-9][0-9,]{0,8})\s*pt\b/i);
+  }
   for (const re of patterns) {
     const m = text.match(re);
     if (m?.[1]) {
       const n = Number(m[1].replace(/,/g, ''));
-      if (!Number.isNaN(n)) return n;
+      if (!Number.isNaN(n) && n >= 0) return n;
     }
   }
   return undefined;
+}
+
+function parseDisplayNameFromHtml(html: string): string {
+  if (!html) return '';
+  const patterns = [
+    /"(?:nickname|user_name|member_name|display_name|account_name)"\s*:\s*"([^"\\]{1,40})"/i,
+    /class="[^"]*(?:account_name|user_name|mypage_name|nickname|member_name|header_user_name)[^"]*"[^>]*>\s*([^<]{1,40})\s*</i,
+    /data-(?:user-name|nickname|login-id)="([^"]{1,40})"/i,
+    /"(?:login_id|customer_id)"\s*:\s*"([^"\\]{1,40})"/i,
+    /(?:你好|欢迎)[，,、\s]*([^<\r\n]{1,30})(?:先生|小姐|さん|！|!)?/,
+    /([^\s<>「」『』]{1,30})\s*さん/
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m?.[1]) {
+      const cleaned = m[1].replace(/\s+/g, ' ').trim();
+      if (cleaned && !/^(?:guest|ゲスト|游客|未登录|login|null|undefined)$/i.test(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+  return '';
 }
 
 async function fetchProfileViaHiddenWindow(): Promise<{
@@ -54,6 +80,7 @@ async function fetchProfileViaHiddenWindow(): Promise<{
 }> {
   return new Promise((resolve) => {
     let settled = false;
+    let triedPointPage = false;
     const win = new BrowserWindow({
       show: false,
       width: 1100,
@@ -64,62 +91,84 @@ async function fetchProfileViaHiddenWindow(): Promise<{
       }
     });
 
+    const partial: { displayName?: string; avatarUrl?: string; points?: number } = {};
+
     const finish = (res: { displayName?: string; avatarUrl?: string; points?: number }) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       if (!win.isDestroyed()) win.destroy();
       resolve(res);
     };
 
-    const timer = setTimeout(() => finish({}), 9000);
+    const timer = setTimeout(() => finish(partial), 12000);
 
     win.webContents.on('did-finish-load', async () => {
       try {
-        for (let attempt = 0; attempt < 8; attempt++) {
+        for (let attempt = 0; attempt < 6; attempt++) {
           if (settled || win.isDestroyed()) return;
           const result = (await win.webContents.executeJavaScript(`
             (() => {
               const text = (document.body && document.body.innerText) || '';
               let points = null;
-              const m1 = text.match(/(?:点数|ポイント|Points?)\\s*[:：]?\\s*([0-9,]+)\\s*pt/i);
+              const m1 = text.match(/(?:持有|保有|所持|拥有|可用|当前|剩余)?(?:点数|ポイント|DLポイント|Points?)\\s*[:：]?\\s*([0-9,]+)\\s*pt/i);
               const m2 = text.match(/([0-9,]+)\\s*pt\\b/i);
               const raw = (m1 && m1[1]) || (m2 && m2[1]);
               if (raw) points = Number(raw.replace(/,/g, ''));
 
-              const nameEl = document.querySelector('[class*="account_name"], [class*="user_name"], [class*="nickname"], .user_name, .mypage_name');
-              const displayName = nameEl ? (nameEl.textContent || '').trim() : '';
+              let displayName = '';
+              const nameEl = document.querySelector('[class*="account_name"], [class*="user_name"], [class*="nickname"], [class*="member_name"], .user_name, .mypage_name, .user_id');
+              if (nameEl) displayName = (nameEl.textContent || '').trim();
+              if (!displayName) {
+                const gm = text.match(/(?:你好|欢迎)[，,、\\s]*([^\\r\\n]{1,24})(?:先生|小姐|さん|！|!)?/) || text.match(/([^\\s「」『』]{1,24})\\s*さん/);
+                if (gm && gm[1]) displayName = gm[1].trim();
+              }
+              if (/^(?:guest|ゲスト|游客|未登录)$/i.test(displayName)) displayName = '';
+
               const avatarEl = document.querySelector('img[class*="avatar"], img[class*="user_icon"], img[class*="account_icon"]');
               const avatarUrl = avatarEl ? (avatarEl.getAttribute('src') || '') : '';
-              return { points, displayName, avatarUrl };
+              return { points, displayName, avatarUrl, url: location.href };
             })()
-          `)) as { points: number | null; displayName: string; avatarUrl: string };
+          `)) as { points: number | null; displayName: string; avatarUrl: string; url: string };
 
-          if (result && (result.points !== null || result.displayName)) {
-            clearTimeout(timer);
-            finish({
-              points: result.points !== null ? result.points : undefined,
-              displayName: result.displayName || undefined,
-              avatarUrl: result.avatarUrl
-                ? result.avatarUrl.startsWith('//')
-                  ? `https:${result.avatarUrl}`
-                  : result.avatarUrl
-                : undefined
-            });
-            return;
+          if (result) {
+            if (result.points !== null && partial.points === undefined) {
+              partial.points = result.points;
+            }
+            if (result.displayName && !partial.displayName) {
+              partial.displayName = result.displayName;
+            }
+            if (result.avatarUrl && !partial.avatarUrl) {
+              partial.avatarUrl = result.avatarUrl.startsWith('//')
+                ? `https:${result.avatarUrl}`
+                : result.avatarUrl;
+            }
+            if (partial.points !== undefined && partial.displayName) {
+              finish(partial);
+              return;
+            }
           }
-          await new Promise((r) => setTimeout(r, 450));
+          await new Promise((r) => setTimeout(r, 400));
         }
-        clearTimeout(timer);
-        finish({});
+
+        if (partial.points === undefined && !triedPointPage && !settled && !win.isDestroyed()) {
+          triedPointPage = true;
+          void win.loadURL('https://www.dlsite.com/home/mypage/point');
+          return;
+        }
+        finish(partial);
       } catch {
-        clearTimeout(timer);
-        finish({});
+        finish(partial);
       }
     });
 
     win.webContents.on('did-fail-load', () => {
-      clearTimeout(timer);
-      finish({});
+      if (!triedPointPage) {
+        triedPointPage = true;
+        void win.loadURL('https://www.dlsite.com/home/mypage/point');
+        return;
+      }
+      finish(partial);
     });
 
     void win.loadURL('https://www.dlsite.com/home/mypage');
@@ -137,45 +186,87 @@ export async function getUserProfile(): Promise<UserProfile> {
   let points: number | undefined;
 
   try {
-    const [mypageHtml, pointHtml] = await Promise.all([
-      fetchAuthedHtml('https://www.dlsite.com/home/mypage'),
-      fetchAuthedHtml('https://www.dlsite.com/home/mypage/point')
-    ]);
-
-    if (pointHtml) {
-      points = parsePointsFromText(pointHtml);
+    // 1. Fast JSON check via member status API
+    const memberStatusUrls = [
+      'https://www.dlsite.com/home/load/member/status',
+      'https://www.dlsite.com/maniax/load/member/status'
+    ];
+    for (const msUrl of memberStatusUrls) {
+      try {
+        const res = await session.defaultSession.fetch(msUrl, {
+          credentials: 'include',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+            'X-Requested-With': 'XMLHttpRequest'
+          }
+        });
+        if (!res.ok) continue;
+        const json = (await res.json()) as Record<string, any>;
+        if (json.login_id === null && json.customer_id === null) {
+          return { loggedIn: false, displayName: '未登录', avatarUrl: '', points: undefined };
+        }
+        if (points === undefined) {
+          for (const k of ['available_point', 'user_point', 'total_point', 'hold_point', 'point']) {
+            if (json[k] !== undefined && json[k] !== null && !Number.isNaN(Number(json[k]))) {
+              points = Number(json[k]);
+              break;
+            }
+          }
+        }
+        if (displayName === 'DLsite 用户') {
+          for (const k of ['nickname', 'user_name', 'member_name', 'display_name', 'login_id', 'customer_id']) {
+            const v = json[k];
+            if (typeof v === 'string' && v.trim()) {
+              displayName = v.trim();
+              break;
+            }
+          }
+        }
+        if (!avatarUrl && typeof json.avatar_url === 'string' && json.avatar_url) {
+          avatarUrl = json.avatar_url.startsWith('//') ? `https:${json.avatar_url}` : json.avatar_url;
+        }
+      } catch {
+        // Continue to HTML fallback
+      }
     }
 
-    if (mypageHtml) {
-      const nameMatch =
-        mypageHtml.match(
-          /class="[^"]*(?:account_name|user_name|mypage_name|nickname)[^"]*"[^>]*>([^<]{1,40})</i
-        ) ||
-        mypageHtml.match(/"customer_id"\s*:\s*"([^"]{1,40})"/i) ||
-        mypageHtml.match(/欢迎[，,\s]*([^<\n]{1,30})/) ||
-        mypageHtml.match(/([^\s<>]{1,30})さん/);
+    // 2. HTML fetch fallback from mypage & point pages
+    if (points === undefined || displayName === 'DLsite 用户') {
+      const [mypageHtml, pointHtml] = await Promise.all([
+        fetchAuthedHtml('https://www.dlsite.com/home/mypage'),
+        fetchAuthedHtml('https://www.dlsite.com/home/mypage/point')
+      ]);
 
-      if (nameMatch?.[1]) {
-        const cleaned = nameMatch[1].replace(/\s+/g, ' ').trim();
-        if (cleaned) displayName = cleaned;
+      if (points === undefined && pointHtml) {
+        points = parsePointsFromText(pointHtml, true);
       }
 
-      const avatarMatch = mypageHtml.match(
-        /class="[^"]*(?:avatar|user_icon|account_icon)[^"]*"[^>]*src="([^"]+)"/i
-      );
-      if (avatarMatch?.[1]) {
-        avatarUrl = avatarMatch[1].startsWith('//') ? `https:${avatarMatch[1]}` : avatarMatch[1];
-      }
+      if (mypageHtml) {
+        if (displayName === 'DLsite 用户') {
+          const parsedName = parseDisplayNameFromHtml(mypageHtml);
+          if (parsedName) displayName = parsedName;
+        }
 
-      if (points === undefined) {
-        points = parsePointsFromText(mypageHtml);
+        if (!avatarUrl) {
+          const avatarMatch = mypageHtml.match(
+            /class="[^"]*(?:avatar|user_icon|account_icon)[^"]*"[^>]*src="([^"]+)"/i
+          );
+          if (avatarMatch?.[1]) {
+            avatarUrl = avatarMatch[1].startsWith('//') ? `https:${avatarMatch[1]}` : avatarMatch[1];
+          }
+        }
+
+        if (points === undefined) {
+          points = parsePointsFromText(mypageHtml);
+        }
       }
     }
 
-    // Fallback to hidden BrowserWindow if points are rendered client-side via Vue/JS
-    if (points === undefined) {
+    // 3. Hidden Chromium window fallback when pages require JS/Cloudflare
+    if (points === undefined || displayName === 'DLsite 用户') {
       const domProfile = await fetchProfileViaHiddenWindow();
-      if (domProfile.points !== undefined) points = domProfile.points;
+      if (points === undefined && domProfile.points !== undefined) points = domProfile.points;
       if (displayName === 'DLsite 用户' && domProfile.displayName) {
         displayName = domProfile.displayName;
       }
@@ -466,7 +557,9 @@ async function postCartAjax(
   params: Record<string, string>,
   needCsrf: boolean
 ): Promise<{ ok: boolean; code: string; msg: string }> {
-  const csrfToken = needCsrf ? await getDlsiteCsrfToken(site) : null;
+  const csrfToken = needCsrf
+    ? (await getDlsiteCsrfToken(site)) || (await getDlsiteCsrfToken(site === 'maniax' ? 'home' : 'maniax'))
+    : null;
   const body = new URLSearchParams(params).toString();
   const res = await session.defaultSession.fetch(`https://www.dlsite.com/${site}/cart/ajax`, {
     method: 'POST',
@@ -485,9 +578,27 @@ async function postCartAjax(
   if (!res.ok) {
     return { ok: false, code: '-1', msg: `HTTP ${res.status}` };
   }
-  const xml = await res.text();
-  const codeMatch = xml.match(/<result_code>([^<]*)<\/result_code>/i);
-  const msgMatch = xml.match(/<res_msg>([^<]*)<\/res_msg>/i);
+  const raw = await res.text();
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const json = JSON.parse(trimmed) as {
+        result_code?: string | number;
+        code?: string | number;
+        res_msg?: string;
+        msg?: string;
+        message?: string;
+        status?: string;
+      };
+      const code = String(json.result_code ?? json.code ?? (json.status === 'ok' ? '0' : '-1'));
+      const msg = json.res_msg || json.msg || json.message || '';
+      return { ok: code !== '-1' && json.status !== 'error', code, msg };
+    } catch {
+      // Fall through to XML parsing
+    }
+  }
+  const codeMatch = raw.match(/<result_code>([^<]*)<\/result_code>/i);
+  const msgMatch = raw.match(/<res_msg>([^<]*)<\/res_msg>/i);
   const code = codeMatch?.[1]?.trim() ?? '-1';
   const msg = msgMatch?.[1]?.trim() ?? '';
   return { ok: code !== '-1', code, msg };

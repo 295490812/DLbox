@@ -1112,14 +1112,18 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               </span>
             </button>
 
-            {/* User Avatar & Name (click -> MyPage) */}
+            {/* User Avatar & Name (click -> MyPage if logged in, otherwise return to Login) */}
             <button
               className={`user-profile-chip clickable ${activeTab === 'mypage' ? 'active' : ''}`}
               onClick={() => {
+                if (!loginStatus.loggedIn) {
+                  void window.dlsiteApi.logout();
+                  return;
+                }
                 setMyPageSubView('home');
                 setActiveTab('mypage');
               }}
-              title={`进入 ${userProfile.displayName} 的个人主页`}
+              title={loginStatus.loggedIn ? `进入 ${userProfile.displayName} 的个人主页` : '点击返回登录界面'}
             >
               {userProfile.avatarUrl ? (
                 <img className="user-avatar" src={userProfile.avatarUrl} alt={userProfile.displayName} />
@@ -2415,7 +2419,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   checked={settings.proxyEnabled}
                   onChange={(e) => handleSaveSettings({ proxyEnabled: e.target.checked })}
                 />
-                <span>启用本地代理访问 DLsite</span>
+                <span>启用自定义本地代理（关闭时自动跟随系统代理 / 全局梯子）</span>
               </label>
               <div className="form-group">
                 <span className="form-label">代理地址（默认 127.0.0.1:7890）</span>

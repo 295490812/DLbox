@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
+import { app, safeStorage } from 'electron';
 import initSqlJs, { Database } from 'sql.js';
-import type { AppSettings, WorkRecord } from '../shared/types';
+import type { AppSettings, SavedLoginCredentials, WorkRecord } from '../shared/types';
 
 let db: Database | null = null;
 let dbFilePath = '';
@@ -10,7 +10,7 @@ let dbFilePath = '';
 function getDefaultSettings(): AppSettings {
   const baseDataDir = path.join(app.getPath('userData'), 'DLsiteClientData');
   return {
-    proxyEnabled: true,
+    proxyEnabled: false,
     proxyUrl: 'http://127.0.0.1:7890',
     r18Enabled: true,
     locale: 'zh-cn',
@@ -401,4 +401,67 @@ export function clearDownloadHistory(): import('../shared/types').DownloadHistor
   ]);
   persistDb();
   return [];
+}
+
+interface StoredLoginRecord {
+  rememberAccount: boolean;
+  rememberPassword: boolean;
+  loginId: string;
+  passwordEnc?: string;
+  passwordPlain?: string;
+}
+
+export function getSavedLoginCredentials(): SavedLoginCredentials {
+  const fallback: SavedLoginCredentials = {
+    rememberAccount: true,
+    rememberPassword: false,
+    loginId: '',
+    password: ''
+  };
+  const row = queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['saved_login_credentials']);
+  if (!row?.value) return fallback;
+  try {
+    const parsed = JSON.parse(row.value) as StoredLoginRecord;
+    const rememberAccount = Boolean(parsed.rememberAccount);
+    const rememberPassword = rememberAccount && Boolean(parsed.rememberPassword);
+    const loginId = rememberAccount ? String(parsed.loginId || '') : '';
+    let password = '';
+    if (rememberPassword) {
+      if (parsed.passwordEnc && safeStorage.isEncryptionAvailable()) {
+        try {
+          password = safeStorage.decryptString(Buffer.from(parsed.passwordEnc, 'base64'));
+        } catch {
+          password = '';
+        }
+      } else if (parsed.passwordPlain) {
+        password = String(parsed.passwordPlain);
+      }
+    }
+    return { rememberAccount, rememberPassword, loginId, password };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveSavedLoginCredentials(creds: SavedLoginCredentials): void {
+  const rememberAccount = Boolean(creds.rememberAccount);
+  const rememberPassword = rememberAccount && Boolean(creds.rememberPassword);
+  const loginId = rememberAccount ? String(creds.loginId || '').trim() : '';
+  const record: StoredLoginRecord = {
+    rememberAccount,
+    rememberPassword,
+    loginId
+  };
+  if (rememberPassword && creds.password) {
+    if (safeStorage.isEncryptionAvailable()) {
+      record.passwordEnc = safeStorage.encryptString(creds.password).toString('base64');
+    } else {
+      record.passwordPlain = creds.password;
+    }
+  }
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'saved_login_credentials',
+    JSON.stringify(record)
+  ]);
+  persistDb();
 }

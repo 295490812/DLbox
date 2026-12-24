@@ -9,6 +9,7 @@ import type {
   LibraryCollection,
   LoginResult,
   OAuthProvider,
+  SavedLoginCredentials,
   StoreFeedMode,
   StoreFloor,
   StoreSearchFilters,
@@ -21,11 +22,13 @@ import {
   deleteDownloadHistoryItem,
   getDownloadHistory,
   getLibraryCollections,
+  getSavedLoginCredentials,
   getSettings,
   getWork,
   initDatabase,
   listWorks,
   saveLibraryCollections,
+  saveSavedLoginCredentials,
   saveSettings,
   upsertWork
 } from './db';
@@ -78,13 +81,16 @@ let mainWindow: BrowserWindow | null = null;
 let loginWindow: BrowserWindow | null = null;
 
 async function applyProxySettings(settings: AppSettings): Promise<void> {
+  session.defaultSession.setUserAgent(
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+  );
   if (settings.proxyEnabled && settings.proxyUrl.trim()) {
     await session.defaultSession.setProxy({
       proxyRules: settings.proxyUrl.trim(),
       proxyBypassRules: 'localhost,127.0.0.1'
     });
   } else {
-    await session.defaultSession.setProxy({ mode: 'direct' });
+    await session.defaultSession.setProxy({ mode: 'system' });
   }
 
   // Apply DLsite locale & R18 cookies
@@ -307,11 +313,16 @@ function registerIpcHandlers(): void {
 
   // Auth & Window transitions
   ipcMain.handle('dlsite:loginStatus', () => getLoginStatus());
+  ipcMain.handle('dlsite:getSavedLogin', () => getSavedLoginCredentials());
+  ipcMain.handle('dlsite:saveSavedLogin', (_e, creds: SavedLoginCredentials) => {
+    saveSavedLoginCredentials(creds);
+  });
 
   ipcMain.handle('dlsite:loginWithPassword', async (_e, loginId: string, password: string): Promise<LoginResult> => {
     const res = await loginWithPassword(loginId, password);
     if (res.ok) {
       await createMainWindow('main-loggedin');
+      void backfillCienCovers();
       if (loginWindow && !loginWindow.isDestroyed()) {
         loginWindow.close();
       }
@@ -889,19 +900,12 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   registerWebviewDownloadCapture();
 
-  const login = await getLoginStatus();
-  if (login.loggedIn) {
-    await createMainWindow('main');
-    void backfillCienCovers();
-  } else {
-    await createLoginWindow();
-  }
+  // Always start at the login screen on app launch
+  await createLoginWindow();
 
   app.on('activate', async () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      const currentLogin = await getLoginStatus();
-      if (currentLogin.loggedIn) await createMainWindow('main');
-      else await createLoginWindow();
+      await createLoginWindow();
     }
   });
 });

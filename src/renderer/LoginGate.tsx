@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Loader2, X } from 'lucide-react';
 import type { OAuthProvider } from '../shared/types';
 
@@ -12,13 +12,61 @@ const OAUTH_PROVIDERS: { id: OAuthProvider; label: string; badge: string; accent
   { id: 'mixi', label: '用 mixi 登录', badge: 'm', accent: '#d1ad5a' }
 ];
 
+const sanitizeAsciiInput = (val: string) => val.replace(/[^\x21-\x7E]/g, '');
+
 export default function LoginGate() {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberAccount, setRememberAccount] = useState(true);
+  const [rememberPassword, setRememberPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const idMirrorRef = useRef<HTMLDivElement>(null);
+  const pwMirrorRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    void window.dlsiteApi
+      .getSavedLogin()
+      .then((saved) => {
+        setRememberAccount(saved.rememberAccount);
+        setRememberPassword(saved.rememberAccount && saved.rememberPassword);
+        if (saved.rememberAccount && saved.loginId) {
+          setLoginId(sanitizeAsciiInput(saved.loginId));
+        }
+        if (saved.rememberAccount && saved.rememberPassword && saved.password) {
+          setPassword(sanitizeAsciiInput(saved.password));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const persistLoginPrefs = (nextAcc: boolean, nextPw: boolean, nextId = loginId, nextPass = password) => {
+    const cleanId = nextAcc ? nextId.trim() : '';
+    const cleanPass = nextAcc && nextPw ? nextPass : '';
+    void window.dlsiteApi
+      .saveSavedLogin({
+        rememberAccount: nextAcc,
+        rememberPassword: nextAcc && nextPw,
+        loginId: cleanId,
+        password: cleanPass
+      })
+      .catch(() => {});
+  };
+
+  const handleToggleRememberAccount = (checked: boolean) => {
+    const nextPw = checked ? rememberPassword : false;
+    setRememberAccount(checked);
+    setRememberPassword(nextPw);
+    persistLoginPrefs(checked, nextPw);
+  };
+
+  const handleToggleRememberPassword = (checked: boolean) => {
+    const nextAcc = checked ? true : rememberAccount;
+    setRememberAccount(nextAcc);
+    setRememberPassword(checked);
+    persistLoginPrefs(nextAcc, checked);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,6 +74,7 @@ export default function LoginGate() {
       setErrorMsg('请输入登录 ID 和密码');
       return;
     }
+    persistLoginPrefs(rememberAccount, rememberPassword, loginId, password);
     setErrorMsg('');
     setSubmitting(true);
     try {
@@ -77,30 +126,58 @@ export default function LoginGate() {
             <label className="native-label" htmlFor="dlsite-login-id">
               登录 ID
             </label>
-            <input
-              id="dlsite-login-id"
-              className="native-input"
-              type="text"
-              autoFocus
-              autoComplete="username"
-              value={loginId}
-              onChange={(e) => setLoginId(e.target.value)}
-              disabled={submitting}
-            />
+            <div className="native-ascii-wrap">
+              <div ref={idMirrorRef} className="native-ascii-mirror" aria-hidden="true">
+                {loginId}
+              </div>
+              <input
+                id="dlsite-login-id"
+                className="native-input native-ascii-input"
+                type="password"
+                lang="en"
+                autoFocus
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={loginId}
+                onChange={(e) => setLoginId(sanitizeAsciiInput(e.target.value))}
+                onScroll={(e) => {
+                  if (idMirrorRef.current) idMirrorRef.current.scrollLeft = e.currentTarget.scrollLeft;
+                }}
+                disabled={submitting}
+              />
+            </div>
           </div>
 
           <div className="native-field">
             <label className="native-label" htmlFor="dlsite-password">
               密码
             </label>
-            <div className="native-password-wrap">
+            <div className="native-password-wrap native-ascii-wrap">
+              {showPassword && (
+                <div
+                  ref={pwMirrorRef}
+                  className="native-ascii-mirror native-password-mirror"
+                  aria-hidden="true"
+                >
+                  {password}
+                </div>
+              )}
               <input
                 id="dlsite-password"
-                className="native-input native-password-input"
-                type={showPassword ? 'text' : 'password'}
+                className={`native-input native-password-input${showPassword ? ' native-ascii-input' : ''}`}
+                type="password"
+                lang="en"
                 autoComplete="current-password"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => setPassword(sanitizeAsciiInput(e.target.value))}
+                onScroll={(e) => {
+                  if (pwMirrorRef.current) pwMirrorRef.current.scrollLeft = e.currentTarget.scrollLeft;
+                }}
                 disabled={submitting}
               />
               <button
@@ -115,15 +192,26 @@ export default function LoginGate() {
             </div>
           </div>
 
-          <label className="native-remember">
-            <input
-              type="checkbox"
-              checked={rememberMe}
-              onChange={(e) => setRememberMe(e.target.checked)}
-              disabled={submitting}
-            />
-            <span>记住我</span>
-          </label>
+          <div className="native-remember-row">
+            <label className="native-remember">
+              <input
+                type="checkbox"
+                checked={rememberAccount}
+                onChange={(e) => handleToggleRememberAccount(e.target.checked)}
+                disabled={submitting}
+              />
+              <span>记住账号</span>
+            </label>
+            <label className="native-remember">
+              <input
+                type="checkbox"
+                checked={rememberPassword}
+                onChange={(e) => handleToggleRememberPassword(e.target.checked)}
+                disabled={submitting}
+              />
+              <span>记住密码</span>
+            </label>
+          </div>
 
           <button type="submit" className="native-submit-btn" disabled={submitting}>
             {submitting ? (

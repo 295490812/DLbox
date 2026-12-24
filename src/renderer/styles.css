@@ -1050,7 +1050,51 @@ body,
   padding-right: 40px;
 }
 
+.native-ascii-wrap {
+  position: relative;
+  width: 100%;
+  background: #ffffff;
+  border-radius: 5px;
+}
+
+.native-ascii-mirror {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 13px;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 14px;
+  letter-spacing: 0;
+  color: #111827;
+  white-space: pre;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.native-password-mirror {
+  padding-right: 40px;
+}
+
+.native-ascii-input {
+  position: relative;
+  z-index: 2;
+  background: transparent !important;
+  color: transparent !important;
+  caret-color: #111827;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 14px;
+  letter-spacing: 0;
+}
+
+.native-ascii-input::selection {
+  background: rgba(0, 115, 204, 0.22);
+  color: transparent;
+}
+
 .native-eye-btn {
+  z-index: 3;
   position: absolute;
   right: 8px;
   background: transparent;
@@ -1065,6 +1109,12 @@ body,
 
 .native-eye-btn:hover {
   color: #111827;
+}
+
+.native-remember-row {
+  display: flex;
+  align-items: center;
+  gap: 20px;
 }
 
 .native-remember {

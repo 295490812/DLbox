@@ -11,6 +11,8 @@ const api: DlsiteClientApi = {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
 
   getLoginStatus: () => ipcRenderer.invoke('dlsite:loginStatus'),
+  getSavedLogin: () => ipcRenderer.invoke('dlsite:getSavedLogin'),
+  saveSavedLogin: (creds) => ipcRenderer.invoke('dlsite:saveSavedLogin', creds),
   loginWithPassword: (loginId, password) =>
     ipcRenderer.invoke('dlsite:loginWithPassword', loginId, password),
   loginWithProvider: (provider) => ipcRenderer.invoke('dlsite:loginWithProvider', provider),

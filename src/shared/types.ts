@@ -440,6 +440,13 @@ export interface UpgradeNotification {
   updateComment?: string;
 }
 
+export interface SavedLoginCredentials {
+  rememberAccount: boolean;
+  rememberPassword: boolean;
+  loginId: string;
+  password: string;
+}
+
 export interface DlsiteClientApi {
   // Settings
   getSettings: () => Promise<AppSettings>;
@@ -452,6 +459,8 @@ export interface DlsiteClientApi {
 
   // Auth & DLsite sync
   getLoginStatus: () => Promise<LoginStatus>;
+  getSavedLogin: () => Promise<SavedLoginCredentials>;
+  saveSavedLogin: (creds: SavedLoginCredentials) => Promise<void>;
   loginWithPassword: (loginId: string, password: string) => Promise<LoginResult>;
   loginWithProvider: (provider: OAuthProvider) => Promise<LoginResult>;
   logout: () => Promise<{ ok: boolean }>;
