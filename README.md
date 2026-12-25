@@ -1,15 +1,15 @@
-# DLsite Client
+# DLbox
 
-一款类 Steam 体验的 DLsite Windows 桌面端客户端（Electron + React + TypeScript + SQLite）：集成了原生商店浏览、已购作品库与本地导入管理、Steam 式 DLC / 翻译补丁与多版本切换、下载断点暂停/恢复、Locale Emulator 日区转区启动，以及支持 300% 音量增益与 KTV 桌面悬浮字幕的原生 DLsite Play 音声/动画/漫画播放器。
+**DLbox** 是一款类 Steam 体验的 DLsite Windows 桌面端客户端（Electron + React + TypeScript + SQLite）：集成了原生商店浏览、已购作品库与本地导入管理、Steam 式 DLC / 翻译补丁与多版本切换、下载断点暂停/恢复、Locale Emulator 日区转区启动，以及支持 300% 音量增益与 KTV 桌面悬浮字幕的原生 DLsite Play 音声/动画/漫画播放器。
 
 ## 下载与使用
 
 前往右侧 **Releases** 页面下载最新 Windows 构建产物：
 
-- **安装版**：`DLsite-Client-Setup-0.1.1.exe`（NSIS 安装包，支持自选安装目录、桌面与开始菜单快捷方式）
-- **免安装便携版**：`DLsite-Client-Portable-0.1.1.zip`（解压后直接运行 `DLsite Client.exe`）
+- **安装版**：`DLbox-Setup-0.2.0.exe`（NSIS 安装包，支持自选安装目录、桌面与开始菜单快捷方式）
+- **免安装便携版**：`DLbox-Portable-0.2.0.zip`（解压后直接运行 `DLbox.exe`）
 
-> 所有账号登录态、本地数据库、游戏库与加密凭据均保存在当前系统的 `%APPDATA%\dlsite-client\` 目录下，不会写入程序目录。记住密码功能使用 Windows DPAPI（Electron `safeStorage`）系统级加密。
+> 所有账号登录态、本地数据库、游戏库与加密凭据均保存在当前系统的 `%APPDATA%\dlbox\` 目录下（从旧版 `dlsite-client` 升级时会自动兼容读取原有 `%APPDATA%\dlsite-client\` 数据，无需重新登录），不会写入程序目录。记住密码功能使用 Windows DPAPI（Electron `safeStorage`）系统级加密。
 
 ## 核心功能
 

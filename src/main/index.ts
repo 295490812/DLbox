@@ -72,6 +72,21 @@ protocol.registerSchemesAsPrivileged([
     }
   }
 ]);
+
+// Preserve legacy userData directory (%APPDATA%\dlsite-client) when upgrading from dlsite-client -> DLbox
+try {
+  const appDataDir = app.getPath('appData');
+  const legacyUserData = path.join(appDataDir, 'dlsite-client');
+  const newUserData = path.join(appDataDir, 'dlbox');
+  if (
+    fs.existsSync(path.join(legacyUserData, 'dlsite-client.sqlite')) &&
+    !fs.existsSync(path.join(newUserData, 'dlsite-client.sqlite'))
+  ) {
+    app.setPath('userData', legacyUserData);
+  }
+} catch {
+  // Ignore userData fallback check error
+}
 import {
   addToCart,
   addToWishlist,
@@ -276,7 +291,7 @@ function ensureTray(): void {
   if (appTray) return;
   try {
     appTray = new Tray(createTrayIcon());
-    appTray.setToolTip('DLsite Client');
+    appTray.setToolTip('DLbox');
     appTray.on('click', () => showMainWindowFromTray());
     appTray.on('double-click', () => showMainWindowFromTray());
     appTray.setContextMenu(
@@ -531,7 +546,7 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
     center: true,
     frame: false,
     backgroundColor: '#e8eef5',
-    title: 'DLsite Client',
+    title: 'DLbox',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),

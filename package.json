@@ -1,7 +1,7 @@
 {
-  "name": "dlsite-client",
-  "version": "0.1.1",
-  "description": "Steam-like desktop client for DLsite",
+  "name": "dlbox",
+  "version": "0.2.0",
+  "description": "DLbox — Steam-like Windows desktop client for DLsite",
   "main": "dist-electron/main/index.js",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"npm run build:electron && wait-on http://127.0.0.1:5173 && electron .\"",
@@ -15,8 +15,8 @@
     "dist:portable": "npm run build && electron-builder --win zip"
   },
   "build": {
-    "appId": "com.dlsite.client",
-    "productName": "DLsite Client",
+    "appId": "com.dlbox.app",
+    "productName": "DLbox",
     "directories": {
       "output": "release"
     },
@@ -45,7 +45,7 @@
     ],
     "win": {
       "icon": "resources/icon.ico",
-      "artifactName": "DLsite-Client-Portable-${version}.${ext}",
+      "artifactName": "DLbox-Portable-${version}.${ext}",
       "target": [
         {
           "target": "nsis",
@@ -66,7 +66,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "artifactName": "DLsite-Client-Setup-${version}.exe"
+      "artifactName": "DLbox-Setup-${version}.exe"
     }
   },
   "dependencies": {
