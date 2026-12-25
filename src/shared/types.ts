@@ -18,6 +18,38 @@ export type SaveEngine =
   | 'custom'
   | 'unknown';
 
+export interface WorkVersionSlot {
+  id: string;
+  label: string;
+  installDir: string;
+  exePath: string;
+  addedAt: string;
+}
+
+export interface UnownedDlcRecord {
+  workId: string;
+  parentWorkId: string;
+  title: string;
+  circleName: string;
+  siteId: StoreSite;
+  coverUrl: string;
+  productUrl: string;
+  price: number;
+  officialPrice: number;
+  priceCny?: number;
+  officialPriceCny?: number;
+  discountRate: number;
+  detectedAt: string;
+}
+
+export interface DlcDiscoveryResult {
+  ok: boolean;
+  message: string;
+  scannedCircles: number;
+  foundCount: number;
+  itemsByParent: Record<string, UnownedDlcRecord[]>;
+}
+
 export interface WorkRecord {
   workId: string;
   title: string;
@@ -44,6 +76,8 @@ export interface WorkRecord {
   isOwned: boolean;
   libraryCategory?: LibraryCategory;
   downloadUrl?: string;
+  parentWorkId?: string;
+  versions?: WorkVersionSlot[];
   createdAt: string;
 }
 
@@ -81,8 +115,17 @@ export interface ImportLocalWorkInput {
   category: 'trial_cien' | 'local';
   folderPath: string;
   title?: string;
-  workType?: WorkType;
+  workType?: WorkType | 'auto';
   rjId?: string;
+  coverPath?: string;
+  linkWorkId?: string;
+}
+
+export interface LocalFolderMatchResult {
+  workId: string;
+  title: string;
+  coverUrl: string;
+  score: number;
 }
 
 export type AppLocale = 'zh-cn' | 'zh-tw' | 'ja-jp' | 'en-us';
@@ -105,6 +148,7 @@ export interface DownloadProgressEvent {
   receivedBytes?: number;
   totalBytes?: number;
   message: string;
+  paused?: boolean;
 }
 
 export interface GameScreenshotItem {
@@ -590,6 +634,23 @@ export interface DlsiteClientApi {
   // Library
   listWorks: () => Promise<WorkRecord[]>;
   importLocalWork: (input: ImportLocalWorkInput) => Promise<WorkRecord>;
+  matchLocalFolder: (folderPath: string) => Promise<LocalFolderMatchResult | null>;
+  setWorkCover: (workId: string, options: { filePath?: string; rjId?: string }) => Promise<WorkRecord>;
+  getDiscoveredDlcs: () => Promise<Record<string, UnownedDlcRecord[]>>;
+  scanUnownedDlcs: () => Promise<DlcDiscoveryResult>;
+  setWorkParent: (workId: string, parentWorkId: string) => Promise<WorkRecord>;
+  addWorkVersion: (workId: string, folderPath: string, label?: string) => Promise<WorkRecord>;
+  switchWorkVersion: (workId: string, versionId: string) => Promise<WorkRecord>;
+  removeWorkVersion: (workId: string, versionId: string) => Promise<WorkRecord>;
+  installDlcIntoBase: (
+    dlcWorkId: string,
+    baseWorkId: string,
+    customSourcePath?: string
+  ) => Promise<{ ok: boolean; message: string }>;
+  applyPatchToWork: (
+    baseWorkId: string,
+    sourcePath: string
+  ) => Promise<{ ok: boolean; message: string }>;
   getCollections: () => Promise<LibraryCollection[]>;
   saveCollections: (collections: LibraryCollection[]) => Promise<LibraryCollection[]>;
   updateWorkConfig: (
@@ -609,6 +670,8 @@ export interface DlsiteClientApi {
   getDownloadHistory: () => Promise<DownloadHistoryItem[]>;
   deleteDownloadHistoryItem: (id: string) => Promise<DownloadHistoryItem[]>;
   clearDownloadHistory: () => Promise<DownloadHistoryItem[]>;
+  pauseDownload: (workId: string) => Promise<{ ok: boolean; paused: boolean }>;
+  resumeDownload: (workId: string) => Promise<{ ok: boolean; paused: boolean }>;
   checkUpdate: (workId: string) => Promise<UpdateCheckResult>;
   checkAllUpdates: () => Promise<UpdateCheckResult[]>;
   uninstallWork: (workId: string, deleteSaves: boolean) => Promise<{ ok: boolean; message: string }>;

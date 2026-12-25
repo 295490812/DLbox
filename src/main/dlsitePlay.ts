@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { app, net, session } from 'electron';
 import type { MediaViewerPayload, PlayMediaKind, PlayTreeNode, PlayWorkContentResult } from '../shared/types';
+import { getWork } from './db';
 import { ensureDlsitePlaySession } from './dlsite';
 
 const playCookieCache = new Map<string, string>();
@@ -34,6 +36,11 @@ function inferMimeFromName(nameOrUrl: string): string {
   if (clean.endsWith('.png')) return 'image/png';
   if (clean.endsWith('.webp')) return 'image/webp';
   if (clean.endsWith('.gif')) return 'image/gif';
+  if (clean.endsWith('.bmp')) return 'image/bmp';
+  if (clean.endsWith('.opus')) return 'audio/opus';
+  if (clean.endsWith('.txt') || clean.endsWith('.lrc') || clean.endsWith('.srt') || clean.endsWith('.vtt') || clean.endsWith('.md')) {
+    return 'text/plain; charset=utf-8';
+  }
   if (clean.endsWith('.html') || clean.endsWith('.htm')) return 'text/html; charset=utf-8';
   return '';
 }
@@ -705,6 +712,136 @@ function resolveFileMeta(
 }
 
 /**
+ * Serves a local installed media file over dlsite-play://local-file with Range (206) support.
+ */
+export function serveLocalPlayFile(
+  localPath: string,
+  method: string,
+  rangeHeader: string | null
+): Response {
+  const stat = fs.statSync(localPath);
+  const totalSize = stat.size;
+  const mime = inferMimeFromName(localPath);
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': mime,
+    'Accept-Ranges': 'bytes',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store'
+  };
+
+  if (method.toUpperCase() === 'HEAD') {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        'Content-Length': String(totalSize)
+      }
+    });
+  }
+
+  if (rangeHeader) {
+    const match = rangeHeader.match(/bytes=(\d*)-(\d*)/i);
+    if (match) {
+      let start = match[1] ? Number(match[1]) : 0;
+      let end = match[2] ? Number(match[2]) : totalSize - 1;
+      if (!match[1] && match[2]) {
+        // Suffix byte range: bytes=-N
+        const suffix = Number(match[2]);
+        start = Math.max(0, totalSize - suffix);
+        end = totalSize - 1;
+      }
+      if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= totalSize) {
+        return new Response('Range Not Satisfiable', {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            'Content-Range': `bytes */${totalSize}`
+          }
+        });
+      }
+      end = Math.min(end, totalSize - 1);
+      const chunkSize = end - start + 1;
+      const stream = Readable.toWeb(fs.createReadStream(localPath, { start, end })) as ReadableStream;
+      return new Response(stream, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+          'Content-Length': String(chunkSize)
+        }
+      });
+    }
+  }
+
+  const stream = Readable.toWeb(fs.createReadStream(localPath)) as ReadableStream;
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      'Content-Length': String(totalSize)
+    }
+  });
+}
+
+function buildLocalWorkContent(workId: string, installDir: string): PlayWorkContentResult {
+  let totalFiles = 0;
+  const walkDir = (dir: string, relPrefix: string): PlayTreeNode[] => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+    const nodes: PlayTreeNode[] = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === '__MACOSX') continue;
+      const fullPath = path.join(dir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        const children = walkDir(fullPath, relPath);
+        if (children.length > 0) {
+          nodes.push({
+            type: 'folder',
+            name: entry.name,
+            path: relPath,
+            children
+          });
+        }
+      } else if (entry.isFile()) {
+        totalFiles += 1;
+        let fileSize: number | undefined;
+        try {
+          fileSize = fs.statSync(fullPath).size;
+        } catch {
+          // ignore
+        }
+        nodes.push({
+          type: 'file',
+          name: entry.name,
+          path: relPath,
+          mediaKind: inferMediaKindFromName(entry.name),
+          mediaUrl: `dlsite-play://local-file?path=${encodeURIComponent(fullPath)}`,
+          fileSize
+        });
+      }
+    }
+    return nodes;
+  };
+
+  const tree = walkDir(installDir, '');
+  return {
+    ok: true,
+    workId,
+    tree,
+    totalFiles
+  };
+}
+
+/**
  * Fetches the signed DLsite Play folder/file tree (ziptree.json) for native in-app playback/reading.
  */
 export async function fetchPlayWorkContent(workId: string): Promise<PlayWorkContentResult> {
@@ -713,8 +850,26 @@ export async function fetchPlayWorkContent(workId: string): Promise<PlayWorkCont
     return { ok: false, workId: id, tree: [], totalFiles: 0, message: '无效的作品编号' };
   }
 
+  const localWork = getWork(id);
+  const hasLocalDir = Boolean(localWork?.installDir && fs.existsSync(localWork.installDir));
+  if (localWork && (!localWork.isOwned || !/^[RVB]J\d{6,8}$/i.test(id))) {
+    if (hasLocalDir && localWork.installDir) {
+      return buildLocalWorkContent(id, localWork.installDir);
+    }
+    return {
+      ok: false,
+      workId: id,
+      tree: [],
+      totalFiles: 0,
+      message: '请先下载安装后再在本地播放'
+    };
+  }
+
   const auth = await ensureDlsitePlaySession();
   if (!auth.ok) {
+    if (hasLocalDir && localWork?.installDir) {
+      return buildLocalWorkContent(id, localWork.installDir);
+    }
     return {
       ok: false,
       workId: id,
@@ -736,6 +891,9 @@ export async function fetchPlayWorkContent(workId: string): Promise<PlayWorkCont
     });
 
     if (!signRes.ok) {
+      if (hasLocalDir && localWork?.installDir) {
+        return buildLocalWorkContent(id, localWork.installDir);
+      }
       return {
         ok: false,
         workId: id,

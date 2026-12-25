@@ -53,12 +53,14 @@ import type {
   DownloadProgressEvent,
   LibraryCategory,
   LibraryCollection,
+  LocalFolderMatchResult,
   LoginStatus,
   GameScreenshotItem,
   SaveVaultInfo,
   StoreSite,
   StoreWorkUpdateEntry,
   StoreWorkItem,
+  UnownedDlcRecord,
   UpgradeNotification,
   UserProfile,
   WorkRecord,
@@ -103,6 +105,19 @@ function isSameNavEntry(a: AppNavEntry, b: AppNavEntry): boolean {
 
 const WORK_TYPE_LABELS: Record<WorkType, string> = {
   game: '游戏',
+  voice: '语音/ASMR',
+  video: '动画',
+  comic: '漫画/CG',
+  other: '其他'
+};
+
+type LibraryFilterType = WorkType | 'dlc';
+
+const LIBRARY_FILTER_ORDER: LibraryFilterType[] = ['game', 'dlc', 'voice', 'video', 'comic', 'other'];
+
+const LIBRARY_FILTER_LABELS: Record<LibraryFilterType, string> = {
+  game: '游戏',
+  dlc: 'DLC/翻译补丁',
   voice: '语音/ASMR',
   video: '动画',
   comic: '漫画/CG',
@@ -156,6 +171,92 @@ function isOnlineViewableWork(work: WorkRecord): boolean {
     return true;
   }
   return Boolean(work.dlsiteTypeCode && ONLINE_VIEWABLE_TYPE_CODES.has(work.dlsiteTypeCode.toUpperCase()));
+}
+
+function isMediaBrowserWork(work: WorkRecord): boolean {
+  if (isOnlineViewableWork(work)) return true;
+  if (work.status === 'installed' && work.installDir) {
+    if (
+      work.workType === 'voice' ||
+      work.workType === 'video' ||
+      work.workType === 'comic' ||
+      (work.workType === 'other' && !work.exePath)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const DLC_TITLE_RE =
+  /\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)|追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)パッチ|(?:^|[\s_\-[（(【])パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁/i;
+
+function normalizeDlcKey(raw: string): string {
+  return (raw || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(/[\s\-_~!！?？。、,.·・:：;；'"“”‘’/\\|()（）[\]【】「」『』<>《》+～〜]+/g, '');
+}
+
+function extractPrimaryTitle(title: string): string {
+  const stripped = (title || '')
+    .replace(/^(?:\s*(?:\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）)\s*)+/g, '')
+    .trim();
+  const split = stripped.split(/\s*(?:〜|~|～|―|—|\s-\s|：|:|「|『)\s*/)[0]?.trim() || stripped;
+  return split.length >= 2 ? split : stripped;
+}
+
+function extractDlcBasePrefix(title: string): string {
+  const m = (title || '').match(
+    /^([\s\S]+?)(?:[\s_\-[（(【]+(?:\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)|追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)|(?:追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁))/i
+  );
+  return m?.[1]?.trim() || '';
+}
+
+function extractDlcBaseKeys(title: string): string[] {
+  const raw = title || '';
+  const candidates: string[] = [];
+
+  // 1. Infix/suffix DLC: "Base Title DLC Subname"
+  const beforeInfix = extractDlcBasePrefix(raw);
+  if (beforeInfix) {
+    candidates.push(beforeInfix, extractPrimaryTitle(beforeInfix));
+  }
+
+  // 2. Prefix DLC: "【DLC】Base Title ...", "[DLC] Base Title", "DLC: Base Title"
+  const withoutLeadingDlc = raw
+    .replace(
+      /^\s*(?:[\s_\-[（(【]*(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|append|拡張パック|拡張データ|expansion|ファンディスク|fandisc|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁|patch)(?:[.\s#＃-]?\d+)?[\s_\-\]）)】:：]*)+/i,
+      ''
+    )
+    .trim();
+  if (withoutLeadingDlc && withoutLeadingDlc !== raw.trim()) {
+    candidates.push(withoutLeadingDlc, extractPrimaryTitle(withoutLeadingDlc));
+  }
+
+  // 3. Fallback: strip all DLC keywords & bracketed tags
+  const strippedAll = raw
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(
+      /(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)(?:[.\s#＃-]?\d+)?|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)/gi,
+      ' '
+    )
+    .trim();
+  if (strippedAll) {
+    candidates.push(strippedAll, extractPrimaryTitle(strippedAll));
+  }
+
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const c of candidates) {
+    const k = normalizeDlcKey(c);
+    if (k.length >= 2 && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  }
+  return keys;
 }
 
 function getOnlineViewLabel(work: WorkRecord): string {
@@ -255,9 +356,13 @@ function MainApp() {
   // Library Steam-style view & filters
   const [libraryViewMode, setLibraryViewMode] = useState<'home' | 'detail'>('home');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTypes, setSelectedTypes] = useState<WorkType[]>(['game']);
+  const [selectedTypes, setSelectedTypes] = useState<LibraryFilterType[]>(['game']);
   const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
   const typeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [discoveredDlcsByParent, setDiscoveredDlcsByParent] = useState<
+    Record<string, UnownedDlcRecord[]>
+  >({});
+  const [scanningUnownedDlcs, setScanningUnownedDlcs] = useState(false);
   const [groupByCollections, setGroupByCollections] = useState(true);
   const [groupByCategory, setGroupByCategory] = useState(true);
   const [sortByRecent, setSortByRecent] = useState(false);
@@ -289,9 +394,21 @@ function MainApp() {
   const [importModalCategory, setImportModalCategory] = useState<'trial_cien' | 'local' | null>(null);
   const [importFolder, setImportFolder] = useState('');
   const [importTitle, setImportTitle] = useState('');
-  const [importWorkType, setImportWorkType] = useState<WorkType>('game');
+  const [importWorkType, setImportWorkType] = useState<WorkType | 'auto'>('auto');
   const [importRjId, setImportRjId] = useState('');
+  const [importCoverPath, setImportCoverPath] = useState('');
+  const [importMatch, setImportMatch] = useState<LocalFolderMatchResult | null>(null);
+  const [importLinkToMatched, setImportLinkToMatched] = useState(true);
   const [importingLocal, setImportingLocal] = useState(false);
+
+  // Manual cover change modal
+  const [coverModalWork, setCoverModalWork] = useState<WorkRecord | null>(null);
+  const [coverRjInput, setCoverRjInput] = useState('');
+  const [coverBusy, setCoverBusy] = useState(false);
+
+  // Manual DLC parent link modal
+  const [dlcLinkModalWork, setDlcLinkModalWork] = useState<WorkRecord | null>(null);
+  const [dlcLinkSearch, setDlcLinkSearch] = useState('');
 
   // Uninstall confirmation modal
   const [uninstallTarget, setUninstallTarget] = useState<WorkRecord | null>(null);
@@ -426,8 +543,12 @@ function MainApp() {
   };
 
   const refreshLibrary = async () => {
-    const list = await window.dlsiteApi.listWorks();
+    const [list, discDlcs] = await Promise.all([
+      window.dlsiteApi.listWorks(),
+      window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>))
+    ]);
     setWorks(list);
+    setDiscoveredDlcsByParent(discDlcs);
     if (!selectedWorkId && list.length > 0) {
       setSelectedWorkId(list[0].workId);
     }
@@ -435,17 +556,19 @@ function MainApp() {
 
   useEffect(() => {
     (async () => {
-      const [s, list, login, profile, savedCols, dlHist] = await Promise.all([
+      const [s, list, login, profile, savedCols, dlHist, discDlcs] = await Promise.all([
         window.dlsiteApi.getSettings(),
         window.dlsiteApi.listWorks(),
         window.dlsiteApi.getLoginStatus(),
         window.dlsiteApi.getUserProfile(),
         window.dlsiteApi.getCollections().catch(() => [] as LibraryCollection[]),
-        window.dlsiteApi.getDownloadHistory().catch(() => [] as DownloadHistoryItem[])
+        window.dlsiteApi.getDownloadHistory().catch(() => [] as DownloadHistoryItem[]),
+        window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>))
       ]);
       setSettings(s);
       setCollections(savedCols);
       setDownloadHistory(dlHist);
+      setDiscoveredDlcsByParent(discDlcs);
       setCachedR18(s.r18Enabled);
       setCachedLocale(s.locale);
       try {
@@ -520,6 +643,99 @@ function MainApp() {
     [works, selectedWorkId]
   );
 
+  const { dlcParentById, dlcChildrenByParentId } = useMemo(() => {
+    const byId = new Map<string, WorkRecord>();
+    for (const w of works) byId.set(w.workId.toUpperCase(), w);
+
+    const baseCandidates = works
+      .filter((w) => !DLC_TITLE_RE.test(w.title || ''))
+      .map((w) => ({
+        work: w,
+        norm: normalizeDlcKey(w.title || ''),
+        primary: normalizeDlcKey(extractPrimaryTitle(w.title || ''))
+      }))
+      .filter((x) => x.norm.length >= 2);
+
+    const parentMap = new Map<string, WorkRecord>();
+    const childrenMap = new Map<string, WorkRecord[]>();
+
+    for (const w of works) {
+      let parent: WorkRecord | null = null;
+      if (w.parentWorkId === '__NONE__') {
+        parent = null;
+      } else if (w.parentWorkId) {
+        const explicit = byId.get(w.parentWorkId.toUpperCase());
+        if (explicit && explicit.workId !== w.workId) parent = explicit;
+      } else if (DLC_TITLE_RE.test(w.title || '')) {
+        const dlcKeys = extractDlcBaseKeys(w.title || '');
+        if (dlcKeys.length > 0) {
+          let best: { work: WorkRecord; score: number } | null = null;
+          for (const cand of baseCandidates) {
+            if (cand.work.workId === w.workId) continue;
+            const sameCircle = Boolean(
+              w.circleName && cand.work.circleName && w.circleName === cand.work.circleName
+            );
+            let score = 0;
+            const candKeys = cand.primary && cand.primary !== cand.norm ? [cand.norm, cand.primary] : [cand.norm];
+            for (const dk of dlcKeys) {
+              for (const ck of candKeys) {
+                if (ck === dk) {
+                  score = Math.max(score, ck === cand.norm ? 100 : 96);
+                } else if (ck.length >= 4 && dk.length >= 4) {
+                  if (dk.startsWith(ck) || ck.startsWith(dk)) {
+                    const minLen = Math.min(ck.length, dk.length);
+                    const maxLen = Math.max(ck.length, dk.length);
+                    const ratio = minLen / maxLen;
+                    if (sameCircle && minLen >= 4) {
+                      score = Math.max(score, 82 + Math.round(ratio * 12));
+                    } else if (ratio >= 0.65 || minLen >= 8) {
+                      score = Math.max(score, Math.round(ratio * 92));
+                    }
+                  } else if (ck.includes(dk) || dk.includes(ck)) {
+                    const ratio = Math.min(ck.length, dk.length) / Math.max(ck.length, dk.length);
+                    if (ratio >= 0.7 || (sameCircle && Math.min(ck.length, dk.length) >= 6)) {
+                      score = Math.max(score, Math.round(ratio * 88));
+                    }
+                  }
+                }
+              }
+            }
+            if (score > 0 && sameCircle) {
+              score += 12;
+            }
+            if (score > 0 && (!best || score > best.score)) {
+              best = { work: cand.work, score };
+            }
+          }
+          if (best) parent = best.work;
+        }
+      }
+
+      if (parent) {
+        parentMap.set(w.workId, parent);
+        const list = childrenMap.get(parent.workId) || [];
+        list.push(w);
+        childrenMap.set(parent.workId, list);
+      }
+    }
+
+    return { dlcParentById: parentMap, dlcChildrenByParentId: childrenMap };
+  }, [works]);
+
+  const selectedDlcParent = selectedWork ? dlcParentById.get(selectedWork.workId) || null : null;
+  const selectedDlcs = selectedWork ? dlcChildrenByParentId.get(selectedWork.workId) || [] : [];
+  const selectedUnownedDlcs = useMemo(() => {
+    if (!selectedWork || selectedDlcParent) return [];
+    const raw = discoveredDlcsByParent[selectedWork.workId.toUpperCase()] || [];
+    if (raw.length === 0) return [];
+    const ownedSet = new Set(
+      works
+        .filter((w) => w.isOwned || w.status === 'installed')
+        .map((w) => w.workId.toUpperCase())
+    );
+    return raw.filter((d) => !ownedSet.has(d.workId.toUpperCase()));
+  }, [selectedWork, selectedDlcParent, discoveredDlcsByParent, works]);
+
   useEffect(() => {
     if (!selectedWork) {
       setVaultInfo(null);
@@ -549,13 +765,21 @@ function MainApp() {
     return 'dlsite';
   };
 
+  const getWorkFilterType = (w: WorkRecord): LibraryFilterType => {
+    if (w.parentWorkId !== '__NONE__' && (dlcParentById.has(w.workId) || DLC_TITLE_RE.test(w.title || ''))) {
+      return 'dlc';
+    }
+    return w.workType;
+  };
+
   const workTypeCounts = useMemo(() => {
-    const counts: Record<WorkType, number> = { game: 0, voice: 0, video: 0, comic: 0, other: 0 };
+    const counts: Record<LibraryFilterType, number> = { game: 0, dlc: 0, voice: 0, video: 0, comic: 0, other: 0 };
     for (const w of works) {
-      counts[w.workType] = (counts[w.workType] || 0) + 1;
+      const ft = getWorkFilterType(w);
+      counts[ft] = (counts[ft] || 0) + 1;
     }
     return counts;
-  }, [works]);
+  }, [works, dlcParentById]);
 
   const handleOpenLibraryWorkDetail = (w: WorkRecord) => {
     const id = w.workId.toUpperCase();
@@ -614,7 +838,7 @@ function MainApp() {
     }
   };
 
-  const toggleWorkType = (t: WorkType) => {
+  const toggleWorkType = (t: LibraryFilterType) => {
     setSelectedTypes((prev) => {
       if (prev.includes(t)) {
         const next = prev.filter((x) => x !== t);
@@ -625,9 +849,8 @@ function MainApp() {
   };
 
   const typeDropdownLabel = useMemo(() => {
-    if (selectedTypes.length === 5 || selectedTypes.length === 0) return '全部作品';
-    const order: WorkType[] = ['game', 'voice', 'video', 'comic', 'other'];
-    const labels = order.filter((t) => selectedTypes.includes(t)).map((t) => WORK_TYPE_LABELS[t]);
+    if (selectedTypes.length === LIBRARY_FILTER_ORDER.length || selectedTypes.length === 0) return '全部作品';
+    const labels = LIBRARY_FILTER_ORDER.filter((t) => selectedTypes.includes(t)).map((t) => LIBRARY_FILTER_LABELS[t]);
     if (labels.length <= 2) return labels.join('、');
     return `${labels.slice(0, 2).join('、')} +${labels.length - 2}`;
   }, [selectedTypes]);
@@ -683,7 +906,13 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
   const filteredWorks = useMemo(() => {
     const typeSet = new Set(selectedTypes);
     const list = works.filter((w) => {
-      if (typeSet.size > 0 && typeSet.size < 5 && !typeSet.has(w.workType)) return false;
+      if (
+        typeSet.size > 0 &&
+        typeSet.size < LIBRARY_FILTER_ORDER.length &&
+        !typeSet.has(getWorkFilterType(w))
+      ) {
+        return false;
+      }
       if (onlyInstalled && w.status !== 'installed') return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -703,7 +932,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
       });
     }
     return [...list].sort(compareWorksByInitial);
-  }, [works, selectedTypes, onlyInstalled, searchQuery, sortByRecent]);
+  }, [works, selectedTypes, onlyInstalled, searchQuery, sortByRecent, dlcParentById]);
 
   const groupedFilteredWorks = useMemo(() => {
     const groups: Record<LibraryCategory, WorkRecord[]> = {
@@ -819,8 +1048,11 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     setImportModalCategory(category);
     setImportFolder('');
     setImportTitle('');
-    setImportWorkType('game');
+    setImportWorkType('auto');
     setImportRjId('');
+    setImportCoverPath('');
+    setImportMatch(null);
+    setImportLinkToMatched(true);
   };
 
   const handleConfirmImportLocal = async () => {
@@ -830,18 +1062,21 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     }
     setImportingLocal(true);
     try {
+      const shouldLink = Boolean(importMatch && importLinkToMatched);
       const added = await window.dlsiteApi.importLocalWork({
         category: importModalCategory,
         folderPath: importFolder.trim(),
         title: importTitle.trim() || undefined,
         workType: importWorkType,
-        rjId: importRjId.trim() || undefined
+        rjId: importRjId.trim() || undefined,
+        coverPath: importCoverPath.trim() || undefined,
+        linkWorkId: shouldLink ? importMatch?.workId : undefined
       });
       await refreshLibrary();
       setSelectedWorkId(added.workId);
       setLibraryViewMode('detail');
       setImportModalCategory(null);
-      showToast(`已导入：${added.title}`);
+      showToast(shouldLink ? `已关联到库中作品：${added.title}` : `已导入：${added.title}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
     } finally {
@@ -859,12 +1094,59 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     }
   };
 
+  const handleScanUnownedDlcs = async (silentStart = false) => {
+    if (scanningUnownedDlcs) return;
+    setScanningUnownedDlcs(true);
+    if (!silentStart) {
+      showToast('正在按社团检索未拥有的 DLC...');
+    }
+    try {
+      const dlcRes = await window.dlsiteApi.scanUnownedDlcs();
+      await refreshLibrary();
+      setDiscoveredDlcsByParent(dlcRes.itemsByParent || {});
+      showToast(dlcRes.message);
+    } catch (err) {
+      if (!silentStart) {
+        showToast(err instanceof Error ? err.message : '检索未拥有 DLC 失败');
+      }
+    } finally {
+      setScanningUnownedDlcs(false);
+    }
+  };
+
+  const handleOpenUnownedDlcInStore = (dlc: UnownedDlcRecord) => {
+    const workItem: StoreWorkItem = {
+      workId: dlc.workId.toUpperCase(),
+      title: dlc.title || dlc.workId,
+      circleName: dlc.circleName || '',
+      siteId: dlc.siteId || storeSite,
+      workType: 'game',
+      dlsiteTypeCode: '',
+      coverUrl: dlc.coverUrl || '',
+      sampleImages: [],
+      productUrl:
+        dlc.productUrl ||
+        `https://www.dlsite.com/${dlc.siteId || storeSite}/work/=/product_id/${dlc.workId.toUpperCase()}.html`,
+      price: dlc.price || 0,
+      officialPrice: dlc.officialPrice || dlc.price || 0,
+      priceCny: dlc.priceCny,
+      officialPriceCny: dlc.officialPriceCny,
+      discountRate: dlc.discountRate || 0,
+      tags: [],
+      summary: '',
+      remoteUpdatedAt: '',
+      isOwned: false
+    };
+    pushNav({ tab: 'store', storeRoute: { kind: 'work', work: workItem } });
+  };
+
   const handleSyncOwned = async () => {
     setBusy(true);
     try {
       const res = await window.dlsiteApi.syncOwnedLibrary();
       await refreshLibrary();
-      showToast(res.message);
+      showToast(`${res.message}，正在后台检测未拥有 DLC...`);
+      void handleScanUnownedDlcs(true);
     } finally {
       setBusy(false);
     }
@@ -890,7 +1172,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
   useEffect(() => {
     setGameManageOpen(false);
     setLightboxShotIdx(null);
-    if (!selectedWork || isOnlineViewableWork(selectedWork)) {
+    if (!selectedWork || isMediaBrowserWork(selectedWork)) {
       setGameRecentUpdates([]);
       setGameScreenshots([]);
       return;
@@ -1760,12 +2042,18 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                             <div className="dl-task-title-row">
                               <span className="dl-task-title">{work?.title || ev.workId}</span>
                               <span className="dl-task-pct">
-                                {ev.percent > 0 ? `${ev.percent}%` : ev.stage === 'extracting' ? '解压中' : '进行中'}
+                                {ev.paused
+                                  ? `已暂停${ev.percent > 0 ? ` · ${ev.percent}%` : ''}`
+                                  : ev.percent > 0
+                                    ? `${ev.percent}%`
+                                    : ev.stage === 'extracting'
+                                      ? '解压中'
+                                      : '进行中'}
                               </span>
                             </div>
                             <div className="dl-progress-track">
                               <div
-                                className="dl-progress-fill"
+                                className={`dl-progress-fill${ev.paused ? ' paused' : ''}`}
                                 style={{ width: `${Math.max(4, Math.min(100, ev.percent || 10))}%` }}
                               />
                             </div>
@@ -1779,6 +2067,31 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                               )}
                             </div>
                           </div>
+                          {ev.stage === 'downloading' && (
+                            <div className="dl-task-actions">
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={async () => {
+                                  if (ev.paused) {
+                                    await window.dlsiteApi.resumeDownload(ev.workId);
+                                  } else {
+                                    await window.dlsiteApi.pauseDownload(ev.workId);
+                                  }
+                                }}
+                              >
+                                {ev.paused ? (
+                                  <>
+                                    <Play size={13} /> 继续
+                                  </>
+                                ) : (
+                                  <>
+                                    <Pause size={13} /> 暂停
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1826,13 +2139,32 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           </div>
                           <div className="dl-history-actions">
                             {works.some((w) => w.workId === item.workId) && (
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                onClick={() => setActiveTab('library', item.workId)}
-                              >
-                                查看
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  disabled={
+                                    progressMap[item.workId]?.stage === 'downloading' ||
+                                    progressMap[item.workId]?.stage === 'extracting'
+                                  }
+                                  onClick={async () => {
+                                    showToast(`正在重新下载：${item.title}`);
+                                    const res = await window.dlsiteApi.installOrUpdateWork(item.workId);
+                                    if (!res.ok && res.message) {
+                                      showToast(res.message);
+                                    }
+                                  }}
+                                >
+                                  <RotateCw size={13} /> 重新下载
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => setActiveTab('library', item.workId)}
+                                >
+                                  查看
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"
@@ -1897,7 +2229,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
                     {typeDropdownOpen && (
                       <div className="lib-type-popover">
-                        {(['game', 'voice', 'video', 'comic', 'other'] as WorkType[]).map((t) => {
+                        {LIBRARY_FILTER_ORDER.map((t) => {
                           const checked = selectedTypes.includes(t);
                           return (
                             <label key={t} className="lib-type-option">
@@ -1906,7 +2238,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                 checked={checked}
                                 onChange={() => toggleWorkType(t)}
                               />
-                              <span className="lib-type-opt-name">{WORK_TYPE_LABELS[t]}</span>
+                              <span className="lib-type-opt-name">{LIBRARY_FILTER_LABELS[t]}</span>
                               <span className="lib-type-opt-count">({workTypeCounts[t] || 0})</span>
                             </label>
                           );
@@ -2489,11 +2821,25 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       />
                     )}
                     <div className="hero-content">
-                      {selectedWork.coverUrl ? (
-                        <img className="hero-cover" src={selectedWork.coverUrl} alt={selectedWork.title} />
-                      ) : (
-                        <div className="hero-cover" />
-                      )}
+                      <div className="hero-cover-wrap">
+                        {selectedWork.coverUrl ? (
+                          <img className="hero-cover" src={selectedWork.coverUrl} alt={selectedWork.title} />
+                        ) : (
+                          <div className="hero-cover hero-cover-empty">暂无封面</div>
+                        )}
+                        <button
+                          type="button"
+                          className="hero-cover-edit-btn"
+                          title="更换本地图片或通过 RJ 号抓取封面"
+                          onClick={() => {
+                            setCoverModalWork(selectedWork);
+                            const m = `${selectedWork.workId} ${selectedWork.title}`.match(/([RVB]J\d{6,8})/i);
+                            setCoverRjInput(m?.[1]?.toUpperCase() || '');
+                          }}
+                        >
+                          <Camera size={12} /> 更换封面
+                        </button>
+                      </div>
                       <div className="hero-text">
                         <div className="hero-id-row">
                           <span className="type-pill">
@@ -2503,16 +2849,20 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           <span>{selectedWork.workId}</span>
                           {selectedWork.hasUpdate && <span className="update-pill">检测到新版本</span>}
                         </div>
-                        <h1
-                          className={`hero-title ${/^[RVB]J\d{6,9}$/i.test(selectedWork.workId) || selectedWork.productUrl ? 'hero-clickable' : ''}`}
-                          title="点击查看作品详情页"
-                          onClick={() => handleOpenLibraryWorkDetail(selectedWork)}
-                        >
-                          {selectedWork.title}
-                        </h1>
+                        {selectedWork.libraryCategory === 'local' ? (
+                          <h1 className="hero-title">{selectedWork.title}</h1>
+                        ) : (
+                          <h1
+                            className={`hero-title ${/^[RVB]J\d{6,9}$/i.test(selectedWork.workId) || selectedWork.productUrl ? 'hero-clickable' : ''}`}
+                            title="点击查看作品详情页"
+                            onClick={() => handleOpenLibraryWorkDetail(selectedWork)}
+                          >
+                            {selectedWork.title}
+                          </h1>
+                        )}
                         <div className="hero-circle">
                           <span>社团：</span>
-                          {selectedWork.circleName ? (
+                          {selectedWork.circleName && selectedWork.circleName !== '本地导入' ? (
                             <button
                               type="button"
                               className="hero-circle-link"
@@ -2522,7 +2872,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                               {selectedWork.circleName}
                             </button>
                           ) : (
-                            <span>未知社团</span>
+                            <span>{selectedWork.circleName || '未知社团'}</span>
                           )}
                         </div>
                         <div className="tag-list">
@@ -2538,53 +2888,141 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
                   {/* Steam Action Bar */}
                   <div className="action-strip">
-                    {selectedWork.status === 'installed' ? (
+                    {selectedDlcParent ? (
                       <>
-                        <button
-                          className="btn btn-play"
-                          onClick={() =>
-                            handleLaunch(selectedWork, selectedWork.workType === 'game' ? false : undefined)
-                          }
-                        >
-                          <Play size={16} /> {selectedWork.workType === 'game' ? '开始游戏' : '打开目录'}
-                        </button>
-                        {selectedWork.workType === 'game' && (
+                        {selectedWork.status === 'downloading' || selectedWork.status === 'extracting' ? (
+                          <button className="btn btn-primary" disabled>
+                            {progressMap[selectedWork.workId]?.message || '处理中...'}
+                          </button>
+                        ) : (
                           <button
-                            className="btn btn-le-launch"
-                            onClick={() => handleLaunch(selectedWork, true)}
-                            title="使用 Locale Emulator 日区转区启动游戏"
+                            className="btn btn-primary"
+                            onClick={async () => {
+                              showToast(`正在安装 DLC 到《${selectedDlcParent.title}》...`);
+                              const res = await window.dlsiteApi.installDlcIntoBase(
+                                selectedWork.workId,
+                                selectedDlcParent.workId
+                              );
+                              showToast(res.message);
+                            }}
                           >
-                            <Globe size={15} /> 日区转区启动
+                            <Download size={15} />{' '}
+                            {selectedWork.status === 'installed' ? '重新安装 DLC 到本体' : '下载并安装到本体'}
                           </button>
                         )}
-                        {selectedWork.hasUpdate && (
+                        <button
+                          className="btn btn-secondary"
+                          onClick={async () => {
+                            const file = await window.dlsiteApi.pickFile('选择本地 DLC 压缩包', [
+                              { name: '压缩包', extensions: ['zip', '7z', 'rar', 'exe'] }
+                            ]);
+                            if (!file) return;
+                            const res = await window.dlsiteApi.installDlcIntoBase(
+                              selectedWork.workId,
+                              selectedDlcParent.workId,
+                              file
+                            );
+                            showToast(res.message);
+                          }}
+                        >
+                          导入本地 DLC 包
+                        </button>
+                        {selectedDlcParent.status === 'installed' && (
                           <button
-                            className="btn btn-warn"
+                            className="btn btn-play"
+                            onClick={() => handleLaunch(selectedDlcParent, false)}
+                          >
+                            <Play size={16} /> 启动本体游戏
+                          </button>
+                        )}
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => setSelectedWorkId(selectedDlcParent.workId)}
+                        >
+                          前往本体
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {selectedWork.status === 'installed' ? (
+                          <>
+                            <button
+                              className="btn btn-play"
+                              onClick={() =>
+                                handleLaunch(selectedWork, selectedWork.workType === 'game' ? false : undefined)
+                              }
+                            >
+                              <Play size={16} /> {selectedWork.workType === 'game' ? '开始游戏' : '打开目录'}
+                            </button>
+                            {selectedWork.versions && selectedWork.versions.length >= 2 && (
+                              <select
+                                className="version-select"
+                                title="切换已安装的本地版本"
+                                value={
+                                  selectedWork.versions.find(
+                                    (v) =>
+                                      v.installDir.toLowerCase() === (selectedWork.installDir || '').toLowerCase()
+                                  )?.id || selectedWork.versions[0].id
+                                }
+                                onChange={async (e) => {
+                                  try {
+                                    const updated = await window.dlsiteApi.switchWorkVersion(
+                                      selectedWork.workId,
+                                      e.target.value
+                                    );
+                                    const active = (updated.versions || []).find((v) => v.id === e.target.value);
+                                    showToast(`已切换版本：${active?.label || '完成'}`);
+                                  } catch (err) {
+                                    showToast(err instanceof Error ? err.message : String(err));
+                                  }
+                                }}
+                              >
+                                {selectedWork.versions.map((ver) => (
+                                  <option key={ver.id} value={ver.id}>
+                                    版本：{ver.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {selectedWork.workType === 'game' && (
+                              <button
+                                className="btn btn-le-launch"
+                                onClick={() => handleLaunch(selectedWork, true)}
+                                title="使用 Locale Emulator 日区转区启动游戏"
+                              >
+                                <Globe size={15} /> 日区转区启动
+                              </button>
+                            )}
+                            {selectedWork.hasUpdate && (
+                              <button
+                                className="btn btn-warn"
+                                onClick={() => handleInstallOrUpdate(selectedWork, false)}
+                              >
+                                <Download size={15} /> 直接更新
+                              </button>
+                            )}
+                          </>
+                        ) : selectedWork.status === 'downloading' || selectedWork.status === 'extracting' ? (
+                          <button className="btn btn-primary" disabled>
+                            {progressMap[selectedWork.workId]?.message || '处理中...'}
+                          </button>
+                        ) : (
+                          <button
+                            className="btn btn-primary"
                             onClick={() => handleInstallOrUpdate(selectedWork, false)}
                           >
-                            <Download size={15} /> 直接更新
+                            <Download size={15} /> 下载
                           </button>
                         )}
-                      </>
-                    ) : selectedWork.status === 'downloading' || selectedWork.status === 'extracting' ? (
-                      <button className="btn btn-primary" disabled>
-                        {progressMap[selectedWork.workId]?.message || '处理中...'}
-                      </button>
-                    ) : (
-                      <button
-                        className="btn btn-primary"
-                        onClick={() => handleInstallOrUpdate(selectedWork, false)}
-                      >
-                        <Download size={15} /> 下载
-                      </button>
-                    )}
 
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => handleInstallOrUpdate(selectedWork, true)}
-                    >
-                      导入本地压缩包安装/更新
-                    </button>
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => handleInstallOrUpdate(selectedWork, true)}
+                        >
+                          导入本地压缩包安装/更新
+                        </button>
+                      </>
+                    )}
 
                     <button
                       className="btn btn-secondary"
@@ -2606,7 +3044,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       </button>
                     )}
 
-                    {!isOnlineViewableWork(selectedWork) && (
+                    {!isMediaBrowserWork(selectedWork) && (
                       <div className="stat-block">
                         <span className="stat-label">游玩时长</span>
                         <span className="stat-value">{formatPlayTime(selectedWork.playTimeSec)}</span>
@@ -2626,7 +3064,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       </span>
                     </div>
 
-                    {!isOnlineViewableWork(selectedWork) && (
+                    {!isMediaBrowserWork(selectedWork) && (
                       <div className="game-manage-wrap" ref={gameManageRef}>
                         <button
                           type="button"
@@ -2675,7 +3113,76 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                     <FolderOpen size={13} /> 打开游戏目录
                                   </button>
                                 )}
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={async () => {
+                                    const dir = await window.dlsiteApi.pickFolder('选择另一个版本的游戏文件夹');
+                                    if (!dir) return;
+                                    try {
+                                      await window.dlsiteApi.addWorkVersion(selectedWork.workId, dir);
+                                      showToast('已添加新版本目录并切换为当前版本');
+                                    } catch (err) {
+                                      showToast(err instanceof Error ? err.message : String(err));
+                                    }
+                                  }}
+                                >
+                                  <Plus size={13} /> 添加其他版本目录
+                                </button>
+                                {selectedWork.status === 'installed' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={async () => {
+                                      setGameManageOpen(false);
+                                      const file = await window.dlsiteApi.pickFile('选择本地补丁 / DLC 压缩包', [
+                                        { name: '压缩包', extensions: ['zip', '7z', 'rar', 'exe'] }
+                                      ]);
+                                      if (!file) return;
+                                      const res = await window.dlsiteApi.applyPatchToWork(selectedWork.workId, file);
+                                      showToast(res.message);
+                                    }}
+                                  >
+                                    <Download size={13} /> 安装本地补丁/DLC
+                                  </button>
+                                )}
                               </div>
+                              {selectedWork.versions && selectedWork.versions.length > 0 && (
+                                <div className="version-slot-list">
+                                  {selectedWork.versions.map((ver) => {
+                                    const isActive =
+                                      ver.installDir.toLowerCase() === (selectedWork.installDir || '').toLowerCase();
+                                    return (
+                                      <div key={ver.id} className={`version-slot-row ${isActive ? 'active' : ''}`}>
+                                        <button
+                                          type="button"
+                                          className="version-slot-pick"
+                                          title={ver.installDir}
+                                          onClick={async () => {
+                                            await window.dlsiteApi.switchWorkVersion(selectedWork.workId, ver.id);
+                                            showToast(`已切换版本：${ver.label}`);
+                                          }}
+                                        >
+                                          <span>{ver.label}</span>
+                                          {isActive && <span className="version-slot-badge">当前</span>}
+                                        </button>
+                                        {selectedWork.versions && selectedWork.versions.length > 1 && (
+                                          <button
+                                            type="button"
+                                            className="version-slot-del"
+                                            title="从版本列表移除（不删文件）"
+                                            onClick={() =>
+                                              void window.dlsiteApi.removeWorkVersion(selectedWork.workId, ver.id)
+                                            }
+                                          >
+                                            <X size={12} />
+                                          </button>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
 
                             <div className="game-manage-section">
@@ -2745,7 +3252,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   </div>
 
                   {/* Detail Body: Native Media Explorer & Player for Media vs Updates + Screenshots Hub for Games */}
-                  {isOnlineViewableWork(selectedWork) ? (
+                  {isMediaBrowserWork(selectedWork) ? (
                     <div className="detail-body detail-body-media">
                       <PlayMediaBrowser
                         work={selectedWork}
@@ -2796,6 +3303,164 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                   {upd.fileName ? ` · ${upd.fileName}` : ''}
                                 </span>
                                 {upd.fileSize && <span className="game-update-size">{upd.fileSize}</span>}
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {selectedDlcParent && (
+                        <section className="game-hub-card game-dlc-banner">
+                          <div className="game-dlc-banner-text">
+                            <strong>DLC 扩展内容</strong>
+                            <span>
+                              此作品属于《{selectedDlcParent.title}》（{selectedDlcParent.workId}
+                              ）的扩展包，不能单独启动；点击上方「下载并安装到本体」即可自动合并到本体目录。
+                            </span>
+                          </div>
+                          <div className="game-dlc-banner-actions">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => setSelectedWorkId(selectedDlcParent.workId)}
+                            >
+                              前往本体
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={async () => {
+                                await window.dlsiteApi.setWorkParent(selectedWork.workId, '__NONE__');
+                                showToast('已取消 DLC 关联，恢复为独立作品');
+                              }}
+                            >
+                              取消 DLC 关联
+                            </button>
+                          </div>
+                        </section>
+                      )}
+
+                      {!selectedDlcParent && (selectedDlcs.length > 0 || selectedUnownedDlcs.length > 0) && (
+                        <section className="game-hub-card game-dlc-card">
+                          <div className="game-hub-header">
+                            <h3 className="game-hub-title">
+                              <span className="game-hub-accent" />
+                              <Download size={15} /> DLC / 翻译补丁
+                              <span className="game-shots-count">
+                                {selectedDlcs.length + selectedUnownedDlcs.length}
+                              </span>
+                            </h3>
+                            <div className="game-dlc-header-actions">
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={scanningUnownedDlcs}
+                                onClick={() => void handleScanUnownedDlcs(false)}
+                              >
+                                <RefreshCw size={13} className={scanningUnownedDlcs ? 'spin' : ''} />{' '}
+                                {scanningUnownedDlcs ? '检测中...' : '检测未拥有 DLC'}
+                              </button>
+                              {selectedWork.status === 'installed' && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={async () => {
+                                    const file = await window.dlsiteApi.pickFile('选择本地补丁 / DLC 压缩包', [
+                                      { name: '压缩包', extensions: ['zip', '7z', 'rar', 'exe'] }
+                                    ]);
+                                    if (!file) return;
+                                    const res = await window.dlsiteApi.applyPatchToWork(selectedWork.workId, file);
+                                    showToast(res.message);
+                                  }}
+                                >
+                                  <Plus size={13} /> 安装本地补丁/DLC
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="game-dlc-list">
+                            {selectedDlcs.map((dlc) => {
+                              const busyDlc = dlc.status === 'downloading' || dlc.status === 'extracting';
+                              return (
+                                <div key={dlc.workId} className="game-dlc-row">
+                                  {dlc.coverUrl ? (
+                                    <img className="game-dlc-thumb" src={dlc.coverUrl} alt={dlc.title} />
+                                  ) : (
+                                    <div className="game-dlc-thumb" />
+                                  )}
+                                  <div className="game-dlc-info">
+                                    <div className="game-dlc-title">{dlc.title}</div>
+                                    <div className="game-dlc-meta">
+                                      <span>{dlc.workId}</span>
+                                      <span
+                                        className={`dl-status-pill ${dlc.status === 'installed' ? 'ok' : ''}`}
+                                      >
+                                        {dlc.status === 'installed'
+                                          ? '已合并到本体'
+                                          : busyDlc
+                                            ? progressMap[dlc.workId]?.message || '处理中...'
+                                            : '未安装'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <div className="game-dlc-actions">
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-sm"
+                                      disabled={busyDlc || selectedWork.status !== 'installed'}
+                                      title={
+                                        selectedWork.status !== 'installed'
+                                          ? '请先安装本体游戏'
+                                          : '下载并合并到本体目录'
+                                      }
+                                      onClick={async () => {
+                                        showToast(`正在安装 DLC：${dlc.title}`);
+                                        const res = await window.dlsiteApi.installDlcIntoBase(
+                                          dlc.workId,
+                                          selectedWork.workId
+                                        );
+                                        showToast(res.message);
+                                      }}
+                                    >
+                                      <Download size={13} />{' '}
+                                      {dlc.status === 'installed' ? '重装' : '安装到本体'}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            {selectedUnownedDlcs.map((dlc) => (
+                              <div key={dlc.workId} className="game-dlc-row unowned">
+                                {dlc.coverUrl ? (
+                                  <img className="game-dlc-thumb" src={dlc.coverUrl} alt={dlc.title} />
+                                ) : (
+                                  <div className="game-dlc-thumb" />
+                                )}
+                                <div className="game-dlc-info">
+                                  <div className="game-dlc-title">{dlc.title}</div>
+                                  <div className="game-dlc-meta">
+                                    <span>{dlc.workId}</span>
+                                    <span className="game-dlc-unowned-pill">未拥有</span>
+                                    {dlc.price > 0 && (
+                                      <span className="game-dlc-price">
+                                        ¥{dlc.price}
+                                        {dlc.priceCny ? ` (≈￥${dlc.priceCny})` : ''}
+                                      </span>
+                                    )}
+                                    {dlc.discountRate > 0 && (
+                                      <span className="game-dlc-off">-{dlc.discountRate}%</span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="game-dlc-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => handleOpenUnownedDlcInStore(dlc)}
+                                  >
+                                    <ExternalLink size={13} /> 前往商店
+                                  </button>
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -3214,10 +3879,17 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                     const dir = await window.dlsiteApi.pickFolder('选择作品所在文件夹');
                     if (dir) {
                       setImportFolder(dir);
+                      const base = dir.split(/[\\/]/).filter(Boolean).pop() || '';
                       if (!importTitle.trim()) {
-                        const base = dir.split(/[\\/]/).filter(Boolean).pop() || '';
                         setImportTitle(base);
                       }
+                      if (!importRjId.trim()) {
+                        const rjMatch = base.match(/([RVB]J\d{6,8})/i);
+                        if (rjMatch?.[1]) setImportRjId(rjMatch[1].toUpperCase());
+                      }
+                      const matched = await window.dlsiteApi.matchLocalFolder(dir).catch(() => null);
+                      setImportMatch(matched);
+                      setImportLinkToMatched(Boolean(matched));
                     }
                   }}
                 >
@@ -3225,6 +3897,22 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                 </button>
               </div>
             </div>
+
+            {importMatch && (
+              <div className="import-match-banner">
+                <div className="import-match-title">
+                  检测到库中疑似对应作品：<strong>{importMatch.title}</strong>（{importMatch.workId} · 匹配度 {importMatch.score}%）
+                </div>
+                <label className="import-match-check">
+                  <input
+                    type="checkbox"
+                    checked={importLinkToMatched}
+                    onChange={(e) => setImportLinkToMatched(e.target.checked)}
+                  />
+                  <span>直接关联到该库中作品（设为已安装，不重复创建本地条目）</span>
+                </label>
+              </div>
+            )}
 
             <div className="form-group">
               <span className="form-label">作品名称（留空则自动使用文件夹名）</span>
@@ -3241,8 +3929,9 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               <select
                 className="text-input"
                 value={importWorkType}
-                onChange={(e) => setImportWorkType(e.target.value as WorkType)}
+                onChange={(e) => setImportWorkType(e.target.value as WorkType | 'auto')}
               >
+                <option value="auto">自动识别（根据文件夹内容）</option>
                 <option value="game">游戏</option>
                 <option value="voice">语音/ASMR</option>
                 <option value="video">动画</option>
@@ -3251,17 +3940,39 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               </select>
             </div>
 
-            {importModalCategory === 'trial_cien' && (
-              <div className="form-group">
-                <span className="form-label">关联 RJ 号（可选，填写后自动拉取封面与社团信息）</span>
+            <div className="form-group">
+              <span className="form-label">关联 RJ / VJ / BJ 号（可选，自动拉取官网封面与社团）</span>
+              <input
+                className="text-input"
+                placeholder="留空则尝试从文件夹名自动识别，例如 RJ01234567"
+                value={importRjId}
+                onChange={(e) => setImportRjId(e.target.value)}
+              />
+            </div>
+
+            <div className="form-group">
+              <span className="form-label">自定义封面图片（可选，留空则自动扫描目录/内嵌封面）</span>
+              <div className="input-row">
                 <input
                   className="text-input"
-                  placeholder="例如 RJ01234567（选填）"
-                  value={importRjId}
-                  onChange={(e) => setImportRjId(e.target.value)}
+                  placeholder="留空自动识别封面..."
+                  value={importCoverPath}
+                  onChange={(e) => setImportCoverPath(e.target.value)}
                 />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={async () => {
+                    const file = await window.dlsiteApi.pickFile('选择封面图片', [
+                      { name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }
+                    ]);
+                    if (file) setImportCoverPath(file);
+                  }}
+                >
+                  选择图片
+                </button>
               </div>
-            )}
+            </div>
 
             <div className="modal-footer">
               <button
@@ -3279,6 +3990,139 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                 onClick={() => void handleConfirmImportLocal()}
               >
                 {importingLocal ? '导入中...' : '确认导入'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Change Work Cover Modal */}
+      {coverModalWork && (
+        <div className="modal-backdrop" onClick={() => !coverBusy && setCoverModalWork(null)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h2 className="modal-title">更换封面</h2>
+            <p className="modal-desc">{coverModalWork.title}</p>
+
+            <div className="form-group">
+              <span className="form-label">方式一：选择本地图片</span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={coverBusy}
+                onClick={async () => {
+                  const file = await window.dlsiteApi.pickFile('选择封面图片', [
+                    { name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }
+                  ]);
+                  if (!file) return;
+                  setCoverBusy(true);
+                  try {
+                    await window.dlsiteApi.setWorkCover(coverModalWork.workId, { filePath: file });
+                    setCoverModalWork(null);
+                    showToast('封面已更新');
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setCoverBusy(false);
+                  }
+                }}
+              >
+                <Camera size={14} /> 从本地选择图片...
+              </button>
+            </div>
+
+            <div className="form-group">
+              <span className="form-label">方式二：输入 DLsite 编号抓取官网封面</span>
+              <div className="input-row">
+                <input
+                  className="text-input"
+                  placeholder="例如 RJ01234567"
+                  value={coverRjInput}
+                  onChange={(e) => setCoverRjInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={coverBusy || !coverRjInput.trim()}
+                  onClick={async () => {
+                    setCoverBusy(true);
+                    try {
+                      await window.dlsiteApi.setWorkCover(coverModalWork.workId, {
+                        rjId: coverRjInput.trim()
+                      });
+                      setCoverModalWork(null);
+                      showToast('已拉取并更新官网封面');
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setCoverBusy(false);
+                    }
+                  }}
+                >
+                  {coverBusy ? '抓取中...' : '抓取封面'}
+                </button>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={coverBusy}
+                onClick={() => setCoverModalWork(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Link DLC to Base Work Modal */}
+      {dlcLinkModalWork && (
+        <div className="modal-backdrop" onClick={() => setDlcLinkModalWork(null)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <h2 className="modal-title">关联为某游戏的 DLC</h2>
+            <p className="modal-desc">为《{dlcLinkModalWork.title}》选择所属本体游戏：</p>
+            <div className="form-group">
+              <input
+                className="text-input"
+                placeholder="搜索本体游戏名或 RJ 号..."
+                value={dlcLinkSearch}
+                onChange={(e) => setDlcLinkSearch(e.target.value)}
+              />
+            </div>
+            <div className="dlc-picker-list">
+              {works
+                .filter((w) => {
+                  if (w.workId === dlcLinkModalWork.workId) return false;
+                  const q = dlcLinkSearch.trim().toLowerCase();
+                  if (!q) return w.workType === 'game';
+                  return w.title.toLowerCase().includes(q) || w.workId.toLowerCase().includes(q);
+                })
+                .slice(0, 30)
+                .map((cand) => (
+                  <button
+                    key={cand.workId}
+                    type="button"
+                    className="dlc-picker-row"
+                    onClick={async () => {
+                      await window.dlsiteApi.setWorkParent(dlcLinkModalWork.workId, cand.workId);
+                      setDlcLinkModalWork(null);
+                      showToast(`已将《${dlcLinkModalWork.title}》设为《${cand.title}》的 DLC`);
+                    }}
+                  >
+                    <span className="dlc-picker-title">{cand.title}</span>
+                    <span className="dlc-picker-id">{cand.workId}</span>
+                  </button>
+                ))}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setDlcLinkModalWork(null)}
+              >
+                取消
               </button>
             </div>
           </div>
@@ -3308,6 +4152,40 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           >
             <FolderOpen size={14} />
             <span>打开目标文件夹</span>
+          </button>
+
+          <button
+            type="button"
+            className="lib-ctx-item"
+            onClick={() => {
+              const targetWork = ctxMenu.work;
+              setCtxMenu(null);
+              setCoverModalWork(targetWork);
+              const m = `${targetWork.workId} ${targetWork.title}`.match(/([RVB]J\d{6,8})/i);
+              setCoverRjInput(m?.[1]?.toUpperCase() || '');
+            }}
+          >
+            <Camera size={14} />
+            <span>更换封面</span>
+          </button>
+
+          <button
+            type="button"
+            className="lib-ctx-item"
+            onClick={async () => {
+              const targetWork = ctxMenu.work;
+              setCtxMenu(null);
+              if (dlcParentById.has(targetWork.workId)) {
+                await window.dlsiteApi.setWorkParent(targetWork.workId, '__NONE__');
+                showToast('已取消 DLC 关联');
+              } else {
+                setDlcLinkModalWork(targetWork);
+                setDlcLinkSearch('');
+              }
+            }}
+          >
+            <FolderPlus size={14} />
+            <span>{dlcParentById.has(ctxMenu.work.workId) ? '取消 DLC 关联' : '设为 DLC（关联本体）'}</span>
           </button>
 
           <button

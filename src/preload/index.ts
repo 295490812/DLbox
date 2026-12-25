@@ -61,6 +61,18 @@ const api: DlsiteClientApi = {
 
   listWorks: () => ipcRenderer.invoke('library:list'),
   importLocalWork: (input) => ipcRenderer.invoke('library:importLocal', input),
+  matchLocalFolder: (folderPath) => ipcRenderer.invoke('library:matchLocalFolder', folderPath),
+  setWorkCover: (workId, options) => ipcRenderer.invoke('library:setCover', workId, options),
+  setWorkParent: (workId, parentWorkId) => ipcRenderer.invoke('library:setParentWork', workId, parentWorkId),
+  getDiscoveredDlcs: () => ipcRenderer.invoke('library:getDiscoveredDlcs'),
+  scanUnownedDlcs: () => ipcRenderer.invoke('library:scanUnownedDlcs'),
+  addWorkVersion: (workId, folderPath, label) =>
+    ipcRenderer.invoke('library:addVersion', workId, folderPath, label),
+  switchWorkVersion: (workId, versionId) => ipcRenderer.invoke('library:switchVersion', workId, versionId),
+  removeWorkVersion: (workId, versionId) => ipcRenderer.invoke('library:removeVersion', workId, versionId),
+  installDlcIntoBase: (dlcWorkId, baseWorkId, customSourcePath) =>
+    ipcRenderer.invoke('work:installDlc', dlcWorkId, baseWorkId, customSourcePath),
+  applyPatchToWork: (baseWorkId, sourcePath) => ipcRenderer.invoke('work:applyPatch', baseWorkId, sourcePath),
   getCollections: () => ipcRenderer.invoke('library:getCollections'),
   saveCollections: (collections) => ipcRenderer.invoke('library:saveCollections', collections),
   updateWorkConfig: (workId, patch) => ipcRenderer.invoke('library:updateConfig', workId, patch),
@@ -73,6 +85,8 @@ const api: DlsiteClientApi = {
   getDownloadHistory: () => ipcRenderer.invoke('downloads:getHistory'),
   deleteDownloadHistoryItem: (id) => ipcRenderer.invoke('downloads:deleteHistoryItem', id),
   clearDownloadHistory: () => ipcRenderer.invoke('downloads:clearHistory'),
+  pauseDownload: (workId) => ipcRenderer.invoke('downloads:pause', workId),
+  resumeDownload: (workId) => ipcRenderer.invoke('downloads:resume', workId),
   checkUpdate: (workId) => ipcRenderer.invoke('work:checkUpdate', workId),
   checkAllUpdates: () => ipcRenderer.invoke('work:checkAllUpdates'),
   uninstallWork: (workId, deleteSaves) => ipcRenderer.invoke('work:uninstall', workId, deleteSaves),

@@ -38,6 +38,7 @@ import type {
 import {
   clearDownloadHistory,
   deleteDownloadHistoryItem,
+  getDiscoveredDlcs,
   getDownloadHistory,
   getLibraryCollections,
   getSavedLoginCredentials,
@@ -55,6 +56,7 @@ import {
   fetchPlayCdnResponse,
   fetchPlayWorkContent,
   registerLocalVideoSession,
+  serveLocalPlayFile,
   stopLocalPlayServer
 } from './dlsitePlay';
 
@@ -102,17 +104,34 @@ import {
   fetchStoreFeed,
   fetchStoreHome,
   fetchStoreWorkDetail,
-  followCircle
+  followCircle,
+  scanUnownedDlcsForLibrary
 } from './store';
 import { translateTexts } from './translate';
 import {
+  applyPatchToWork,
+  detectBestExecutable,
+  installDlcIntoBaseWork,
   installOrUpdateWork,
+  pauseDownload,
+  registerDownloadController,
   removeWorkCompletely,
+  resumeDownload,
   scanLocalLibrary,
-  uninstallWork
+  uninstallWork,
+  unregisterDownloadController
 } from './downloader';
 import { launchWork } from './launcher';
 import { backupSavesToVault, getSaveVaultInfo, restoreSavesBeforeLaunch } from './saveVault';
+import {
+  copyLocalImageToCoverCache,
+  detectLocalCoverForWork,
+  detectLocalWorkType,
+  extractDlsiteIdFromFolder,
+  findFuzzyMatchingWork,
+  getCoversRootDir,
+  mergeWorkVersionSlot
+} from './localMedia';
 
 let mainWindow: BrowserWindow | null = null;
 let loginWindow: BrowserWindow | null = null;
@@ -725,6 +744,33 @@ function registerIpcHandlers(): void {
     saveLibraryCollections(Array.isArray(collections) ? collections : [])
   );
 
+  ipcMain.handle('library:matchLocalFolder', (_e, folderPath: string) => {
+    const cleaned = (folderPath || '').trim();
+    if (!cleaned) return null;
+    const allWorks = listWorks();
+    const extractedRj = extractDlsiteIdFromFolder(cleaned);
+    if (extractedRj) {
+      const byId = allWorks.find((w) => w.workId.toUpperCase() === extractedRj);
+      if (byId) {
+        return {
+          workId: byId.workId,
+          title: byId.title,
+          coverUrl: byId.coverUrl || '',
+          score: 100
+        };
+      }
+    }
+    const baseName = path.basename(cleaned);
+    const fuzzy = findFuzzyMatchingWork(baseName, allWorks, 70);
+    if (!fuzzy) return null;
+    return {
+      workId: fuzzy.work.workId,
+      title: fuzzy.work.title,
+      coverUrl: fuzzy.work.coverUrl || '',
+      score: fuzzy.score
+    };
+  });
+
   ipcMain.handle(
     'library:importLocal',
     async (
@@ -733,8 +779,10 @@ function registerIpcHandlers(): void {
         category: 'trial_cien' | 'local';
         folderPath: string;
         title?: string;
-        workType?: WorkRecord['workType'];
+        workType?: WorkRecord['workType'] | 'auto';
         rjId?: string;
+        coverPath?: string;
+        linkWorkId?: string;
       }
     ) => {
       const fsSync = await import('node:fs');
@@ -759,7 +807,33 @@ function registerIpcHandlers(): void {
         }
       }
 
-      const rawRj = (input.rjId || '').trim().toUpperCase();
+      const linkTargetId = (input.linkWorkId || '').trim().toUpperCase();
+      if (linkTargetId) {
+        const existingTarget = getWork(linkTargetId);
+        if (existingTarget) {
+          const now = new Date().toISOString();
+          const mergedVer = mergeWorkVersionSlot(
+            existingTarget,
+            installDir,
+            exePath,
+            (input.title || '').trim() || undefined
+          );
+          const updated = upsertWork({
+            workId: existingTarget.workId,
+            status: 'installed',
+            installDir: mergedVer.installDir,
+            exePath: mergedVer.exePath,
+            versions: mergedVer.versions,
+            installedAt: existingTarget.installedAt || now
+          });
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('work:updated', updated);
+          }
+          return updated;
+        }
+      }
+
+      const rawRj = (input.rjId || '').trim().toUpperCase() || extractDlsiteIdFromFolder(installDir);
       const validRj = /^[RVB]J\d{6,8}$/.test(rawRj) ? rawRj : '';
       let fetchedMeta: Partial<WorkRecord> = {};
       if (validRj) {
@@ -777,6 +851,23 @@ function registerIpcHandlers(): void {
             : `CIEN_${Date.now().toString(36).toUpperCase()}`
           : `LOCAL_${Date.now().toString(36).toUpperCase()}`;
 
+      const resolvedWorkType: WorkRecord['workType'] =
+        input.workType && input.workType !== 'auto'
+          ? input.workType
+          : fetchedMeta.workType || detectLocalWorkType(installDir, exePath);
+
+      let coverUrl = '';
+      const customCover = (input.coverPath || '').trim();
+      if (customCover && fsSync.existsSync(customCover)) {
+        coverUrl = copyLocalImageToCoverCache(workId, customCover);
+      }
+      if (!coverUrl && fetchedMeta.coverUrl) {
+        coverUrl = fetchedMeta.coverUrl;
+      }
+      if (!coverUrl) {
+        coverUrl = await detectLocalCoverForWork(workId, installDir, exePath);
+      }
+
       const fallbackTitle = path.basename(installDir) || workId;
       const title = (input.title || '').trim() || fetchedMeta.title || fallbackTitle;
       const now = new Date().toISOString();
@@ -785,8 +876,8 @@ function registerIpcHandlers(): void {
         workId,
         title,
         circleName: fetchedMeta.circleName || (input.category === 'trial_cien' ? '体验版 / Ci-en' : '本地导入'),
-        workType: input.workType || fetchedMeta.workType || 'game',
-        coverUrl: fetchedMeta.coverUrl || '',
+        workType: resolvedWorkType,
+        coverUrl,
         productUrl: validRj
           ? `https://www.dlsite.com/maniax/work/=/product_id/${validRj}.html`
           : '',
@@ -799,6 +890,148 @@ function registerIpcHandlers(): void {
         libraryCategory: input.category
       });
     }
+  );
+
+  ipcMain.handle(
+    'library:setCover',
+    async (_e, workId: string, options: { filePath?: string; rjId?: string }) => {
+      const existing = getWork(workId);
+      if (!existing) throw new Error('作品不存在');
+
+      let nextCoverUrl = '';
+      const patch: Partial<WorkRecord> = {};
+
+      if (options?.filePath) {
+        const src = options.filePath.trim();
+        if (!src || !fs.existsSync(src)) throw new Error('所选图片文件不存在');
+        nextCoverUrl = copyLocalImageToCoverCache(existing.workId, src);
+        if (!nextCoverUrl) throw new Error('无法读取该图片文件');
+        patch.coverUrl = nextCoverUrl;
+      } else if (options?.rjId) {
+        const cleanRj = options.rjId.trim().toUpperCase();
+        if (!/^[RVB]J\d{6,8}$/.test(cleanRj)) {
+          throw new Error('请输入有效的 DLsite 编号（如 RJ01234567）');
+        }
+        const meta = await fetchWorkMetadata(cleanRj);
+        if (!meta.coverUrl) {
+          throw new Error(`未能从 DLsite 获取到 ${cleanRj} 的封面`);
+        }
+        patch.coverUrl = meta.coverUrl;
+        if (!existing.productUrl) {
+          patch.productUrl = `https://www.dlsite.com/maniax/work/=/product_id/${cleanRj}.html`;
+        }
+        if (
+          meta.circleName &&
+          (!existing.circleName || existing.circleName === '本地导入' || existing.circleName === '体验版 / Ci-en')
+        ) {
+          patch.circleName = meta.circleName;
+        }
+        if (meta.tags && meta.tags.length > 0 && (!existing.tags || existing.tags.length === 0)) {
+          patch.tags = meta.tags;
+        }
+      } else {
+        throw new Error('请提供本地图片或 DLsite 编号');
+      }
+
+      const updated = upsertWork({ workId: existing.workId, ...patch });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', updated);
+      }
+      return updated;
+    }
+  );
+
+  ipcMain.handle('library:setParentWork', (_e, workId: string, parentWorkId: string) => {
+    const existing = getWork(workId);
+    if (!existing) throw new Error('作品不存在');
+    const cleanParent = (parentWorkId || '').trim().toUpperCase();
+    const updated = upsertWork({
+      workId: existing.workId,
+      parentWorkId: cleanParent === existing.workId ? '' : cleanParent
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('work:updated', updated);
+    }
+    return updated;
+  });
+
+  ipcMain.handle('library:getDiscoveredDlcs', () => getDiscoveredDlcs());
+  ipcMain.handle('library:scanUnownedDlcs', () => scanUnownedDlcsForLibrary());
+
+  ipcMain.handle('library:addVersion', (_e, workId: string, folderPath: string, label?: string) => {
+    const existing = getWork(workId);
+    if (!existing) throw new Error('作品不存在');
+    const cleanDir = (folderPath || '').trim();
+    if (!cleanDir || !fs.existsSync(cleanDir)) throw new Error('所选版本文件夹不存在');
+    const exePath = detectBestExecutable(cleanDir);
+    const mergedVer = mergeWorkVersionSlot(existing, cleanDir, exePath, label);
+    const updated = upsertWork({
+      workId: existing.workId,
+      status: 'installed',
+      installDir: mergedVer.installDir,
+      exePath: mergedVer.exePath,
+      versions: mergedVer.versions,
+      installedAt: existing.installedAt || new Date().toISOString()
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('work:updated', updated);
+    }
+    return updated;
+  });
+
+  ipcMain.handle('library:switchVersion', (_e, workId: string, versionId: string) => {
+    const existing = getWork(workId);
+    if (!existing) throw new Error('作品不存在');
+    const slot = (existing.versions || []).find((v) => v.id === versionId);
+    if (!slot) throw new Error('未找到对应的版本记录');
+    const updated = upsertWork({
+      workId: existing.workId,
+      installDir: slot.installDir,
+      exePath: slot.exePath || detectBestExecutable(slot.installDir),
+      status: fs.existsSync(slot.installDir) ? 'installed' : 'not_installed'
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('work:updated', updated);
+    }
+    return updated;
+  });
+
+  ipcMain.handle('library:removeVersion', (_e, workId: string, versionId: string) => {
+    const existing = getWork(workId);
+    if (!existing) throw new Error('作品不存在');
+    const nextVersions = (existing.versions || []).filter((v) => v.id !== versionId);
+    let nextDir = existing.installDir;
+    let nextExe = existing.exePath;
+    const removed = (existing.versions || []).find((v) => v.id === versionId);
+    if (
+      removed &&
+      existing.installDir &&
+      path.resolve(removed.installDir).toLowerCase() === path.resolve(existing.installDir).toLowerCase()
+    ) {
+      nextDir = nextVersions[0]?.installDir || '';
+      nextExe = nextVersions[0]?.exePath || '';
+    }
+    const updated = upsertWork({
+      workId: existing.workId,
+      versions: nextVersions,
+      installDir: nextDir,
+      exePath: nextExe,
+      status: nextDir && fs.existsSync(nextDir) ? 'installed' : 'not_installed'
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('work:updated', updated);
+    }
+    return updated;
+  });
+
+  ipcMain.handle(
+    'work:installDlc',
+    (_e, dlcWorkId: string, baseWorkId: string, customSourcePath?: string) =>
+      installDlcIntoBaseWork(dlcWorkId, baseWorkId, mainWindow, customSourcePath)
+  );
+
+  ipcMain.handle('work:applyPatch', (_e, baseWorkId: string, sourcePath: string) =>
+    applyPatchToWork(baseWorkId, sourcePath, mainWindow)
   );
 
   ipcMain.handle(
@@ -859,6 +1092,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle('downloads:getHistory', () => getDownloadHistory());
   ipcMain.handle('downloads:deleteHistoryItem', (_e, id: string) => deleteDownloadHistoryItem(id));
   ipcMain.handle('downloads:clearHistory', () => clearDownloadHistory());
+  ipcMain.handle('downloads:pause', (_e, workId: string) => pauseDownload(workId));
+  ipcMain.handle('downloads:resume', (_e, workId: string) => resumeDownload(workId));
   ipcMain.handle('work:checkUpdate', (_e, workId: string) => checkWorkUpdate(workId));
   ipcMain.handle('work:checkAllUpdates', () => checkAllInstalledUpdates());
   ipcMain.handle('work:uninstall', (_e, workId: string, deleteSaves: boolean) =>
@@ -1567,22 +1802,43 @@ function registerWebviewDownloadCapture(): void {
       })();
     }
 
-    item.on('updated', (_ev, state) => {
-      if (state !== 'progressing' || !mainWindow || mainWindow.isDestroyed()) return;
+    const emitItemProgress = (paused: boolean) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
       const total = item.getTotalBytes();
       const received = item.getReceivedBytes();
       const percent = total > 0 ? Math.round((received / total) * 100) : 0;
+      const prefix = paused ? '已暂停' : '正在下载';
       mainWindow.webContents.send('download:progress', {
         workId,
         stage: 'downloading',
         percent,
         receivedBytes: received,
         totalBytes: total,
-        message: total > 0 ? `正在下载 (${percent}%)` : `正在下载 (${(received / 1024 / 1024).toFixed(1)} MB)`
+        paused,
+        message: total > 0 ? `${prefix} (${percent}%)` : `${prefix} (${(received / 1024 / 1024).toFixed(1)} MB)`
       });
+    };
+
+    const webviewCtrl = {
+      isPaused: () => item.isPaused(),
+      pause: () => {
+        if (!item.isPaused()) item.pause();
+        emitItemProgress(true);
+      },
+      resume: () => {
+        if (item.canResume()) item.resume();
+        emitItemProgress(false);
+      }
+    };
+    registerDownloadController(workId, webviewCtrl);
+
+    item.on('updated', (_ev, state) => {
+      if (state !== 'progressing' || !mainWindow || mainWindow.isDestroyed()) return;
+      emitItemProgress(item.isPaused());
     });
 
     item.once('done', (_ev, state) => {
+      unregisterDownloadController(workId, webviewCtrl);
       if (state === 'completed') {
         const isArchive = /\.(zip|7z|rar)$/i.test(safeFileName);
         if (isArchive) {
@@ -1671,6 +1927,49 @@ app.whenReady().then(async () => {
             'Cache-Control': 'no-store'
           }
         });
+      }
+      if (reqUrl.hostname === 'local-cover') {
+        const localPath = reqUrl.searchParams.get('path') || '';
+        if (!localPath || !SCREENSHOT_IMAGE_EXT_RE.test(localPath) || !fs.existsSync(localPath)) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (!isPathInsideDir(localPath, getCoversRootDir())) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const buf = fs.readFileSync(localPath);
+        const ext = path.extname(localPath).toLowerCase();
+        const mime =
+          ext === '.png'
+            ? 'image/png'
+            : ext === '.webp'
+              ? 'image/webp'
+              : ext === '.gif'
+                ? 'image/gif'
+                : ext === '.bmp'
+                  ? 'image/bmp'
+                  : 'image/jpeg';
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': mime,
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+      if (reqUrl.hostname === 'local-file') {
+        const localPath = reqUrl.searchParams.get('path') || '';
+        if (!localPath || !fs.existsSync(localPath)) {
+          return new Response('Not Found', { status: 404 });
+        }
+        const allWorks = listWorks();
+        const allowed = allWorks.some(
+          (w) => w.installDir && isPathInsideDir(localPath, w.installDir)
+        );
+        if (!allowed) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        return serveLocalPlayFile(localPath, request.method, request.headers.get('range'));
       }
       const targetUrl = reqUrl.searchParams.get('url') || '';
       const fileNameHint = reqUrl.searchParams.get('name') || undefined;

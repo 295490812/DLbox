@@ -70,6 +70,8 @@ export async function initDatabase(): Promise<void> {
       is_owned INTEGER DEFAULT 0,
       library_category TEXT DEFAULT '',
       download_url TEXT DEFAULT '',
+      parent_work_id TEXT DEFAULT '',
+      versions_json TEXT DEFAULT '[]',
       created_at TEXT NOT NULL
     );
   `);
@@ -82,6 +84,16 @@ export async function initDatabase(): Promise<void> {
   }
   try {
     db.run("ALTER TABLE works ADD COLUMN download_url TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.run("ALTER TABLE works ADD COLUMN parent_work_id TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.run("ALTER TABLE works ADD COLUMN versions_json TEXT DEFAULT '[]'");
   } catch {
     // Column already exists
   }
@@ -191,6 +203,8 @@ interface RawWorkRow {
   is_owned: number;
   library_category?: string;
   download_url?: string;
+  parent_work_id?: string;
+  versions_json?: string;
   created_at: string;
 }
 
@@ -209,6 +223,13 @@ function mapRowToWork(row: RawWorkRow): WorkRecord {
     tags = JSON.parse(row.tags_json || '[]');
   } catch {
     tags = [];
+  }
+  let versions: WorkRecord['versions'] = [];
+  try {
+    const parsed = JSON.parse(row.versions_json || '[]');
+    versions = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    versions = [];
   }
   return {
     workId: row.work_id,
@@ -236,6 +257,8 @@ function mapRowToWork(row: RawWorkRow): WorkRecord {
     isOwned: Boolean(row.is_owned),
     libraryCategory: inferLibraryCategory(row),
     downloadUrl: row.download_url || '',
+    parentWorkId: row.parent_work_id || '',
+    versions,
     createdAt: row.created_at
   };
 }
@@ -289,6 +312,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       existing?.libraryCategory ??
       (id.startsWith('LOCAL_') ? 'local' : id.startsWith('TRIAL_') || id.startsWith('CIEN_') ? 'trial_cien' : 'dlsite'),
     downloadUrl: input.downloadUrl ?? existing?.downloadUrl ?? '',
+    parentWorkId: input.parentWorkId ?? existing?.parentWorkId ?? '',
+    versions: input.versions ?? existing?.versions ?? [],
     createdAt: existing?.createdAt ?? now
   };
 
@@ -298,8 +323,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       cover_url, product_url, tags_json, remote_version, remote_updated_at,
       installed_version, installed_at, install_dir, exe_path, use_locale_emulator,
       save_engine, save_source_path, save_last_synced_at, play_time_sec, last_played_at,
-      status, has_update, is_owned, library_category, download_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, has_update, is_owned, library_category, download_url, parent_work_id, versions_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       merged.workId,
       merged.title,
@@ -326,6 +351,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       merged.isOwned ? 1 : 0,
       merged.libraryCategory || 'dlsite',
       merged.downloadUrl || '',
+      merged.parentWorkId || '',
+      JSON.stringify(merged.versions || []),
       merged.createdAt
     ]
   );
@@ -409,6 +436,49 @@ export function clearDownloadHistory(): import('../shared/types').DownloadHistor
   ]);
   persistDb();
   return [];
+}
+
+export function getDiscoveredDlcs(): Record<string, import('../shared/types').UnownedDlcRecord[]> {
+  const row = queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', [
+    'discovered_unowned_dlcs'
+  ]);
+  if (!row?.value) return {};
+  try {
+    const parsed = JSON.parse(row.value) as Record<
+      string,
+      import('../shared/types').UnownedDlcRecord[]
+    >;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const ownedIds = new Set(
+      listWorks()
+        .filter((w) => w.isOwned || w.status === 'installed')
+        .map((w) => w.workId.toUpperCase())
+    );
+    const cleaned: Record<string, import('../shared/types').UnownedDlcRecord[]> = {};
+    for (const [parentId, items] of Object.entries(parsed)) {
+      if (!Array.isArray(items)) continue;
+      const filtered = items.filter(
+        (item) => item && item.workId && !ownedIds.has(item.workId.toUpperCase())
+      );
+      if (filtered.length > 0) {
+        cleaned[parentId.toUpperCase()] = filtered;
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+export function saveDiscoveredDlcs(
+  map: Record<string, import('../shared/types').UnownedDlcRecord[]>
+): Record<string, import('../shared/types').UnownedDlcRecord[]> {
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'discovered_unowned_dlcs',
+    JSON.stringify(map || {})
+  ]);
+  persistDb();
+  return getDiscoveredDlcs();
 }
 
 interface StoredLoginRecord {

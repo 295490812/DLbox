@@ -10,6 +10,50 @@ import type { DownloadProgressEvent, WorkRecord } from '../shared/types';
 import { addDownloadHistory, deleteWorkRow, getSettings, getWork, listWorks, upsertWork } from './db';
 import { ensureDlsitePlaySession, extractWorkId, fetchWorkMetadata } from './dlsite';
 import { backupSavesToVault, deleteVault, detectGameSaveLocation } from './saveVault';
+import {
+  detectLocalCoverForWork,
+  detectLocalWorkType,
+  findFuzzyMatchingWork,
+  mergeWorkVersionSlot
+} from './localMedia';
+
+export interface DownloadController {
+  isPaused: () => boolean;
+  pause: () => void;
+  resume: () => void;
+}
+
+interface PauseGate {
+  isPaused: () => boolean;
+  waitIfPaused: () => Promise<void>;
+}
+
+const activeDownloadControllers = new Map<string, DownloadController>();
+
+export function registerDownloadController(workId: string, ctrl: DownloadController): void {
+  activeDownloadControllers.set(workId.toUpperCase(), ctrl);
+}
+
+export function unregisterDownloadController(workId: string, ctrl?: DownloadController): void {
+  const key = workId.toUpperCase();
+  if (!ctrl || activeDownloadControllers.get(key) === ctrl) {
+    activeDownloadControllers.delete(key);
+  }
+}
+
+export function pauseDownload(workId: string): { ok: boolean; paused: boolean } {
+  const ctrl = activeDownloadControllers.get(workId.toUpperCase());
+  if (!ctrl) return { ok: false, paused: false };
+  ctrl.pause();
+  return { ok: true, paused: ctrl.isPaused() };
+}
+
+export function resumeDownload(workId: string): { ok: boolean; paused: boolean } {
+  const ctrl = activeDownloadControllers.get(workId.toUpperCase());
+  if (!ctrl) return { ok: false, paused: false };
+  ctrl.resume();
+  return { ok: true, paused: ctrl.isPaused() };
+}
 
 const IGNORED_EXE_PATTERNS = [
   /unins/i,
@@ -263,7 +307,8 @@ async function streamSingleUrlViaSession(
   downloadsDir: string,
   fallbackFileName: string,
   referer: string | undefined,
-  onProgress: (receivedBytes: number, totalBytes: number) => void
+  onProgress: (receivedBytes: number, totalBytes: number) => void,
+  pauseGate?: PauseGate
 ): Promise<
   | { ok: true; archivePath: string; totalBytes: number }
   | { ok: false; statusCode: number; html?: string; finalUrl?: string; reason?: string }
@@ -277,11 +322,29 @@ async function streamSingleUrlViaSession(
     headers.Referer = referer;
   }
 
-  const res = await session.defaultSession.fetch(url, {
-    credentials: 'include',
-    redirect: 'follow',
-    headers
-  });
+  let res: Response;
+  try {
+    res = await session.defaultSession.fetch(url, {
+      credentials: 'include',
+      redirect: 'follow',
+      referrerPolicy: 'unsafe-url',
+      headers
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/ERR_BLOCKED_BY_CLIENT/i.test(msg) && headers.Referer) {
+      const fallbackHeaders = { ...headers };
+      delete fallbackHeaders.Referer;
+      res = await session.defaultSession.fetch(url, {
+        credentials: 'include',
+        redirect: 'follow',
+        referrerPolicy: 'no-referrer',
+        headers: fallbackHeaders
+      });
+    } else {
+      throw err;
+    }
+  }
 
   const statusCode = res.status;
   const finalUrl = res.url || url;
@@ -324,6 +387,9 @@ async function streamSingleUrlViaSession(
   const writer = fs.createWriteStream(archivePath);
   try {
     while (true) {
+      if (pauseGate?.isPaused()) {
+        await pauseGate.waitIfPaused();
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (value && value.byteLength > 0) {
@@ -360,7 +426,8 @@ async function downloadFileViaElectronSession(
   downloadsDir: string,
   fallbackId: string,
   referer: string | undefined,
-  onProgress: (receivedBytes: number, totalBytes: number, partLabel?: string) => void
+  onProgress: (receivedBytes: number, totalBytes: number, partLabel?: string) => void,
+  pauseGate?: PauseGate
 ): Promise<
   | { ok: true; archivePath: string; totalBytes: number }
   | { ok: false; isHtmlOrAuth: boolean; statusCode: number; reason?: string }
@@ -396,7 +463,8 @@ async function downloadFileViaElectronSession(
       downloadsDir,
       `${fallbackId}.zip`,
       effectiveReferer,
-      (rec, tot) => onProgress(rec, tot)
+      (rec, tot) => onProgress(rec, tot),
+      pauseGate
     );
     if (first.ok) {
       return first;
@@ -441,7 +509,8 @@ async function downloadFileViaElectronSession(
           downloadsDir,
           `${fallbackId}.part${i + 1}.rar`,
           finalUrl,
-          (rec, tot) => onProgress(rec, tot, partLabel)
+          (rec, tot) => onProgress(rec, tot, partLabel),
+          pauseGate
         );
         if (!partRes.ok) {
           allOk = false;
@@ -467,7 +536,9 @@ async function downloadFileViaElectronSession(
 async function downloadWorkViaDlsitePlay(
   workId: string,
   downloadsDir: string,
-  onProgress: (receivedBytes: number, totalBytes: number, partLabel?: string) => void
+  onProgress: (receivedBytes: number, totalBytes: number, partLabel?: string) => void,
+  pauseGate?: PauseGate,
+  onPausedChange?: (paused: boolean, receivedBytes: number, totalBytes: number) => void
 ): Promise<
   | { ok: true; archivePath: string; totalBytes: number }
   | { ok: false; reason?: string }
@@ -511,6 +582,19 @@ async function downloadWorkViaDlsitePlay(
     item.setSavePath(savePath);
     console.log('[downloader] DLsite Play will-download started:', { workId, url: item.getURL(), savePath });
 
+    const itemCtrl: DownloadController = {
+      isPaused: () => item.isPaused(),
+      pause: () => {
+        if (!item.isPaused()) item.pause();
+        onPausedChange?.(true, item.getReceivedBytes(), item.getTotalBytes());
+      },
+      resume: () => {
+        if (item.canResume()) item.resume();
+        onPausedChange?.(false, item.getReceivedBytes(), item.getTotalBytes());
+      }
+    };
+    registerDownloadController(workId, itemCtrl);
+
     let lastEmitAt = 0;
     item.on('updated', (_e, state) => {
       if (state === 'progressing' && !item.isPaused()) {
@@ -525,6 +609,7 @@ async function downloadWorkViaDlsitePlay(
     });
 
     item.once('done', (_e, state) => {
+      unregisterDownloadController(workId, itemCtrl);
       if (state === 'completed') {
         const tot = item.getTotalBytes() || item.getReceivedBytes();
         onProgress(tot, tot);
@@ -598,7 +683,8 @@ async function downloadWorkViaDlsitePlay(
             downloadsDir,
             `${workId}.part${i + 1}.rar`,
             pageState?.url || `https://play.dlsite.com/work/${workId}`,
-            (rec, tot) => onProgress(rec, tot, partLabel)
+            (rec, tot) => onProgress(rec, tot, partLabel),
+            pauseGate
           );
           if (!partRes.ok) {
             allOk = false;
@@ -711,6 +797,9 @@ export async function installOrUpdateWork(
       });
 
       const reportProgress = (receivedBytes: number, totalBytes: number, partLabel?: string) => {
+        lastReceivedBytes = receivedBytes;
+        lastTotalBytes = totalBytes;
+        lastPartLabel = partLabel;
         const percent = totalBytes > 0 ? Math.round((receivedBytes / totalBytes) * 100) : 0;
         const prefix = partLabel ? `正在下载${partLabel}` : '正在下载';
         emitProgress(win, {
@@ -719,12 +808,61 @@ export async function installOrUpdateWork(
           percent,
           receivedBytes,
           totalBytes,
+          paused: false,
           message:
             totalBytes > 0
               ? `${prefix} (${percent}%)`
               : `${prefix} (${(receivedBytes / 1024 / 1024).toFixed(1)} MB)`
         });
       };
+
+      let lastReceivedBytes = 0;
+      let lastTotalBytes = 0;
+      let lastPartLabel: string | undefined;
+      let fetchPaused = false;
+      let resumeResolvers: Array<() => void> = [];
+      const pauseGate: PauseGate = {
+        isPaused: () => fetchPaused,
+        waitIfPaused: () =>
+          fetchPaused
+            ? new Promise<void>((resolve) => {
+                resumeResolvers.push(resolve);
+              })
+            : Promise.resolve()
+      };
+      const emitPauseState = (paused: boolean, rec: number, tot: number, partLabel?: string) => {
+        const percent = tot > 0 ? Math.round((rec / tot) * 100) : 0;
+        const prefix = partLabel ? `${paused ? '已暂停' : '正在下载'}${partLabel}` : paused ? '已暂停' : '正在下载';
+        emitProgress(win, {
+          workId: id,
+          stage: 'downloading',
+          percent,
+          receivedBytes: rec,
+          totalBytes: tot,
+          paused,
+          message:
+            tot > 0
+              ? `${prefix} (${percent}%)`
+              : `${prefix} (${(rec / 1024 / 1024).toFixed(1)} MB)`
+        });
+      };
+      const fetchCtrl: DownloadController = {
+        isPaused: () => fetchPaused,
+        pause: () => {
+          if (fetchPaused) return;
+          fetchPaused = true;
+          emitPauseState(true, lastReceivedBytes, lastTotalBytes, lastPartLabel);
+        },
+        resume: () => {
+          if (!fetchPaused) return;
+          fetchPaused = false;
+          const resolvers = resumeResolvers;
+          resumeResolvers = [];
+          for (const r of resolvers) r();
+          emitPauseState(false, lastReceivedBytes, lastTotalBytes, lastPartLabel);
+        }
+      };
+      registerDownloadController(id, fetchCtrl);
 
       let dlResult:
         | { ok: true; archivePath: string; totalBytes: number }
@@ -739,7 +877,17 @@ export async function installOrUpdateWork(
           percent: 0,
           message: '正在通过 DLsite Play 获取下载地址...'
         });
-        const playRes = await downloadWorkViaDlsitePlay(id, downloadsDir, reportProgress);
+        const playRes = await downloadWorkViaDlsitePlay(
+          id,
+          downloadsDir,
+          reportProgress,
+          pauseGate,
+          (paused, rec, tot) => {
+            lastReceivedBytes = rec;
+            lastTotalBytes = tot;
+            emitPauseState(paused, rec, tot);
+          }
+        );
         if (playRes.ok) {
           dlResult = playRes;
         }
@@ -753,9 +901,11 @@ export async function installOrUpdateWork(
           downloadsDir,
           id,
           work.productUrl,
-          reportProgress
+          reportProgress,
+          pauseGate
         );
       }
+      unregisterDownloadController(id, fetchCtrl);
 
       if (!dlResult.ok) {
         const reverted = upsertWork({
@@ -875,6 +1025,7 @@ export async function installOrUpdateWork(
 
     return { ok: true, message: `${installedWork.title} 安装完成` };
   } catch (err) {
+    unregisterDownloadController(id);
     const reverted = upsertWork({
       workId: id,
       status: work.installDir && fs.existsSync(work.installDir) ? 'installed' : 'not_installed'
@@ -1078,7 +1229,10 @@ export async function scanLocalLibrary(
     const existingByDir = allWorks.find(
       (w) => w.installDir && w.installDir.toLowerCase() === fullDir.toLowerCase()
     );
-    const matched = existingByDir || findMatchingLibraryWorkByTitle(entry.name, allWorks);
+    const matched =
+      existingByDir ||
+      findFuzzyMatchingWork(entry.name, allWorks, 72)?.work ||
+      findMatchingLibraryWorkByTitle(entry.name, allWorks);
 
     if (matched) {
       const exePath =
@@ -1086,11 +1240,23 @@ export async function scanLocalLibrary(
           ? matched.exePath
           : detectBestExecutable(fullDir);
       const detectedSave = detectGameSaveLocation(fullDir, exePath);
+      const hasDifferentExistingDir =
+        Boolean(matched.installDir) &&
+        fs.existsSync(matched.installDir) &&
+        path.resolve(matched.installDir).toLowerCase() !== path.resolve(fullDir).toLowerCase();
+      const mergedVer = hasDifferentExistingDir
+        ? mergeWorkVersionSlot(matched, fullDir, detectBestExecutable(fullDir))
+        : {
+            versions: matched.versions || [],
+            installDir: fullDir,
+            exePath
+          };
       upsertWork({
         workId: matched.workId,
         status: 'installed',
-        installDir: fullDir,
-        exePath,
+        installDir: hasDifferentExistingDir ? matched.installDir : mergedVer.installDir,
+        exePath: hasDifferentExistingDir ? matched.exePath || exePath : mergedVer.exePath,
+        versions: mergedVer.versions,
         installedAt: matched.installedAt || new Date().toISOString(),
         saveEngine: matched.saveSourcePath ? matched.saveEngine : detectedSave.engine,
         saveSourcePath: matched.saveSourcePath || detectedSave.savePath
@@ -1102,17 +1268,19 @@ export async function scanLocalLibrary(
     // Unmatched folder: import as a local library work
     const exePath = detectBestExecutable(fullDir);
     const detectedSave = detectGameSaveLocation(fullDir, exePath);
-    const workType = detectFolderWorkType(fullDir, exePath);
+    const workType = detectLocalWorkType(fullDir, exePath) || detectFolderWorkType(fullDir, exePath);
     const slug = entry.name
       .replace(/[^a-zA-Z0-9]/g, '')
       .slice(0, 12)
       .toUpperCase();
     const localId = `LOCAL_${Date.now().toString(36).toUpperCase()}_${slug || Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const coverUrl = await detectLocalCoverForWork(localId, fullDir, exePath);
     const created = upsertWork({
       workId: localId,
       title: entry.name,
       circleName: '本地导入',
       workType,
+      coverUrl,
       libraryCategory: 'local',
       isOwned: false,
       status: 'installed',
@@ -1131,4 +1299,392 @@ export async function scanLocalLibrary(
     updated,
     message: `扫描完成：新增 ${imported} 部，更新/关联 ${updated} 部本地作品`
   };
+}
+
+const GAME_SUBFOLDER_NAMES = new Set([
+  'www',
+  'data',
+  'audio',
+  'img',
+  'js',
+  'movies',
+  'plugins',
+  'dlc',
+  'patch',
+  'patches',
+  'save',
+  'savedata',
+  'fonts',
+  'icon',
+  'locales',
+  'resources',
+  'streamingassets'
+]);
+
+function resolveMergeSourceDir(stagingDir: string): string {
+  let current = stagingDir;
+  for (let depth = 0; depth < 2; depth++) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs
+        .readdirSync(current, { withFileTypes: true })
+        .filter((e) => !e.name.startsWith('.') && e.name !== '__MACOSX');
+    } catch {
+      break;
+    }
+    if (entries.length === 1 && entries[0].isDirectory()) {
+      const lower = entries[0].name.toLowerCase();
+      if (GAME_SUBFOLDER_NAMES.has(lower) || lower.endsWith('_data')) {
+        break;
+      }
+      current = path.join(current, entries[0].name);
+    } else {
+      break;
+    }
+  }
+  return current;
+}
+
+function copyDirMergeSync(srcDir: string, destDir: string): number {
+  let copiedFiles = 0;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === '__MACOSX') continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copiedFiles += copyDirMergeSync(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+      copiedFiles += 1;
+    }
+  }
+  return copiedFiles;
+}
+
+/**
+ * Merges a local patch/DLC archive or folder into an installed base game directory.
+ */
+export async function applyPatchToWork(
+  baseWorkId: string,
+  sourcePath: string,
+  win: BrowserWindow | null
+): Promise<{ ok: boolean; message: string }> {
+  const baseId = baseWorkId.toUpperCase();
+  const baseWork = getWork(baseId);
+  if (!baseWork || !baseWork.installDir || !fs.existsSync(baseWork.installDir)) {
+    return { ok: false, message: '本体游戏尚未安装，请先安装本体后再应用 DLC 或补丁。' };
+  }
+  const src = (sourcePath || '').trim();
+  if (!src || !fs.existsSync(src)) {
+    return { ok: false, message: '所选 DLC / 补丁路径不存在。' };
+  }
+
+  backupSavesToVault(baseId);
+  const settings = getSettings();
+  const stat = fs.statSync(src);
+
+  if (stat.isDirectory()) {
+    const mergeRoot = resolveMergeSourceDir(src);
+    const count = copyDirMergeSync(mergeRoot, baseWork.installDir);
+    return { ok: true, message: `已将 ${count} 个文件合并到《${baseWork.title}》目录` };
+  }
+
+  const isArchive = /\.(zip|7z|rar|part0*1\.exe)$/i.test(src);
+  if (!isArchive) {
+    fs.copyFileSync(src, path.join(baseWork.installDir, path.basename(src)));
+    return { ok: true, message: `已将 ${path.basename(src)} 复制到《${baseWork.title}》目录` };
+  }
+
+  const stagingDir = path.join(settings.gamesDir, '_dlc_staging', `${baseId}_${Date.now().toString(36)}`);
+  try {
+    emitProgress(win, {
+      workId: baseId,
+      stage: 'extracting',
+      percent: 0,
+      message: '正在解压 DLC / 补丁...'
+    });
+    await extractArchive(src, stagingDir, (percent) => {
+      emitProgress(win, {
+        workId: baseId,
+        stage: 'extracting',
+        percent,
+        message: `正在解压 DLC / 补丁 (${percent}%)`
+      });
+    });
+    const mergeRoot = resolveMergeSourceDir(stagingDir);
+    const count = copyDirMergeSync(mergeRoot, baseWork.installDir);
+    emitProgress(win, {
+      workId: baseId,
+      stage: 'done',
+      percent: 100,
+      message: `已合并 ${count} 个 DLC / 补丁文件`
+    });
+    return { ok: true, message: `已将 ${count} 个 DLC / 补丁文件合并到《${baseWork.title}》` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    emitProgress(win, { workId: baseId, stage: 'error', percent: 0, message: msg });
+    return { ok: false, message: msg };
+  } finally {
+    if (fs.existsSync(stagingDir)) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Downloads (or uses a local archive/folder for) a DLC work and merges its files
+ * directly into the parent base game's installDir without deleting existing base files.
+ */
+export async function installDlcIntoBaseWork(
+  dlcWorkId: string,
+  baseWorkId: string,
+  win: BrowserWindow | null,
+  customSourcePath?: string
+): Promise<{ ok: boolean; message: string }> {
+  const dlcId = dlcWorkId.toUpperCase();
+  const baseId = baseWorkId.toUpperCase();
+  const dlcWork = getWork(dlcId);
+  const baseWork = getWork(baseId);
+
+  if (!dlcWork) return { ok: false, message: '未找到 DLC 作品记录' };
+  if (!baseWork || !baseWork.installDir || !fs.existsSync(baseWork.installDir)) {
+    return { ok: false, message: `请先安装本体《${baseWork?.title || baseId}》，再安装 DLC。` };
+  }
+
+  backupSavesToVault(baseId);
+  const settings = getSettings();
+  const downloadsDir = path.join(settings.gamesDir, '_downloads', dlcId);
+  const stagingDir = path.join(settings.gamesDir, '_dlc_staging', `${dlcId}_${Date.now().toString(36)}`);
+
+  try {
+    let sourcePath = (customSourcePath || '').trim();
+    let downloadedBytes = 0;
+
+    if (!sourcePath) {
+      const downloadingWork = upsertWork({ workId: dlcId, status: 'downloading', parentWorkId: baseId });
+      emitWorkUpdated(win, downloadingWork);
+      emitProgress(win, {
+        workId: dlcId,
+        stage: 'downloading',
+        percent: 0,
+        message: '正在获取 DLC 下载地址...'
+      });
+
+      let lastReceivedBytes = 0;
+      let lastTotalBytes = 0;
+      let lastPartLabel: string | undefined;
+      let fetchPaused = false;
+      let resumeResolvers: Array<() => void> = [];
+      const pauseGate: PauseGate = {
+        isPaused: () => fetchPaused,
+        waitIfPaused: () =>
+          fetchPaused
+            ? new Promise<void>((resolve) => {
+                resumeResolvers.push(resolve);
+              })
+            : Promise.resolve()
+      };
+      const reportProgress = (receivedBytes: number, totalBytes: number, partLabel?: string) => {
+        lastReceivedBytes = receivedBytes;
+        lastTotalBytes = totalBytes;
+        lastPartLabel = partLabel;
+        const percent = totalBytes > 0 ? Math.round((receivedBytes / totalBytes) * 100) : 0;
+        const prefix = partLabel ? `正在下载 DLC ${partLabel}` : '正在下载 DLC';
+        emitProgress(win, {
+          workId: dlcId,
+          stage: 'downloading',
+          percent,
+          receivedBytes,
+          totalBytes,
+          paused: false,
+          message:
+            totalBytes > 0
+              ? `${prefix} (${percent}%)`
+              : `${prefix} (${(receivedBytes / 1024 / 1024).toFixed(1)} MB)`
+        });
+      };
+      const emitPauseState = (paused: boolean, rec: number, tot: number, partLabel?: string) => {
+        const percent = tot > 0 ? Math.round((rec / tot) * 100) : 0;
+        const prefix = partLabel
+          ? `${paused ? '已暂停' : '正在下载'} DLC ${partLabel}`
+          : paused
+            ? '已暂停 DLC'
+            : '正在下载 DLC';
+        emitProgress(win, {
+          workId: dlcId,
+          stage: 'downloading',
+          percent,
+          receivedBytes: rec,
+          totalBytes: tot,
+          paused,
+          message:
+            tot > 0
+              ? `${prefix} (${percent}%)`
+              : `${prefix} (${(rec / 1024 / 1024).toFixed(1)} MB)`
+        });
+      };
+      const fetchCtrl: DownloadController = {
+        isPaused: () => fetchPaused,
+        pause: () => {
+          if (fetchPaused) return;
+          fetchPaused = true;
+          emitPauseState(true, lastReceivedBytes, lastTotalBytes, lastPartLabel);
+        },
+        resume: () => {
+          if (!fetchPaused) return;
+          fetchPaused = false;
+          const resolvers = resumeResolvers;
+          resumeResolvers = [];
+          for (const r of resolvers) r();
+          emitPauseState(false, lastReceivedBytes, lastTotalBytes, lastPartLabel);
+        }
+      };
+      registerDownloadController(dlcId, fetchCtrl);
+
+      let dlResult:
+        | { ok: true; archivePath: string; totalBytes: number }
+        | { ok: false; isHtmlOrAuth: boolean; statusCode: number; reason?: string }
+        | null = null;
+
+      if (/^[RVB]J\d{6,8}$/i.test(dlcId)) {
+        const playRes = await downloadWorkViaDlsitePlay(
+          dlcId,
+          downloadsDir,
+          reportProgress,
+          pauseGate,
+          (paused, rec, tot) => {
+            lastReceivedBytes = rec;
+            lastTotalBytes = tot;
+            emitPauseState(paused, rec, tot);
+          }
+        );
+        if (playRes.ok) dlResult = playRes;
+      }
+
+      if (!dlResult) {
+        const downloadUrl =
+          dlcWork.downloadUrl || `https://www.dlsite.com/maniax/download/=/product_id/${dlcId}.html`;
+        dlResult = await downloadFileViaElectronSession(
+          downloadUrl,
+          downloadsDir,
+          dlcId,
+          dlcWork.productUrl,
+          reportProgress,
+          pauseGate
+        );
+      }
+      unregisterDownloadController(dlcId, fetchCtrl);
+
+      if (!dlResult.ok) {
+        const reverted = upsertWork({
+          workId: dlcId,
+          status: dlcWork.status === 'installed' ? 'installed' : 'not_installed'
+        });
+        emitWorkUpdated(win, reverted);
+        const errMsg = dlResult.reason || `DLC 下载失败 (HTTP ${dlResult.statusCode || 0})`;
+        addDownloadHistory({
+          workId: dlcId,
+          title: dlcWork.title,
+          coverUrl: dlcWork.coverUrl,
+          source: 'dlsite',
+          status: 'error',
+          message: errMsg
+        });
+        emitProgress(win, { workId: dlcId, stage: 'error', percent: 0, message: errMsg });
+        return { ok: false, message: errMsg };
+      }
+
+      sourcePath = dlResult.archivePath;
+      downloadedBytes = dlResult.totalBytes;
+    }
+
+    const extractingWork = upsertWork({ workId: dlcId, status: 'extracting', parentWorkId: baseId });
+    emitWorkUpdated(win, extractingWork);
+    emitProgress(win, {
+      workId: dlcId,
+      stage: 'extracting',
+      percent: 0,
+      message: '正在解压并合并 DLC 到本体目录...'
+    });
+
+    let copiedFiles = 0;
+    const srcStat = fs.statSync(sourcePath);
+    if (srcStat.isDirectory()) {
+      const mergeRoot = resolveMergeSourceDir(sourcePath);
+      copiedFiles = copyDirMergeSync(mergeRoot, baseWork.installDir);
+    } else if (/\.(zip|7z|rar|part0*1\.exe)$/i.test(sourcePath)) {
+      await extractArchive(sourcePath, stagingDir, (percent) => {
+        emitProgress(win, {
+          workId: dlcId,
+          stage: 'extracting',
+          percent,
+          message: `正在解压 DLC (${percent}%)`
+        });
+      });
+      const mergeRoot = resolveMergeSourceDir(stagingDir);
+      copiedFiles = copyDirMergeSync(mergeRoot, baseWork.installDir);
+    } else {
+      fs.copyFileSync(sourcePath, path.join(baseWork.installDir, path.basename(sourcePath)));
+      copiedFiles = 1;
+    }
+
+    const installedDlc = upsertWork({
+      workId: dlcId,
+      parentWorkId: baseId,
+      status: 'installed',
+      installDir: baseWork.installDir,
+      installedAt: new Date().toISOString(),
+      hasUpdate: false
+    });
+    emitWorkUpdated(win, installedDlc);
+    addDownloadHistory({
+      workId: dlcId,
+      title: installedDlc.title,
+      coverUrl: installedDlc.coverUrl,
+      source: 'dlsite',
+      status: 'completed',
+      message: `已合并到《${baseWork.title}》（${copiedFiles} 个文件）`,
+      totalBytes: downloadedBytes || undefined,
+      archivePath: sourcePath
+    });
+    emitProgress(win, {
+      workId: dlcId,
+      stage: 'done',
+      percent: 100,
+      message: `DLC 已合并到本体（${copiedFiles} 个文件）`
+    });
+
+    return { ok: true, message: `DLC《${installedDlc.title}》已合并安装到《${baseWork.title}》` };
+  } catch (err) {
+    unregisterDownloadController(dlcId);
+    const reverted = upsertWork({
+      workId: dlcId,
+      status: dlcWork.status === 'installed' ? 'installed' : 'not_installed'
+    });
+    emitWorkUpdated(win, reverted);
+    const msg = err instanceof Error ? err.message : String(err);
+    addDownloadHistory({
+      workId: dlcId,
+      title: dlcWork.title,
+      coverUrl: dlcWork.coverUrl,
+      source: 'dlsite',
+      status: 'error',
+      message: msg
+    });
+    emitProgress(win, { workId: dlcId, stage: 'error', percent: 0, message: msg });
+    return { ok: false, message: msg };
+  } finally {
+    if (fs.existsSync(stagingDir)) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
 }

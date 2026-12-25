@@ -1,6 +1,7 @@
 import { session } from 'electron';
 import type {
   AppLocale,
+  DlcDiscoveryResult,
   StoreCampaignBanner,
   StoreCampaignPageData,
   StoreCircleProfile,
@@ -17,10 +18,12 @@ import type {
   StoreWorkItem,
   StoreWorkReview,
   StoreWorkSpecRow,
-  StoreWorkUpdateEntry
+  StoreWorkUpdateEntry,
+  UnownedDlcRecord
 } from '../shared/types';
-import { getSettings, getWork } from './db';
+import { getDiscoveredDlcs, getSettings, getWork, listWorks, saveDiscoveredDlcs, upsertWork } from './db';
 import { mapDlsiteTypeToWorkType } from './dlsite';
+import { extractDlcBasePrefix, isDlcOrPatchTitle } from './localMedia';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -63,6 +66,7 @@ export interface InfoAjaxEntry {
   work_name?: string;
   work_image?: string;
   maker_id?: string;
+  title_id?: string;
   site_id?: string;
   work_type?: string;
   dl_count?: number;
@@ -1471,4 +1475,460 @@ export async function fetchStoreCampaign(
     workIds.length >= 24;
 
   return { campaign, works, hasMore };
+}
+
+function normalizeDlcMatchKey(raw: string): string {
+  return (raw || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(/[\s\-_~!！?？。、,.·・:：;；'"“”‘’/\\|()（）[\]【】「」『』<>《》+～〜]+/g, '');
+}
+
+function extractPrimaryTitleForDlc(title: string): string {
+  const stripped = (title || '')
+    .replace(/^(?:\s*(?:\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）)\s*)+/g, '')
+    .trim();
+  const split = stripped.split(/\s*(?:〜|~|～|―|—|\s-\s|：|:|「|『)\s*/)[0]?.trim() || stripped;
+  return split.length >= 2 ? split : stripped;
+}
+
+function extractDlcCandidateKeys(title: string): string[] {
+  const raw = title || '';
+  const candidates: string[] = [];
+  const beforeInfix = extractDlcBasePrefix(raw);
+  if (beforeInfix) {
+    candidates.push(beforeInfix, extractPrimaryTitleForDlc(beforeInfix));
+  }
+  const withoutLeadingDlc = raw
+    .replace(
+      /^\s*(?:[\s_\-[（(【]*(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|append|拡張パック|拡張データ|expansion|ファンディスク|fandisc|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁|patch)(?:[.\s#＃-]?\d+)?[\s_\-\]）)】:：]*)+/i,
+      ''
+    )
+    .trim();
+  if (withoutLeadingDlc && withoutLeadingDlc !== raw.trim()) {
+    candidates.push(withoutLeadingDlc, extractPrimaryTitleForDlc(withoutLeadingDlc));
+  }
+  const strippedAll = raw
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(
+      /(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)(?:[.\s#＃-]?\d+)?|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)/gi,
+      ' '
+    )
+    .trim();
+  if (strippedAll) {
+    candidates.push(strippedAll, extractPrimaryTitleForDlc(strippedAll));
+  }
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const c of candidates) {
+    const k = normalizeDlcMatchKey(c);
+    if (k.length >= 2 && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  }
+  return keys;
+}
+
+function extractWorkTitlesFromCircleHtml(html: string): Array<{ workId: string; title: string }> {
+  const found = new Map<string, string>();
+  const linkRe =
+    /<a\b([^>]*href="[^"]*\/product_id\/([RVB]J\d{6,9})\.html[^"]*"[^>]*)>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = linkRe.exec(html)) !== null) {
+    const attrs = m[1] || '';
+    const workId = m[2].toUpperCase();
+    const titleAttr = attrs.match(/\btitle="([^"]+)"/i)?.[1];
+    const innerText = htmlToPlainText(m[3] || '');
+    const candidateTitle = (titleAttr ? htmlToPlainText(titleAttr) : innerText).trim();
+    if (!candidateTitle || candidateTitle.length < 2) continue;
+    const prev = found.get(workId);
+    if (!prev || candidateTitle.length > prev.length) {
+      found.set(workId, candidateTitle);
+    }
+  }
+  return Array.from(found.entries()).map(([workId, title]) => ({ workId, title }));
+}
+
+export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
+  await ensureAdultCookie();
+  const localeCookie = mapAppLocaleToCookie(getSettings().locale);
+  try {
+    await session.defaultSession.cookies.set({
+      url: 'https://www.dlsite.com',
+      name: 'locale',
+      value: localeCookie,
+      domain: '.dlsite.com',
+      path: '/'
+    });
+  } catch {
+    // Ignore
+  }
+
+  const allWorks = listWorks();
+  const ownedIds = new Set(
+    allWorks
+      .filter((w) => w.isOwned || w.status === 'installed')
+      .map((w) => w.workId.toUpperCase())
+  );
+  const ownedDlsiteGames = allWorks.filter(
+    (w) =>
+      w.isOwned &&
+      w.workType === 'game' &&
+      /^[RVB]J\d{6,9}$/i.test(w.workId)
+  );
+  const ownedBaseGames = ownedDlsiteGames.filter((w) => !isDlcOrPatchTitle(w.title || ''));
+  const ownedDlcGames = ownedDlsiteGames.filter((w) => isDlcOrPatchTitle(w.title || ''));
+
+  if (ownedBaseGames.length === 0) {
+    const cleaned = saveDiscoveredDlcs(getDiscoveredDlcs());
+    return {
+      ok: true,
+      message: '库中暂无可检索的 DLsite 已购游戏本体',
+      scannedCircles: 0,
+      foundCount: 0,
+      itemsByParent: cleaned
+    };
+  }
+
+  // Step 1: Batch-resolve maker_id, title_id (series), and site_id via info/ajax (50 works/request)
+  const allGameIds = ownedDlsiteGames.map((w) => w.workId.toUpperCase());
+  const maniaxInfo = await fetchBatchInfoAjax(allGameIds, 'maniax');
+  const missingIds = allGameIds.filter((id) => !maniaxInfo[id]?.maker_id);
+  const homeInfo = missingIds.length > 0 ? await fetchBatchInfoAjax(missingIds, 'home') : {};
+
+  interface BaseEntry {
+    workId: string;
+    title: string;
+    circleName: string;
+    norm: string;
+    primary: string;
+  }
+
+  interface CircleGroup {
+    site: StoreSite;
+    makerId: string;
+    bases: BaseEntry[];
+  }
+
+  interface SeriesGroup {
+    site: StoreSite;
+    titleId: string;
+    bases: BaseEntry[];
+  }
+
+  const groups = new Map<string, CircleGroup>();
+  const seriesGroups = new Map<string, SeriesGroup>();
+  const baseByTitleId = new Map<string, BaseEntry[]>();
+  for (const w of ownedBaseGames) {
+    const id = w.workId.toUpperCase();
+    const stat = maniaxInfo[id] || homeInfo[id];
+    const makerId = (stat?.maker_id || '').toUpperCase();
+    const titleId = (stat?.title_id || '').toUpperCase();
+    const site: StoreSite =
+      stat?.site_id === 'home' || w.productUrl?.includes('/home/') ? 'home' : 'maniax';
+    const norm = normalizeDlcMatchKey(w.title || '');
+    const primary = normalizeDlcMatchKey(extractPrimaryTitleForDlc(w.title || ''));
+    const entry: BaseEntry = {
+      workId: id,
+      title: w.title || id,
+      circleName: w.circleName || '',
+      norm,
+      primary
+    };
+    if (titleId) {
+      const sKey = `${site}:${titleId}`;
+      let sGroup = seriesGroups.get(sKey);
+      if (!sGroup) {
+        sGroup = { site, titleId, bases: [] };
+        seriesGroups.set(sKey, sGroup);
+      }
+      sGroup.bases.push(entry);
+      const list = baseByTitleId.get(titleId) || [];
+      list.push(entry);
+      baseByTitleId.set(titleId, list);
+    }
+    if (makerId && norm.length >= 2) {
+      const key = `${site}:${makerId}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { site, makerId, bases: [] };
+        groups.set(key, group);
+      }
+      group.bases.push(entry);
+    }
+  }
+
+  const pickBestBase = (dlcTitle: string, bases: BaseEntry[], fallbackFirst: boolean): BaseEntry | null => {
+    if (bases.length === 0) return null;
+    if (bases.length === 1 && fallbackFirst) return bases[0];
+    const dlcKeys = extractDlcCandidateKeys(dlcTitle);
+    let best: { base: BaseEntry; score: number } | null = null;
+    for (const base of bases) {
+      const baseKeys =
+        base.primary && base.primary !== base.norm ? [base.norm, base.primary] : [base.norm];
+      let score = 0;
+      for (const dk of dlcKeys) {
+        for (const ck of baseKeys) {
+          if (ck === dk) {
+            score = Math.max(score, ck === base.norm ? 100 : 96);
+          } else if (ck.length >= 4 && dk.length >= 4) {
+            if (dk.startsWith(ck) || ck.startsWith(dk)) {
+              const minLen = Math.min(ck.length, dk.length);
+              const maxLen = Math.max(ck.length, dk.length);
+              score = Math.max(score, 82 + Math.round((minLen / maxLen) * 12));
+            } else if (ck.includes(dk) || dk.includes(ck)) {
+              const minLen = Math.min(ck.length, dk.length);
+              if (minLen >= 6) {
+                const maxLen = Math.max(ck.length, dk.length);
+                score = Math.max(score, Math.round((minLen / maxLen) * 88));
+              }
+            }
+          }
+        }
+      }
+      if (score > 0 && (!best || score > best.score)) {
+        best = { base, score };
+      }
+    }
+    if (best) return best.base;
+    return fallbackFirst ? bases[0] : null;
+  };
+
+  // Step 1.5: Auto-link owned cross-language DLCs to their owned base game via shared DLsite title_id (series)
+  let linkedOwnedCount = 0;
+  for (const dlc of ownedDlcGames) {
+    if (dlc.parentWorkId) continue; // Respect explicit link or explicit '__NONE__'
+    const id = dlc.workId.toUpperCase();
+    const stat = maniaxInfo[id] || homeInfo[id];
+    const titleId = (stat?.title_id || '').toUpperCase();
+    if (!titleId) continue;
+    const bases = baseByTitleId.get(titleId);
+    if (!bases || bases.length === 0) continue;
+    const picked = pickBestBase(dlc.title || '', bases, true);
+    if (picked && picked.workId !== id) {
+      upsertWork({ workId: dlc.workId, parentWorkId: picked.workId });
+      linkedOwnedCount += 1;
+    }
+  }
+
+  const seriesList = Array.from(seriesGroups.values());
+  const circleList = Array.from(groups.values());
+  const matchedRaw: Array<{
+    workId: string;
+    parentWorkId: string;
+    title: string;
+    circleName: string;
+    siteId: StoreSite;
+  }> = [];
+  const matchedKeys = new Set<string>();
+  let scannedCircles = 0;
+  let hitRateLimit = false;
+
+  // Step 2A: Scan DLsite series pages (title_id) — handles cross-language base game <-> Japanese DLC/Append!
+  let seriesCursor = 0;
+  const seriesConcurrency = Math.max(1, Math.min(4, seriesList.length));
+  const seriesWorker = async () => {
+    while (seriesCursor < seriesList.length) {
+      if (Date.now() < rateLimitedUntil) {
+        hitRateLimit = true;
+        break;
+      }
+      const sGroup = seriesList[seriesCursor++];
+      try {
+        const url = `https://www.dlsite.com/${sGroup.site}/fsr/=/title_id/${sGroup.titleId}/per_page/100`;
+        const res = await session.defaultSession.fetch(url, {
+          credentials: 'include',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            'Accept-Language': getAcceptLanguageHeader()
+          }
+        });
+        if (res.status === 429) {
+          rateLimitedUntil = Date.now() + 15_000;
+          hitRateLimit = true;
+          break;
+        }
+        if (!res.ok) continue;
+        const html = await res.text();
+        const seriesItems = extractWorkTitlesFromCircleHtml(html);
+        for (const item of seriesItems) {
+          if (ownedIds.has(item.workId)) continue;
+          if (!isDlcOrPatchTitle(item.title)) continue;
+          const picked = pickBestBase(item.title, sGroup.bases, true);
+          if (picked) {
+            const dedupKey = `${picked.workId}:${item.workId}`;
+            if (!matchedKeys.has(dedupKey)) {
+              matchedKeys.add(dedupKey);
+              matchedRaw.push({
+                workId: item.workId,
+                parentWorkId: picked.workId,
+                title: item.title,
+                circleName: picked.circleName,
+                siteId: sGroup.site
+              });
+            }
+          }
+        }
+      } catch {
+        // Skip single series error
+      }
+    }
+  };
+  if (seriesList.length > 0) {
+    await Promise.all(Array.from({ length: seriesConcurrency }, () => seriesWorker()));
+  }
+
+  // Step 2B: Scan circle profile pages (per_page/100) for works not in a formal DLsite series
+  let cursor = 0;
+  const concurrency = Math.max(1, Math.min(4, circleList.length));
+
+  const worker = async () => {
+    while (cursor < circleList.length) {
+      if (Date.now() < rateLimitedUntil) {
+        hitRateLimit = true;
+        break;
+      }
+      const group = circleList[cursor++];
+      try {
+        const circleItemsMap = new Map<string, string>();
+        for (let page = 1; page <= 4; page += 1) {
+          if (Date.now() < rateLimitedUntil) {
+            hitRateLimit = true;
+            break;
+          }
+          const pageSeg = page > 1 ? `/page/${page}` : '';
+          const url = `https://www.dlsite.com/${group.site}/circle/profile/=/order/release_d/per_page/100${pageSeg}/maker_id/${group.makerId}.html`;
+          const res = await session.defaultSession.fetch(url, {
+            credentials: 'include',
+            headers: {
+              'User-Agent': BROWSER_UA,
+              'Accept-Language': getAcceptLanguageHeader()
+            }
+          });
+          if (res.status === 429) {
+            rateLimitedUntil = Date.now() + 15_000;
+            hitRateLimit = true;
+            break;
+          }
+          if (!res.ok) break;
+          const html = await res.text();
+          if (page === 1) scannedCircles += 1;
+
+          const pageItems = extractWorkTitlesFromCircleHtml(html);
+          let addedOnPage = 0;
+          for (const item of pageItems) {
+            if (!circleItemsMap.has(item.workId)) {
+              circleItemsMap.set(item.workId, item.title);
+              addedOnPage += 1;
+            }
+          }
+          const hasNextPage = new RegExp(`page/${page + 1}(?:\\b|/|")`, 'i').test(html);
+          if (!hasNextPage || addedOnPage === 0) break;
+        }
+
+        const circleItems = Array.from(circleItemsMap.entries()).map(([workId, title]) => ({
+          workId,
+          title
+        }));
+        for (const item of circleItems) {
+          if (ownedIds.has(item.workId)) continue;
+          if (!isDlcOrPatchTitle(item.title)) continue;
+          const picked = pickBestBase(item.title, group.bases, false);
+          if (picked) {
+            const dedupKey = `${picked.workId}:${item.workId}`;
+            if (!matchedKeys.has(dedupKey)) {
+              matchedKeys.add(dedupKey);
+              matchedRaw.push({
+                workId: item.workId,
+                parentWorkId: picked.workId,
+                title: item.title,
+                circleName: picked.circleName,
+                siteId: group.site
+              });
+            }
+          }
+        }
+      } catch {
+        // Skip single circle error
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  // Step 3: Batch-hydrate ONLY the discovered unowned DLCs for covers & prices
+  const maniaxDlcIds = matchedRaw.filter((x) => x.siteId !== 'home').map((x) => x.workId);
+  const homeDlcIds = matchedRaw.filter((x) => x.siteId === 'home').map((x) => x.workId);
+  const [maniaxDlcStats, homeDlcStats] = await Promise.all([
+    maniaxDlcIds.length > 0
+      ? fetchBatchInfoAjax(maniaxDlcIds, 'maniax')
+      : Promise.resolve({} as Record<string, InfoAjaxEntry>),
+    homeDlcIds.length > 0
+      ? fetchBatchInfoAjax(homeDlcIds, 'home')
+      : Promise.resolve({} as Record<string, InfoAjaxEntry>)
+  ]);
+
+  const nowIso = new Date().toISOString();
+  const nextMap: Record<string, UnownedDlcRecord[]> = hitRateLimit ? { ...getDiscoveredDlcs() } : {};
+
+  for (const m of matchedRaw) {
+    if (ownedIds.has(m.workId)) continue;
+    const stat = (m.siteId === 'home' ? homeDlcStats : maniaxDlcStats)[m.workId];
+    let coverUrl = stat?.work_image || '';
+    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+    const price = typeof stat?.price === 'number' && stat.price >= 0 ? stat.price : 0;
+    const officialPrice =
+      typeof stat?.official_price === 'number' && stat.official_price > 0
+        ? stat.official_price
+        : price;
+    const priceCny = Number(stat?.locale_price?.zh_CN || 0) || undefined;
+    const officialPriceCny = Number(stat?.locale_official_price?.zh_CN || 0) || undefined;
+    const discountRate =
+      typeof stat?.discount_rate === 'number' && stat.discount_rate > 0
+        ? stat.discount_rate
+        : officialPrice > price && officialPrice > 0
+          ? Math.round(((officialPrice - price) / officialPrice) * 100)
+          : 0;
+
+    const rec: UnownedDlcRecord = {
+      workId: m.workId,
+      parentWorkId: m.parentWorkId,
+      title: stat?.work_name || m.title,
+      circleName: m.circleName,
+      siteId: m.siteId,
+      coverUrl,
+      productUrl: `https://www.dlsite.com/${m.siteId}/work/=/product_id/${m.workId}.html`,
+      price,
+      officialPrice,
+      priceCny,
+      officialPriceCny,
+      discountRate,
+      detectedAt: nowIso
+    };
+    const list = nextMap[m.parentWorkId] || [];
+    const existIdx = list.findIndex((x) => x.workId === rec.workId);
+    if (existIdx >= 0) {
+      list[existIdx] = rec;
+    } else {
+      list.push(rec);
+    }
+    nextMap[m.parentWorkId] = list;
+  }
+
+  const saved = saveDiscoveredDlcs(nextMap);
+  const foundCount = Object.values(saved).reduce((acc, arr) => acc + arr.length, 0);
+  const linkedText = linkedOwnedCount > 0 ? `、自动关联 ${linkedOwnedCount} 个跨语言已购 DLC` : '';
+  const message = hitRateLimit
+    ? `已检索 ${seriesList.length} 个系列 / ${scannedCircles} 个社团（触发限流已保留结果）${linkedText}，共记录 ${foundCount} 个未拥有 DLC`
+    : `已检索 ${seriesList.length} 个系列 / ${scannedCircles} 个社团${linkedText}，共发现 ${foundCount} 个未拥有 DLC 并已保存`;
+
+  return {
+    ok: true,
+    message,
+    scannedCircles,
+    foundCount,
+    itemsByParent: saved
+  };
 }
