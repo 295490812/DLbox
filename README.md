@@ -1,62 +1,70 @@
 # DLbox
 
-**DLbox** 是一款类 Steam 体验的 DLsite Windows 桌面端客户端（Electron + React + TypeScript + SQLite）：集成了原生商店浏览、已购作品库与本地导入管理、Steam 式 DLC / 翻译补丁与多版本切换、下载断点暂停/恢复、Locale Emulator 日区转区启动，以及支持 300% 音量增益与 KTV 桌面悬浮字幕的原生 DLsite Play 音声/动画/漫画播放器。
+[中文](#中文) | [日本語](#日本語) | [English](#english)
 
-## 下载与使用
+---
 
-前往右侧 **Releases** 页面下载最新 Windows 构建产物：
+## 中文
 
-- **安装版**：`DLbox-Setup-0.2.0.exe`（NSIS 安装包，支持自选安装目录、桌面与开始菜单快捷方式）
-- **免安装便携版**：`DLbox-Portable-0.2.0.zip`（解压后直接运行 `DLbox.exe`）
+**DLbox** 是一款类 Steam 体验的 DLsite Windows 桌面端客户端（Electron + React + TypeScript）。
 
-> 所有账号登录态、本地数据库、游戏库与加密凭据均保存在当前系统的 `%APPDATA%\dlbox\` 目录下（从旧版 `dlsite-client` 升级时会自动兼容读取原有 `%APPDATA%\dlsite-client\` 数据，无需重新登录），不会写入程序目录。记住密码功能使用 Windows DPAPI（Electron `safeStorage`）系统级加密。
+### 基础功能
+- **原生商店与作品库**：浏览 DLsite 商店、收藏夹与购物车，一键同步已购作品并按类型分类管理。
+- **下载管理与转区启动**：支持下载暂停/继续、自动解压、历史重下，内置 Locale Emulator 日区转区启动。
+- **DLC / 翻译补丁与多版本**：自动关联本体与 DLC/补丁并支持一键合并安装，支持同一作品多版本共存与切换。
+- **本地导入**：支持游戏、音声、动画、漫画本地导入，自动识别封面与模糊匹配库中作品。
+- **原生多媒体播放**：内置 DLsite Play 音声 / 动画 / 漫画 / PDF 播放器，支持 300% 音量增益、台本同步与 KTV 桌面悬浮字幕。
 
-## 核心功能
+### 下载使用
+前往右侧 **[Releases](https://github.com/295490812/DLbox/releases)** 下载最新版本：
+- 安装版：`DLbox-Setup-0.2.0.exe`
+- 便携版：`DLbox-Portable-0.2.0.zip`（解压后运行 `DLbox.exe`）
 
-### 商店、收藏夹与个人主页
-- **原生商店浏览**：支持按分区筛选、富文本详情页、社团主页、真实关注社团、购物车与收藏夹同步，以及内置谷歌翻译。
-- **收藏夹高级筛选**：自动隐藏已购作品，支持关键词、特价对象、优惠券过滤、打折中筛选与多种排序。
-- **Ci-en 与主页联动**：支持 Ci-en 创作者页面内前进/后退，点击 DLsite 作品链接自动回到原生商店详情页；默认自动跟随 Windows 系统代理，也支持手动配置本地代理。
+---
 
-### 作品库、DLC / 翻译补丁与多版本管理
-- **全分类已购同步**：自动区分游戏、DLC/翻译补丁、音声/ASMR、动画、漫画/CG 等类型，支持忽略前导括号的日语平假名 / 汉语拼音首字排序。
-- **Steam 式 DLC / 翻译补丁管理**：
-  - 自动按标题与 DLsite 官方系列号（`title_id`）将 DLC / Append / 翻译补丁关联至本体（支持中文本体自动匹配日文 Append），也可右键手动指定或取消关联。
-  - 支持一键将已购 DLC 或本地补丁包合并覆盖进本体目录（合并前自动备份存档）；同步已购作品时自动检索并缓存本体对应的未拥有 DLC，支持一键跳转内置商店。
-- **多版本共存与切换**：扫描或导入同一作品的多个本地版本时保留独立版本槽位不覆盖，支持在「开始游戏」旁下拉切换版本与管理目录。
-- **本地导入增强**：支持游戏、音声、动画、漫画等全类型本地导入，自动识别作品类型与封面（目录图片 / MP3・FLAC 内嵌专辑封面 / 程序图标），支持手动更换封面及按作品名模糊匹配库中已购作品。
-- **下载管理与转区启动**：支持下载中暂停/继续与历史记录一键重新下载；内置 `7zip-bin` 解压与 Locale Emulator 2.5.0.1（`LEProc.exe`）日区转区启动，支持本地已安装音声/视频/漫画直接走内置媒体界面播放。
+## 日本語
 
-### 原生 DLsite Play 多媒体与音声播放器
-- **原生流媒体播放**：无需打开浏览器，直接支持音声播放、动画独立硬件解码播放、独立窗口漫画/CG 与 PDF 阅读。
-- **后台全局音频播放器**：
-  - 支持作品级「播单」队列与跨作品自动连播。
-  - 支持 `有音效 / 无音效` 与 `MP3 / WAV / FLAC` 一键无缝切换。
-  - 支持 **0%–300% Web Audio 音量增益**（内置软限幅防破音），解决部分 ASMR/双耳音声音量偏小的问题。
-- **台本同步与外部导入**：
-  - 自动匹配作品自带 `.lrc / .srt / .vtt / .txt` 台本，自动跳过失效 404 文件，并按作品持久化记住手动选定的台本目录与偏好。
-  - **合集台本章节分段编辑器**：右键 `.txt` 台本或在台本栏点击「分段」，支持鼠标框选标题、按同格式自动推导正则批量匹配、自定义正则、手动逐行标记及绑定音轨。
-  - **外部台本/字幕导入**：支持一次多选导入本地 `.txt / .lrc / .srt / .vtt`（自动兼容 UTF-8 / Shift-JIS），支持时间轴偏移与滚动速度微调。
-- **KTV 悬浮桌面字幕**：
-  - 单行 60fps 渐进扫色，右键支持切换颜色、透明度、字号、**关闭变色（纯色字幕）**与重置样式。
-  - 支持单击暂停/继续、双击跳回作品、以及**锁定后窗口级鼠标穿透**（仅保留上方解锁/关闭按钮可点击）。
-- **托盘常驻**：点击关闭按钮默认最小化到系统托盘，彻底退出时自动清理全部子窗口与悬浮字幕。
+**DLbox** は、Steam 風の操作感を目指した DLsite 向け Windows デスクトップクライアントです（Electron + React + TypeScript）。
 
-## 本地开发与构建
+### 主な機能
+- **ストア閲覧 & ライブラリ同期**：DLsite ストア、お気に入り、カートを直接操作でき、購入済み作品をカテゴリ別に整理できます。
+- **ダウンロード管理 & ロケール起動**：一時停止・再開、自動解凍、再ダウンロードに対応。Locale Emulator による日本語ロケール起動を内蔵しています。
+- **DLC・翻訳パッチ & 複数バージョン管理**：本体と DLC / Append / 翻訳パッチを自動紐付けし、ワンクリックで本体フォルダへ導入可能。複数バージョンの切り替えにも対応します。
+- **ローカルインポート**：ゲーム・音声・動画・コミックのローカル登録、カバー自動取得、ライブラリ作品とのあいまい一致に対応します。
+- **ネイティブメディア再生**：DLsite Play の音声・動画・コミック・PDF を内蔵プレイヤーで再生可能。最大 300% 音量ブースト、台本同期、KTV デスクトップ字幕に対応しています。
 
-环境要求：Node.js 20+（Windows x64）
+### ダウンロード
+**[Releases](https://github.com/295490812/DLbox/releases)** から最新版を取得できます：
+- インストーラー版：`DLbox-Setup-0.2.0.exe`
+- ポータブル版：`DLbox-Portable-0.2.0.zip`（展開して `DLbox.exe` を起動）
+
+---
+
+## English
+
+**DLbox** is a Steam-like Windows desktop client for DLsite built with Electron, React, and TypeScript.
+
+### Core Features
+- **Store & Library Sync**: Browse DLsite store, wishlist, and cart natively, and sync your owned library with category filters.
+- **Downloads & Locale Launch**: Pause/resume downloads, auto-extract archives, re-download from history, and launch Japanese games via built-in Locale Emulator.
+- **DLC / Patch & Multi-Version**: Automatically link DLCs, Appends, and translation patches to base games with one-click merge install, plus multi-version switching.
+- **Local Import**: Import local games, audio, videos, and comics with automatic cover detection and fuzzy matching against your library.
+- **Built-in Media Player**: Native DLsite Play viewer for audio, video, comics, and PDFs, featuring up to 300% audio boost, script sync, and KTV desktop overlay subtitles.
+
+### Download
+Grab the latest Windows build from **[Releases](https://github.com/295490812/DLbox/releases)**:
+- Installer: `DLbox-Setup-0.2.0.exe`
+- Portable: `DLbox-Portable-0.2.0.zip` (extract and run `DLbox.exe`)
+
+---
+
+## Development
 
 ```bash
-# 安装依赖
 npm install
-
-# 类型检查与编译
 npm run typecheck
 npm run build
-
-# 启动桌面端
 npm start
-
-# 打包 Windows 安装包与便携版压缩包（输出至 release/）
+# Build Windows installer & portable zip (output: release/)
 npm run dist
 ```
