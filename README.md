@@ -1,11 +1,57 @@
 # DLsite Client
 
-A Steam-like desktop client for DLsite built with Electron, React, TypeScript, and SQLite.
+一款基于 Electron + React + TypeScript + SQLite 开发的 DLsite Windows 桌面端客户端，提供类似 Steam 的作品库管理、游戏下载解压与转区启动、以及原生 DLsite Play 音声 / 动画 / 漫画 / PDF 播放与阅读体验。
 
-## Planned Core Features
+## 下载与使用
 
-- **Store Home**: Embedded DLsite store view with shared session and local proxy support.
-- **Library & Click-to-Play**: Full-category library sync (games, voice/ASMR, manga/CG), with games prioritized for download, extraction, and one-click launch.
-- **Locale Emulation**: Integrated Locale Emulator (`LEProc.exe`) launch toggle per game.
-- **Update Detection**: Compare installed build/update metadata against DLsite to detect and apply updates cleanly.
-- **Independent Save Vault**: Unified `Saves/<RJ>/` storage that syncs before launch and backs up after exit; uninstalling a game preserves saves by default and prompts whether to delete them.
+前往右侧 **Releases** 页面下载最新 Windows 构建产物：
+
+- **安装版**：`DLsite-Client-Setup-0.1.0.exe`（NSIS 安装包，支持自选安装目录、桌面与开始菜单快捷方式）
+- **免安装便携版**：`DLsite-Client-Portable-0.1.0.zip`（解压后直接运行 `DLsite Client.exe`）
+
+> 所有账号登录态、本地数据库、游戏库与加密凭据均保存在当前系统的 `%APPDATA%\dlsite-client\` 目录下，不会写入程序目录。记住密码功能使用 Windows DPAPI（Electron `safeStorage`）系统级加密。
+
+## 核心功能
+
+### 商店、收藏夹与个人主页
+- **原生商店浏览**：支持按分区筛选、富文本详情页、社团主页、真实关注社团、购物车与收藏夹同步，以及内置谷歌翻译。
+- **收藏夹高级筛选**：自动隐藏已购作品，支持关键词、特价对象、优惠券过滤、打折中筛选与多种排序。
+- **Ci-en 与主页联动**：支持 Ci-en 创作者页面内前进/后退，点击 DLsite 作品链接自动回到原生商店详情页；默认自动跟随 Windows 系统代理，也支持手动配置本地代理。
+
+### 作品库与游戏管理
+- **全分类已购同步**：自动区分游戏、音声、动画、漫画/CG 等类型，支持忽略前导括号的日语平假名 / 汉语拼音首字排序。
+- **游戏下载、解压与日区转区启动**：内置 `7zip-bin` 解压与 Locale Emulator 2.5.0.1（`LEProc.exe`）日区转区启动，游戏详情页展示最近更新记录与本地玩家截图。
+
+### 原生 DLsite Play 多媒体与音声播放器
+- **原生流媒体播放**：无需打开浏览器，直接支持音声播放、动画独立硬件解码播放、独立窗口漫画/CG 与 PDF 阅读。
+- **后台全局音频播放器**：
+  - 支持作品级「播单」队列与跨作品自动连播。
+  - 支持 `有音效 / 无音效` 与 `MP3 / WAV / FLAC` 一键无缝切换。
+  - 支持 **0%–300% Web Audio 音量增益**（内置软限幅防破音），解决部分 ASMR/双耳音声音量偏小的问题。
+- **台本同步与外部导入**：
+  - 自动匹配作品自带 `.lrc / .srt / .vtt / .txt` 台本，自动跳过失效 404 文件，并按作品持久化记住手动选定的台本目录与偏好。
+  - **合集台本章节分段编辑器**：右键 `.txt` 台本或在台本栏点击「分段」，支持鼠标框选标题、按同格式自动推导正则批量匹配、自定义正则、手动逐行标记及绑定音轨。
+  - **外部台本/字幕导入**：支持一次多选导入本地 `.txt / .lrc / .srt / .vtt`（自动兼容 UTF-8 / Shift-JIS），支持时间轴偏移与滚动速度微调。
+- **KTV 悬浮桌面字幕**：
+  - 单行 60fps 渐进扫色，右键支持切换颜色、透明度、字号、**关闭变色（纯色字幕）**与重置样式。
+  - 支持单击暂停/继续、双击跳回作品、以及**锁定后窗口级鼠标穿透**（仅保留上方解锁/关闭按钮可点击）。
+- **托盘常驻**：点击关闭按钮默认最小化到系统托盘，彻底退出时自动清理全部子窗口与悬浮字幕。
+
+## 本地开发与构建
+
+环境要求：Node.js 20+（Windows x64）
+
+```bash
+# 安装依赖
+npm install
+
+# 类型检查与编译
+npm run typecheck
+npm run build
+
+# 启动桌面端
+npm start
+
+# 打包 Windows 安装包与便携版压缩包（输出至 release/）
+npm run dist
+```

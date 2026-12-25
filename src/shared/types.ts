@@ -498,6 +498,7 @@ export interface SubtitlePrefs {
   bgColor: string;
   fontSize: number;
   locked: boolean;
+  disableSweep?: boolean;
 }
 
 export interface SubtitleOverlayState {
@@ -628,6 +629,7 @@ export interface DlsiteClientApi {
   focusSubtitleWork: () => void;
   moveSubtitleWindow: (dx: number, dy: number) => void;
   showSubtitleContextMenu: (prefs: SubtitlePrefs) => void;
+  setSubtitleIgnoreMouse: (ignore: boolean) => void;
   launchWork: (
     workId: string,
     options?: { forceLocaleEmulator?: boolean }

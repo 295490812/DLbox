@@ -1602,10 +1602,10 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   type="range"
                   className="mini-audio-slider"
                   min={0}
-                  max={1}
-                  step={0.02}
+                  max={3}
+                  step={0.05}
                   value={globalAudio.audioVolume}
-                  title={`音量 ${Math.round(globalAudio.audioVolume * 100)}%`}
+                  title={`音量 ${Math.round(globalAudio.audioVolume * 100)}%${globalAudio.audioVolume > 1 ? '（增益）' : ''}`}
                   onChange={(e) => {
                     const v = Number(e.target.value);
                     if (v > 0) lastVolumeRef.current = v;

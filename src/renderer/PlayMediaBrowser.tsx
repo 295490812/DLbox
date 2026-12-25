@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AudioLines,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -11,19 +12,37 @@ import {
   FileVideo,
   Folder,
   Maximize2,
+  Mic,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
+  Scissors,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   Subtitles,
+  Trash2,
+  Upload,
   Volume2,
   X
 } from 'lucide-react';
 import type { PlayTreeNode, WorkRecord } from '../shared/types';
 import { useGlobalAudio } from './AudioPlayerContext';
+import {
+  buildSectionsFromCustomMarkers,
+  decodeTextBuffer,
+  extractTrackNumber,
+  getExtLabel,
+  loadCustomScriptSections,
+  matchBestScriptSectionForTrack,
+  normalizeTrackMatchKey,
+  splitScriptIntoSections,
+  stripExt,
+  type ScriptSection
+} from './scriptSections';
+import { ScriptSectionEditorModal } from './ScriptSectionEditorModal';
 
 interface LyricLine {
   time: number;
@@ -68,6 +87,114 @@ function saveScriptSyncConfig(workId: string, scriptPath: string, cfg: ScriptSyn
   }
 }
 
+interface WorkScriptPreference {
+  preferredDir?: string;
+  preferredExt?: string;
+  pinnedCombinedPath?: string;
+  perTrackScript?: Record<string, string>;
+}
+
+function getWorkScriptPrefKey(workId: string): string {
+  return `dlsite_script_pref_v1:${workId}`;
+}
+
+function loadWorkScriptPreference(workId: string): WorkScriptPreference {
+  try {
+    const raw = localStorage.getItem(getWorkScriptPrefKey(workId));
+    if (raw) {
+      const parsed = JSON.parse(raw) as WorkScriptPreference;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          preferredDir: typeof parsed.preferredDir === 'string' ? parsed.preferredDir : undefined,
+          preferredExt: typeof parsed.preferredExt === 'string' ? parsed.preferredExt : undefined,
+          pinnedCombinedPath:
+            typeof parsed.pinnedCombinedPath === 'string' ? parsed.pinnedCombinedPath : undefined,
+          perTrackScript:
+            parsed.perTrackScript && typeof parsed.perTrackScript === 'object'
+              ? parsed.perTrackScript
+              : {}
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { perTrackScript: {} };
+}
+
+function saveWorkScriptPreference(workId: string, pref: WorkScriptPreference): void {
+  try {
+    localStorage.setItem(getWorkScriptPrefKey(workId), JSON.stringify(pref));
+  } catch {
+    // ignore
+  }
+}
+
+const IMPORTED_SCRIPT_PREFIX = '__imported__/';
+
+interface ImportedScriptRecord {
+  path: string;
+  name: string;
+  content: string;
+  importedAt: number;
+}
+
+function getImportedScriptsStorageKey(workId: string): string {
+  return `dlsite_imported_scripts_v1:${workId}`;
+}
+
+function loadImportedScripts(workId: string): ImportedScriptRecord[] {
+  try {
+    const raw = localStorage.getItem(getImportedScriptsStorageKey(workId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is ImportedScriptRecord =>
+        Boolean(item) &&
+        typeof item.path === 'string' &&
+        typeof item.name === 'string' &&
+        typeof item.content === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveImportedScripts(workId: string, list: ImportedScriptRecord[]): boolean {
+  try {
+    localStorage.setItem(getImportedScriptsStorageKey(workId), JSON.stringify(list));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getParentDirPath(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(0, idx) : '';
+}
+
+function isBrokenErrorScriptText(text: string): boolean {
+  const head = text.trim().slice(0, 600);
+  if (!head) return true;
+  if (
+    /^<\?xml[\s\S]*?<Error>[\s\S]*?<Code>(?:NoSuchKey|AccessDenied|NoSuchBucket|InvalidRequest)/i.test(
+      head
+    )
+  ) {
+    return true;
+  }
+  if (/^<Error>[\s\S]*?<Code>(?:NoSuchKey|AccessDenied)/i.test(head)) {
+    return true;
+  }
+  if (/^<!doctype html|^<html[\s>]/i.test(head) && /(404|not found|access denied|error)/i.test(head)) {
+    return true;
+  }
+  return false;
+}
+
 function formatDuration(sec?: number): string {
   if (!sec || !Number.isFinite(sec) || sec <= 0) return '';
   const total = Math.floor(sec);
@@ -85,40 +212,15 @@ function formatFileSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function getExtLabel(name: string): string {
-  const m = name.match(/\.([a-z0-9]{2,5})$/i);
-  return m ? m[1].toUpperCase() : '';
-}
-
-function stripExt(name: string): string {
-  return name.replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-}
-
 function inferSeMode(file: PlayTreeNode): SeMode {
   const target = `${file.path} ${file.name}`;
   if (
-    /(?:se\s*(?:なし|無し|無|无|off|cut|カット|ぬき|抜き)|(?:无|無|なし|無し)\s*se|no[\s_-]*se|without[\s_-]*se|(?:効果音|效果音|音效|bgm|環境音|环境音|背景音)\s*(?:なし|無し|無|无|off|cut|カット|ぬき|抜き)|(?:无|無|没有|不含|去)\s*(?:効果音|效果音|音效|bgm|環境音|环境音|背景音)|声のみ|音声のみ|ボイスのみ|纯人声|純人聲|纯语音|純語音|仅人声|僅人聲|voice[\s_-]*only)/i.test(
-      target
-    )
+    /(?:se\s*(?:なし|無し|無|无|off|cut|カット|ぬき|抜き)|(?:无|無|なし|無し)\s*se|no[\s_-]*se|without[\s_-]*se|(?:効果音|效果音|音效|bgm|環境音|环境音|背景音)\s*(?:なし|無し|無|无|off|cut|カット|ぬき|抜き)|(?:无|無|没有|不含|去)\s*(?:効果音|效果音|音效|bgm|環境音|环境音|背景音)|声のみ|音声のみ|ボイスのみ|纯人声|純人聲|纯语音|純語音|仅人声|僅人聲|voice[\s_-]*only)/i.test
+      (target)
   ) {
     return 'se_off';
   }
   return 'se_on';
-}
-
-function normalizeTrackMatchKey(name: string): string {
-  return stripExt(name)
-    .replace(
-      /[【\[（(]\s*(?:se\s*(?:あり|有り|有|なし|無し|無|无|on|off|cut|カット)|(?:有|无|無)\s*se|(?:効果音|效果音|音效|bgm|環境音|环境音)\s*(?:あり|有り|有|なし|無し|無|无)|(?:有|无|無|纯|純|仅|僅)\s*(?:効果音|效果音|音效|bgm|人声|人聲|语音|語音)|声のみ|音声のみ|no[\s_-]*se|with[\s_-]*se|voice[\s_-]*only)\s*[】\]）)]/gi,
-      ''
-    )
-    .replace(
-      /(?:^|[\s_-])(?:se\s*(?:あり|有り|有|なし|無し|無|无|on|off)|(?:有|无|無)\s*(?:se|音效|效果音|効果音|bgm)|no[\s_-]*se|声のみ|纯人声)(?:$|[\s_-])/gi,
-      ' '
-    )
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
 }
 
 function countLeafFiles(nodes: PlayTreeNode[]): number {
@@ -158,282 +260,12 @@ function inferAudioQualityKey(file: PlayTreeNode): string {
   return 'AUDIO';
 }
 
-function decodeTextBuffer(buf: ArrayBuffer): string {
-  let decoded = new TextDecoder('utf-8', { fatal: false }).decode(buf);
-  if (decoded.includes('\uFFFD')) {
-    try {
-      decoded = new TextDecoder('shift_jis').decode(buf);
-    } catch {
-      // keep utf-8
-    }
-  }
-  return decoded.replace(/^\uFEFF/, '');
-}
-
 function parseTimestampToSec(h: string | undefined, m: string, s: string, ms?: string): number {
   const hh = h ? Number(h) : 0;
   const mm = Number(m) || 0;
   const ss = Number(s) || 0;
   const frac = ms ? Number(`0.${ms}`) : 0;
   return hh * 3600 + mm * 60 + ss + frac;
-}
-
-interface ScriptSection {
-  id: string;
-  index: number;
-  trackNum: number | null;
-  title: string;
-  content: string;
-}
-
-function parseKanjiOrDigitNumber(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) {
-    const n = Number(trimmed);
-    return Number.isFinite(n) ? n : null;
-  }
-  const map: Record<string, number> = {
-    '〇': 0,
-    '零': 0,
-    '一': 1,
-    '二': 2,
-    '三': 3,
-    '四': 4,
-    '五': 5,
-    '六': 6,
-    '七': 7,
-    '八': 8,
-    '九': 9
-  };
-  if (trimmed === '十') return 10;
-  let total = 0;
-  let current = 0;
-  for (const ch of trimmed) {
-    if (ch === '十') {
-      total += (current || 1) * 10;
-      current = 0;
-    } else if (ch === '百') {
-      total += (current || 1) * 100;
-      current = 0;
-    } else if (ch in map) {
-      current = map[ch];
-    } else {
-      return null;
-    }
-  }
-  const res = total + current;
-  return res > 0 ? res : null;
-}
-
-function normalizeSectionMatchCore(text: string): string {
-  return normalizeTrackMatchKey(text)
-    .replace(
-      /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]+)?(?:(?:track|tr\.?|トラック|scene|chapter|part|episode|ep\.?|チャプター|シーン)\s*0*\d{1,3}|第\s*(?:0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕|トラック|回|編|编|部)|[【\[［]\s*(?:(?:track|tr\.?|トラック|第)?\s*0*\d{1,3}\s*(?:話|话|集|章)?)\s*[】\]］]|0*\d{1,3})(?:[\s.:：\-－—・、_]+|$)/i,
-      ''
-    )
-    .replace(/[\s　「」『』【】\[\]［］（）()\-－—_.:：・、,，。!?！？~～■◆●◇★☆▼▽◎○※#＃=＝*]+/g, '')
-    .trim()
-    .toLowerCase();
-}
-
-function hasExactTimestampsInText(normalized: string, fileName: string): boolean {
-  const ext = getExtLabel(fileName).toLowerCase();
-  if (ext === 'lrc' || ext === 'srt' || ext === 'vtt') return true;
-  if (/\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/.test(normalized)) return true;
-  if (/-->/.test(normalized)) return true;
-  let timedCount = 0;
-  for (const raw of normalized.split('\n')) {
-    const l = raw.trim();
-    if (/^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?\s+(.+)$/.test(l)) {
-      timedCount += 1;
-      if (timedCount >= 3) return true;
-    }
-  }
-  return false;
-}
-
-function detectSectionHeading(
-  line: string,
-  trackCores: Array<{ core: string; num: number | null }>
-): { trackNum: number | null; title: string } | null {
-  const trimmed = line.trim();
-  if (!trimmed || trimmed.length > 72) return null;
-  // Ignore pure divider lines like "======", "------", "******"
-  if (/^[=＝\-－—_~～*＊・.。·#＃■◆●◇★☆▼▽◎○\s]+$/.test(trimmed)) return null;
-
-  // 1) Explicit Track / Tr. / トラック / Scene / Chapter / Part / Episode
-  const mTrack = trimmed.match(
-    /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]*)?(?:track|tr\.?|トラック|scene|chapter|part|episode|ep\.?|チャプター|シーン)\s*0*(\d{1,3})(?:[\s.:：\-－—・、)\]】」』]|$)/i
-  );
-  if (mTrack) {
-    return { trackNum: Number(mTrack[1]), title: trimmed };
-  }
-
-  // 2) 第N話 / 第N集 / 第N章 / 第N幕 / 第一話
-  const mEpisode = trimmed.match(
-    /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]*)?第\s*(0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕|トラック|回|編|编|部)(?:[\s.:：\-－—・、)\]】」』]|$)/
-  );
-  if (mEpisode) {
-    return { trackNum: parseKanjiOrDigitNumber(mEpisode[1]), title: trimmed };
-  }
-
-  // 3) 【01】 / [01] / 【Track 01】 / 【第1話】
-  const mBracket = trimmed.match(
-    /^(?:【|\[|［)\s*(?:(?:track|tr\.?|トラック)\s*0*(\d{1,3})|第\s*(0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕)?|0*(\d{1,3}))\s*(?:】|\]|］)/i
-  );
-  if (mBracket) {
-    const rawNum = mBracket[1] || mBracket[2] || mBracket[3] || '';
-    return { trackNum: parseKanjiOrDigitNumber(rawNum), title: trimmed };
-  }
-
-  // 4) ■ 01 / ◆ 01 / ● 01 / ★ 01 or ■ プロローグ / おまけ / 特典 / Bonus
-  const mBulletNum = trimmed.match(/^[■◆●◇★☆▼▽◎○]\s*0*(\d{1,3})(?:[\s.:：\-－—・、]|$)/);
-  if (mBulletNum) {
-    return { trackNum: Number(mBulletNum[1]), title: trimmed };
-  }
-  const mBulletSpecial = trimmed.match(
-    /^[■◆●◇★☆▼▽◎○【\[［]\s*(?:プロローグ|エピローグ|おまけ|特典|ボーナストラック|bonus(?:\s*track)?|prologue|epilogue|intro|outro)/i
-  );
-  if (mBulletSpecial) {
-    return { trackNum: null, title: trimmed };
-  }
-
-  // 5) Short title line closely matching one of the current audio tracks
-  if (trimmed.length <= 64 && !/^[「『“"]/.test(trimmed)) {
-    const lineCore = normalizeSectionMatchCore(trimmed);
-    if (lineCore.length >= 2) {
-      const endsWithSentencePunct = /[。！？!?…]$/.test(trimmed);
-      for (const tc of trackCores) {
-        if (tc.core.length < 2) continue;
-        if (lineCore === tc.core) {
-          return { trackNum: extractTrackNumber(trimmed) ?? tc.num, title: trimmed };
-        }
-        if (!endsWithSentencePunct) {
-          const shorter = Math.min(lineCore.length, tc.core.length);
-          const longer = Math.max(lineCore.length, tc.core.length);
-          if (
-            shorter >= 3 &&
-            shorter / longer >= 0.72 &&
-            (lineCore.includes(tc.core) || tc.core.includes(lineCore))
-          ) {
-            return { trackNum: extractTrackNumber(trimmed) ?? tc.num, title: trimmed };
-          }
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-function splitScriptIntoSections(
-  rawText: string,
-  fileName: string,
-  playlist: PlayTreeNode[]
-): ScriptSection[] {
-  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  if (!normalized.trim() || hasExactTimestampsInText(normalized, fileName)) {
-    return [];
-  }
-
-  const trackCores = playlist.map((t) => ({
-    core: normalizeSectionMatchCore(t.name),
-    num: extractTrackNumber(t.name)
-  }));
-
-  const rawSections: Array<{ trackNum: number | null; title: string; bodyLines: string[] }> = [];
-  let current: { trackNum: number | null; title: string; bodyLines: string[] } | null = null;
-
-  for (const rawLine of normalized.split('\n')) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-
-    const heading = detectSectionHeading(trimmed, trackCores);
-    if (heading) {
-      if (current && current.bodyLines.length === 0) {
-        // Merge consecutive heading/subtitle lines into the pending section instead of creating empty sections
-        if (current.trackNum === null && heading.trackNum !== null) {
-          current.trackNum = heading.trackNum;
-        }
-        if (current.title.length < 48) {
-          current.title = `${current.title} ${heading.title}`.trim();
-        }
-      } else {
-        if (current && current.bodyLines.length > 0) {
-          rawSections.push(current);
-        }
-        current = {
-          trackNum: heading.trackNum,
-          title: heading.title,
-          bodyLines: []
-        };
-      }
-      continue;
-    }
-
-    if (current) {
-      current.bodyLines.push(trimmed);
-    }
-  }
-
-  if (current && current.bodyLines.length > 0) {
-    rawSections.push(current);
-  }
-
-  const valid = rawSections.filter((s) => s.bodyLines.length > 0);
-  if (valid.length < 2) return [];
-
-  return valid.map((s, idx) => ({
-    id: `sec-${idx}`,
-    index: idx,
-    trackNum: s.trackNum,
-    title: s.title.replace(/^[■◆●◇★☆▼▽◎○※#＃=＝\-－—\s]+/, '').trim() || s.title,
-    content: s.bodyLines.join('\n')
-  }));
-}
-
-function matchBestScriptSectionForTrack(
-  track: PlayTreeNode | null,
-  playlist: PlayTreeNode[],
-  sections: ScriptSection[]
-): ScriptSection | null {
-  if (sections.length === 0) return null;
-  if (!track) return sections[0];
-
-  const trackNum = extractTrackNumber(track.name);
-  const trackCore = normalizeSectionMatchCore(track.name);
-  const trackIdx = playlist.findIndex((t) => t.path === track.path);
-
-  let best: ScriptSection = sections[0];
-  let bestScore = -1;
-
-  for (const sec of sections) {
-    let score = 0;
-    const secCore = normalizeSectionMatchCore(sec.title);
-
-    if (trackCore.length >= 2 && secCore.length >= 2) {
-      if (secCore === trackCore) {
-        score += 120;
-      } else if (secCore.includes(trackCore) || trackCore.includes(secCore)) {
-        score += 75;
-      }
-    }
-
-    if (trackNum !== null && sec.trackNum !== null && trackNum === sec.trackNum) {
-      score += 100;
-    }
-
-    if (trackIdx >= 0 && trackIdx === sec.index) {
-      score += 25;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = sec;
-    }
-  }
-
-  return best;
 }
 
 function parseScriptToLines(
@@ -531,16 +363,6 @@ function parseScriptToLines(
   return { lines: estLines, hasExactTimestamps: false };
 }
 
-function extractTrackNumber(name: string): number | null {
-  const base = normalizeTrackMatchKey(name);
-  const m =
-    base.match(/(?:^|[\s_\-[【（(])(?:tr|track|第)?\s*0*(\d{1,3})(?:[\s._\-】）)話话]|$)/i) ||
-    base.match(/^0*(\d{1,3})/);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) ? n : null;
-}
-
 function isIgnoredReadmeFile(file: PlayTreeNode): boolean {
   const lower = file.name.toLowerCase();
   return /(readme|お読み|はじめにお読み|注意|license|credit|クレジット|利用規約)/i.test(lower);
@@ -553,15 +375,26 @@ function isLikelyScriptFile(file: PlayTreeNode): boolean {
   return !isIgnoredReadmeFile(file);
 }
 
-function matchBestScriptForTrack(track: PlayTreeNode | null, scripts: PlayTreeNode[]): PlayTreeNode | null {
+function matchBestScriptForTrack(
+  track: PlayTreeNode | null,
+  scripts: PlayTreeNode[],
+  pref?: WorkScriptPreference,
+  brokenPaths?: Set<string>
+): PlayTreeNode | null {
   if (!track || scripts.length === 0) return null;
+  const candidates =
+    brokenPaths && brokenPaths.size > 0
+      ? scripts.filter((s) => !brokenPaths.has(s.path))
+      : scripts;
+  if (candidates.length === 0) return null;
+
   const trackBase = normalizeTrackMatchKey(track.name);
   const trackNum = extractTrackNumber(track.name);
 
   let best: PlayTreeNode | null = null;
   let bestScore = -1;
 
-  for (const s of scripts) {
+  for (const s of candidates) {
     const ext = getExtLabel(s.name).toLowerCase();
     const isSub = ext === 'lrc' || ext === 'srt' || ext === 'vtt';
     const sBase = normalizeTrackMatchKey(s.name);
@@ -581,6 +414,14 @@ function matchBestScriptForTrack(track: PlayTreeNode | null, scripts: PlayTreeNo
 
     if (/(台本|シナリオ|脚本|セリフ|台词|script|lyric|字幕)/i.test(sPathLower)) {
       score += 25;
+    }
+
+    // Strongly respect user's manually chosen script folder & format for this work
+    if (pref?.preferredDir !== undefined && getParentDirPath(s.path) === pref.preferredDir) {
+      score += 180;
+    }
+    if (pref?.preferredExt && ext === pref.preferredExt) {
+      score += 60;
     }
 
     if (score > bestScore) {
@@ -629,6 +470,14 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
   // Synced Script / Lyric & Fine-tuning state
   const [rightViewMode, setRightViewMode] = useState<'auto' | 'cover' | 'script'>('auto');
   const [manualScriptPath, setManualScriptPath] = useState<string>('');
+  const [workScriptPref, setWorkScriptPref] = useState<WorkScriptPreference>(() =>
+    loadWorkScriptPreference(work.workId)
+  );
+  const [importedScripts, setImportedScripts] = useState<ImportedScriptRecord[]>(() =>
+    loadImportedScripts(work.workId)
+  );
+  const scriptImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [brokenScriptPaths, setBrokenScriptPaths] = useState<string[]>([]);
   const [manualSectionId, setManualSectionId] = useState<string>('');
   const [scriptRawText, setScriptRawText] = useState<string>('');
   const [scriptLoading, setScriptLoading] = useState(false);
@@ -655,6 +504,31 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
   const [textLoading, setTextLoading] = useState(false);
   const [textFontSize, setTextFontSize] = useState(15);
 
+  // Custom Script Section Editor & Right-click Context Menu
+  const [sectionConfigVersion, setSectionConfigVersion] = useState(0);
+  const [sectionEditorFile, setSectionEditorFile] = useState<PlayTreeNode | null>(null);
+  const [fileContextMenu, setFileContextMenu] = useState<{
+    x: number;
+    y: number;
+    file: PlayTreeNode;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!fileContextMenu) return;
+    const dismiss = () => setFileContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFileContextMenu(null);
+    };
+    window.addEventListener('click', dismiss);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', dismiss);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [fileContextMenu]);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -668,6 +542,9 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     setLeftTab('tracks');
     setRightViewMode('auto');
     setManualScriptPath('');
+    setWorkScriptPref(loadWorkScriptPreference(work.workId));
+    setImportedScripts(loadImportedScripts(work.workId));
+    setBrokenScriptPaths([]);
     setManualSectionId('');
     setScriptRawText('');
     setTweakOpen(false);
@@ -752,10 +629,27 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
   const allVideos = useMemo(() => collectFilesByKind(tree, 'video'), [tree]);
   const allImages = useMemo(() => collectFilesByKind(tree, 'image'), [tree]);
   const allPdfs = useMemo(() => collectFilesByKind(tree, 'pdf'), [tree]);
-  const scriptFiles = useMemo(
-    () => collectFilesByKind(tree, 'text').filter(isLikelyScriptFile),
-    [tree]
-  );
+  const importedScriptMap = useMemo(() => {
+    const map = new Map<string, ImportedScriptRecord>();
+    for (const rec of importedScripts) {
+      map.set(rec.path, rec);
+    }
+    return map;
+  }, [importedScripts]);
+
+  const scriptFiles = useMemo(() => {
+    const importedNodes: PlayTreeNode[] = importedScripts
+      .slice()
+      .sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }))
+      .map((rec) => ({
+        name: rec.name,
+        path: rec.path,
+        type: 'file',
+        mediaKind: 'text'
+      }));
+    const remoteScripts = collectFilesByKind(tree, 'text').filter(isLikelyScriptFile);
+    return [...importedNodes, ...remoteScripts];
+  }, [tree, importedScripts]);
 
   // Initialize default audio quality & preview track once tree loads
   useEffect(() => {
@@ -788,15 +682,64 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     }
   }, [isThisWorkPlaying, work.workId, activePlaylist, globalAudio]);
 
+  const brokenScriptSet = useMemo(() => new Set(brokenScriptPaths), [brokenScriptPaths]);
+
+  const handleSelectManualScript = (targetPath: string) => {
+    setManualScriptPath(targetPath);
+    const chosen = scriptFiles.find((f) => f.path === targetPath);
+    if (!chosen) return;
+
+    const dir = getParentDirPath(chosen.path);
+    const ext = getExtLabel(chosen.name).toLowerCase();
+    const sameDirCount = scriptFiles.filter(
+      (f) => getParentDirPath(f.path) === dir && !brokenScriptSet.has(f.path)
+    ).length;
+    const savedCustom = loadCustomScriptSections(work.workId, chosen.path);
+    const isCombinedCandidate =
+      Boolean(savedCustom?.enabled && savedCustom.markers.length > 0) ||
+      (activePlaylist.length >= 2 && sameDirCount === 1) ||
+      (activePlaylist.length >= 2 && extractTrackNumber(chosen.name) === null && sameDirCount <= 1);
+
+    setWorkScriptPref((prev) => {
+      const nextPerTrack = { ...(prev.perTrackScript || {}) };
+      if (activeAudio) {
+        const trackKey = normalizeTrackMatchKey(activeAudio.name);
+        if (trackKey) {
+          nextPerTrack[trackKey] = chosen.path;
+        }
+      }
+      const next: WorkScriptPreference = {
+        preferredDir: dir,
+        preferredExt: ext,
+        pinnedCombinedPath: isCombinedCandidate ? chosen.path : undefined,
+        perTrackScript: nextPerTrack
+      };
+      saveWorkScriptPreference(work.workId, next);
+      return next;
+    });
+  };
+
   // Determine the active script file for the current track
   const activeScriptFile = useMemo(() => {
     if (scriptFiles.length === 0) return null;
-    if (manualScriptPath) {
+    if (manualScriptPath && !brokenScriptSet.has(manualScriptPath)) {
       const found = scriptFiles.find((f) => f.path === manualScriptPath);
       if (found) return found;
     }
-    return matchBestScriptForTrack(activeAudio, scriptFiles);
-  }, [scriptFiles, manualScriptPath, activeAudio]);
+    if (activeAudio) {
+      const trackKey = normalizeTrackMatchKey(activeAudio.name);
+      const explicitPath = trackKey ? workScriptPref.perTrackScript?.[trackKey] : undefined;
+      if (explicitPath && !brokenScriptSet.has(explicitPath)) {
+        const found = scriptFiles.find((f) => f.path === explicitPath);
+        if (found) return found;
+      }
+    }
+    if (workScriptPref.pinnedCombinedPath && !brokenScriptSet.has(workScriptPref.pinnedCombinedPath)) {
+      const found = scriptFiles.find((f) => f.path === workScriptPref.pinnedCombinedPath);
+      if (found) return found;
+    }
+    return matchBestScriptForTrack(activeAudio, scriptFiles, workScriptPref, brokenScriptSet);
+  }, [scriptFiles, manualScriptPath, activeAudio, workScriptPref, brokenScriptSet]);
 
   // Load saved script fine-tuning config when active script changes
   useEffect(() => {
@@ -810,22 +753,132 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     setSyncRateScale(cfg.rateScale);
   }, [work.workId, activeScriptFile?.path]);
 
-  // Fetch active script file content when it changes
+  const handleImportScriptFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const added: ImportedScriptRecord[] = [];
+    for (const file of Array.from(fileList)) {
+      const ext = getExtLabel(file.name).toLowerCase();
+      if (!['txt', 'lrc', 'srt', 'vtt'].includes(ext)) continue;
+      try {
+        const buf = await file.arrayBuffer();
+        const content = decodeTextBuffer(buf);
+        if (!content.trim()) continue;
+        added.push({
+          path: `${IMPORTED_SCRIPT_PREFIX}${file.name}`,
+          name: file.name,
+          content,
+          importedAt: Date.now()
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    if (added.length === 0) return;
+
+    const mergedMap = new Map<string, ImportedScriptRecord>();
+    for (const old of importedScripts) {
+      mergedMap.set(old.path, old);
+    }
+    for (const rec of added) {
+      mergedMap.set(rec.path, rec);
+    }
+    const nextList = Array.from(mergedMap.values());
+    saveImportedScripts(work.workId, nextList);
+    setImportedScripts(nextList);
+
+    const addedNodes: PlayTreeNode[] = added.map((rec) => ({
+      name: rec.name,
+      path: rec.path,
+      type: 'file',
+      mediaKind: 'text'
+    }));
+    const matched = matchBestScriptForTrack(activeAudio, addedNodes) || addedNodes[0];
+    const firstExt = getExtLabel(matched.name).toLowerCase();
+    const isSingleCombined =
+      nextList.length === 1 &&
+      activePlaylist.length >= 2 &&
+      firstExt === 'txt' &&
+      extractTrackNumber(matched.name) === null;
+
+    setManualScriptPath(matched.path);
+    setRightViewMode('script');
+    setWorkScriptPref((prev) => {
+      const nextPerTrack = { ...(prev.perTrackScript || {}) };
+      if (activeAudio && !isSingleCombined) {
+        const tk = normalizeTrackMatchKey(activeAudio.name);
+        if (tk) nextPerTrack[tk] = matched.path;
+      }
+      const nextPref: WorkScriptPreference = {
+        preferredDir: '__imported__',
+        preferredExt: firstExt,
+        pinnedCombinedPath: isSingleCombined ? matched.path : undefined,
+        perTrackScript: nextPerTrack
+      };
+      saveWorkScriptPreference(work.workId, nextPref);
+      return nextPref;
+    });
+  };
+
+  const handleRemoveImportedScript = (targetPath: string) => {
+    const nextList = importedScripts.filter((rec) => rec.path !== targetPath);
+    saveImportedScripts(work.workId, nextList);
+    setImportedScripts(nextList);
+    if (manualScriptPath === targetPath) {
+      setManualScriptPath('');
+    }
+    setWorkScriptPref((prev) => {
+      const nextPerTrack = { ...(prev.perTrackScript || {}) };
+      for (const [k, v] of Object.entries(nextPerTrack)) {
+        if (v === targetPath) delete nextPerTrack[k];
+      }
+      const nextPref: WorkScriptPreference = {
+        ...prev,
+        pinnedCombinedPath: prev.pinnedCombinedPath === targetPath ? undefined : prev.pinnedCombinedPath,
+        perTrackScript: nextPerTrack
+      };
+      saveWorkScriptPreference(work.workId, nextPref);
+      return nextPref;
+    });
+  };
+
+  // Fetch active script file content when it changes (auto-skip 404 / S3 NoSuchKey XML files)
   useEffect(() => {
-    if (!activeScriptFile?.mediaUrl) {
+    if (!activeScriptFile) {
       setScriptRawText('');
       setScriptLoading(false);
       return;
     }
+    const localRec = importedScriptMap.get(activeScriptFile.path);
+    if (localRec) {
+      setScriptRawText(localRec.content);
+      setScriptLoading(false);
+      return;
+    }
+    if (!activeScriptFile.mediaUrl) {
+      setScriptRawText('');
+      setScriptLoading(false);
+      return;
+    }
+    const targetPath = activeScriptFile.path;
     let cancelled = false;
     setScriptLoading(true);
     fetch(activeScriptFile.mediaUrl)
-      .then((res) => res.arrayBuffer())
-      .then((buf) => {
-        if (!cancelled) setScriptRawText(decodeTextBuffer(buf));
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const buf = await res.arrayBuffer();
+        const decoded = decodeTextBuffer(buf);
+        if (isBrokenErrorScriptText(decoded)) {
+          throw new Error('Invalid/404 script payload');
+        }
+        if (!cancelled) setScriptRawText(decoded);
       })
       .catch(() => {
-        if (!cancelled) setScriptRawText('');
+        if (!cancelled) {
+          setScriptRawText('');
+          setBrokenScriptPaths((prev) => (prev.includes(targetPath) ? prev : [...prev, targetPath]));
+        }
       })
       .finally(() => {
         if (!cancelled) setScriptLoading(false);
@@ -833,7 +886,7 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     return () => {
       cancelled = true;
     };
-  }, [activeScriptFile?.mediaUrl]);
+  }, [activeScriptFile?.mediaUrl, activeScriptFile?.path, importedScriptMap]);
 
   // Reset manual section override when script file changes
   useEffect(() => {
@@ -845,19 +898,32 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     setManualSectionId((prev) => (prev === '__full__' ? prev : ''));
   }, [activeAudio?.path]);
 
+  const customSectionConfig = useMemo(() => {
+    if (!activeScriptFile) return null;
+    return loadCustomScriptSections(work.workId, activeScriptFile.path);
+  }, [work.workId, activeScriptFile?.path, sectionConfigVersion]);
+
+  const hasCustomSections = Boolean(
+    customSectionConfig && customSectionConfig.enabled && customSectionConfig.markers.length > 0
+  );
+
   const scriptSections = useMemo(() => {
     if (!activeScriptFile || !scriptRawText) return [] as ScriptSection[];
+    if (customSectionConfig && customSectionConfig.enabled && customSectionConfig.markers.length > 0) {
+      return buildSectionsFromCustomMarkers(scriptRawText, customSectionConfig.markers);
+    }
     return splitScriptIntoSections(scriptRawText, activeScriptFile.name, activePlaylist);
-  }, [activeScriptFile, scriptRawText, activePlaylist]);
+  }, [activeScriptFile, scriptRawText, activePlaylist, customSectionConfig]);
 
   const activeScriptSection = useMemo(() => {
-    if (scriptSections.length < 2 || manualSectionId === '__full__') return null;
+    const minSections = hasCustomSections ? 1 : 2;
+    if (scriptSections.length < minSections || manualSectionId === '__full__') return null;
     if (manualSectionId) {
       const found = scriptSections.find((s) => s.id === manualSectionId);
       if (found) return found;
     }
     return matchBestScriptSectionForTrack(activeAudio, activePlaylist, scriptSections);
-  }, [scriptSections, manualSectionId, activeAudio, activePlaylist]);
+  }, [scriptSections, hasCustomSections, manualSectionId, activeAudio, activePlaylist]);
 
   const parsedScript = useMemo(() => {
     if (!activeScriptFile || !scriptRawText) {
@@ -1065,6 +1131,10 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
   };
 
   const handleOpenDesktopSubtitle = () => {
+    if (globalAudio.isSubtitleOpen) {
+      globalAudio.toggleDesktopSubtitle();
+      return;
+    }
     if (!isThisWorkPlaying && activeAudio) {
       globalAudio.playWorkTrack(work, activeAudio, activePlaylist, 0, true);
     }
@@ -1291,38 +1361,155 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
 
           {/* Right: Square Stage (Synced Script / Lyrics if present, otherwise Square Cover) */}
           <div className="pm-studio-stage">
-            {scriptFiles.length > 0 && (
+            <input
+              ref={scriptImportInputRef}
+              type="file"
+              multiple
+              accept=".txt,.lrc,.srt,.vtt"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                void handleImportScriptFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            {!showScriptPanel && (
               <div className="pm-stage-top-tools">
-                {showScriptPanel && scriptFiles.length > 1 && (
-                  <select
-                    className="pm-script-select"
-                    value={activeScriptFile?.path || ''}
-                    onChange={(e) => setManualScriptPath(e.target.value)}
-                    title="切换台本文件"
-                  >
-                    {scriptFiles.map((sf) => (
-                      <option key={sf.path} value={sf.path}>
-                        {sf.name}
-                      </option>
-                    ))}
-                  </select>
+                <button
+                  type="button"
+                  className="pm-tweak-toggle-btn"
+                  onClick={() => scriptImportInputRef.current?.click()}
+                  title="从本地导入外部台本或字幕（支持 .txt / .lrc / .srt / .vtt，可一次多选）"
+                >
+                  <Upload size={12} /> 导入台本
+                </button>
+                {scriptFiles.length > 0 && (
+                  <div className="pm-mode-toggle">
+                    <button
+                      type="button"
+                      className={`pm-mode-pill ${showScriptPanel ? 'active' : ''}`}
+                      onClick={() => setRightViewMode('script')}
+                    >
+                      <FileText size={12} /> 台本
+                    </button>
+                    <button
+                      type="button"
+                      className={`pm-mode-pill ${!showScriptPanel ? 'active' : ''}`}
+                      onClick={() => setRightViewMode('cover')}
+                    >
+                      <Disc3 size={12} /> 封面
+                    </button>
+                  </div>
                 )}
-                {showScriptPanel && scriptSections.length >= 2 && (
-                  <select
-                    className="pm-script-select pm-section-select"
-                    value={activeScriptSection ? activeScriptSection.id : '__full__'}
-                    onChange={(e) => setManualSectionId(e.target.value)}
-                    title="切换合集台本分集或查看全文"
+              </div>
+            )}
+
+            {showScriptPanel ? (
+              <div className="pm-lyric-panel">
+                <div className="pm-lyric-header-mini">
+                  <div className="pm-lyric-header-left">
+                    {work.coverUrl ? (
+                      <img
+                        className="pm-lyric-mini-cover"
+                        src={work.coverUrl}
+                        alt=""
+                        title={stripExt(activeAudio.name)}
+                      />
+                    ) : null}
+                    <div className="pm-lyric-mini-meta">
+                      <div className="pm-lyric-mini-title" title={activeAudio.name}>
+                        {stripExt(activeAudio.name)}
+                      </div>
+                      <div className="pm-lyric-mini-sub">
+                        {activeScriptFile?.name}
+                        {activeScriptSection ? ` · ${activeScriptSection.title}` : ''}
+                        {syncOffsetSec !== 0 || syncRateScale !== 1
+                          ? ` · 偏移 ${syncOffsetSec >= 0 ? '+' : ''}${syncOffsetSec.toFixed(1)}s / 速度 ${Math.round(syncRateScale * 100)}%`
+                          : parsedScript.hasExactTimestamps
+                            ? ' · 精确时间轴'
+                            : ' · 按进度自动滚动（拖动可定位）'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="pm-mode-toggle">
+                    <button
+                      type="button"
+                      className={`pm-mode-pill ${showScriptPanel ? 'active' : ''}`}
+                      onClick={() => setRightViewMode('script')}
+                    >
+                      <FileText size={12} /> 台本
+                    </button>
+                    <button
+                      type="button"
+                      className={`pm-mode-pill ${!showScriptPanel ? 'active' : ''}`}
+                      onClick={() => setRightViewMode('cover')}
+                    >
+                      <Disc3 size={12} /> 封面
+                    </button>
+                  </div>
+                </div>
+
+                {/* Row 2: Script file / section / editor / fine-tuning controls */}
+                <div className="pm-script-tools-row">
+                  {scriptFiles.length > 1 && (
+                    <select
+                      className="pm-script-select"
+                      value={activeScriptFile?.path || ''}
+                      onChange={(e) => handleSelectManualScript(e.target.value)}
+                      title="切换台本文件"
+                    >
+                      {scriptFiles
+                        .filter((sf) => !brokenScriptSet.has(sf.path))
+                        .map((sf) => (
+                          <option key={sf.path} value={sf.path}>
+                            {sf.path.startsWith(IMPORTED_SCRIPT_PREFIX) ? `[外部] ${sf.name}` : sf.name}
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                  {(hasCustomSections ? scriptSections.length >= 1 : scriptSections.length >= 2) && (
+                    <select
+                      className="pm-script-select pm-section-select"
+                      value={activeScriptSection ? activeScriptSection.id : '__full__'}
+                      onChange={(e) => setManualSectionId(e.target.value)}
+                      title="切换合集台本分集或查看全文"
+                    >
+                      <option value="__full__">全文</option>
+                      {scriptSections.map((sec) => (
+                        <option key={sec.id} value={sec.id}>
+                          {sec.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    className="pm-tweak-toggle-btn"
+                    onClick={() => scriptImportInputRef.current?.click()}
+                    title="从本地导入外部台本或字幕（支持 .txt / .lrc / .srt / .vtt，可一次多选）"
                   >
-                    <option value="__full__">全文</option>
-                    {scriptSections.map((sec) => (
-                      <option key={sec.id} value={sec.id}>
-                        {sec.title}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {showScriptPanel && (
+                    <Upload size={12} /> 导入
+                  </button>
+                  {activeScriptFile?.path.startsWith(IMPORTED_SCRIPT_PREFIX) && (
+                    <button
+                      type="button"
+                      className="pm-tweak-toggle-btn"
+                      onClick={() => handleRemoveImportedScript(activeScriptFile.path)}
+                      title="移除当前外部导入的台本"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                  {activeScriptFile &&
+                    getExtLabel(activeScriptFile.name).toLowerCase() === 'txt' && (
+                      <button
+                        type="button"
+                        className={`pm-tweak-toggle-btn ${hasCustomSections ? 'active' : ''}`}
+                        onClick={() => setSectionEditorFile(activeScriptFile)}
+                        title="编辑合集台本章节分段（支持正则识别、框选标题与音轨绑定）"
+                      >
+                        <Scissors size={12} /> 分段
+                      </button>
+                    )}
                   <button
                     type="button"
                     className={`pm-tweak-toggle-btn ${tweakOpen ? 'active' : ''}`}
@@ -1331,46 +1518,6 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
                   >
                     <SlidersHorizontal size={12} /> 微调
                   </button>
-                )}
-                <div className="pm-mode-toggle">
-                  <button
-                    type="button"
-                    className={`pm-mode-pill ${showScriptPanel ? 'active' : ''}`}
-                    onClick={() => setRightViewMode('script')}
-                  >
-                    <FileText size={12} /> 台本
-                  </button>
-                  <button
-                    type="button"
-                    className={`pm-mode-pill ${!showScriptPanel ? 'active' : ''}`}
-                    onClick={() => setRightViewMode('cover')}
-                  >
-                    <Disc3 size={12} /> 封面
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {showScriptPanel ? (
-              <div className="pm-lyric-panel">
-                <div className="pm-lyric-header-mini">
-                  {work.coverUrl ? (
-                    <img className="pm-lyric-mini-cover" src={work.coverUrl} alt="" />
-                  ) : null}
-                  <div className="pm-lyric-mini-meta">
-                    <div className="pm-lyric-mini-title" title={activeAudio.name}>
-                      {stripExt(activeAudio.name)}
-                    </div>
-                    <div className="pm-lyric-mini-sub">
-                      {activeScriptFile?.name}
-                      {activeScriptSection ? ` · ${activeScriptSection.title}` : ''}
-                      {syncOffsetSec !== 0 || syncRateScale !== 1
-                        ? ` · 偏移 ${syncOffsetSec >= 0 ? '+' : ''}${syncOffsetSec.toFixed(1)}s / 速度 ${Math.round(syncRateScale * 100)}%`
-                        : parsedScript.hasExactTimestamps
-                          ? ' · 精确时间轴'
-                          : ' · 按进度自动滚动（拖动可定位）'}
-                    </div>
-                  </div>
                 </div>
 
                 {/* Script Sync Fine-Tuning Bar */}
@@ -1637,44 +1784,81 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
                     <input
                       type="range"
                       min={0}
-                      max={1}
+                      max={3}
                       step={0.05}
                       value={audioVolume}
+                      title={`音量 ${Math.round(audioVolume * 100)}%${audioVolume > 1 ? '（增益开启，带防破音限幅）' : ''}`}
                       onChange={(e) => globalAudio.setVolume(Number(e.target.value))}
                     />
+                    <span
+                      className={`pm-volume-pct ${audioVolume > 1 ? 'boosted' : ''}`}
+                      title={audioVolume > 1 ? '已开启音量增益（双击恢复 100%）' : '双击恢复 100%'}
+                      onDoubleClick={() => globalAudio.setVolume(1)}
+                    >
+                      {Math.round(audioVolume * 100)}%
+                    </span>
                   </div>
                   <button
                     type="button"
-                    className="pm-ktv-btn"
-                    title="呼出 KTV 悬浮桌面字幕窗"
+                    className={`pm-ktv-btn ${globalAudio.isSubtitleOpen ? 'active' : ''}`}
+                    title={
+                      globalAudio.isSubtitleOpen
+                        ? '关闭 KTV 悬浮桌面字幕窗'
+                        : '呼出 KTV 悬浮桌面字幕窗'
+                    }
                     onClick={handleOpenDesktopSubtitle}
                   >
-                    <Subtitles size={14} />
-                    <span>桌面字幕</span>
+                    <span className="pm-ktv-full">
+                      <Subtitles size={14} />
+                      <span>桌面字幕</span>
+                    </span>
+                    <span className="pm-ktv-compact">字</span>
                   </button>
                 </div>
 
                 <div className="pm-studio-footer-right">
                   {audioGroups.workHasBothSe && (
-                    <div className="pm-quality-switcher" title="切换有无音效 / SE 版本">
+                    <>
+                      <div
+                        className="pm-quality-switcher pm-se-switcher-full"
+                        title="切换有无音效 / SE 版本"
+                      >
+                        <button
+                          type="button"
+                          className={`pm-quality-pill ${selectedSeMode === 'se_on' ? 'active' : ''}`}
+                          onClick={() => handleSwitchSeMode('se_on')}
+                        >
+                          有音效
+                        </button>
+                        <button
+                          type="button"
+                          className={`pm-quality-pill ${selectedSeMode === 'se_off' ? 'active' : ''}`}
+                          onClick={() => handleSwitchSeMode('se_off')}
+                        >
+                          无音效
+                        </button>
+                      </div>
                       <button
                         type="button"
-                        className={`pm-quality-pill ${selectedSeMode === 'se_on' ? 'active' : ''}`}
-                        onClick={() => handleSwitchSeMode('se_on')}
+                        className={`pm-compact-icon-toggle pm-se-toggle-compact ${selectedSeMode === 'se_on' ? 'active' : ''}`}
+                        title={
+                          selectedSeMode === 'se_on'
+                            ? '当前：有音效（点击切换无音效）'
+                            : '当前：无音效（点击切换有音效）'
+                        }
+                        onClick={() =>
+                          handleSwitchSeMode(selectedSeMode === 'se_on' ? 'se_off' : 'se_on')
+                        }
                       >
-                        有音效
+                        {selectedSeMode === 'se_on' ? <Sparkles size={13} /> : <Mic size={13} />}
                       </button>
-                      <button
-                        type="button"
-                        className={`pm-quality-pill ${selectedSeMode === 'se_off' ? 'active' : ''}`}
-                        onClick={() => handleSwitchSeMode('se_off')}
-                      >
-                        无音效
-                      </button>
-                    </div>
+                    </>
                   )}
 
-                  <div className="pm-quality-switcher" title="切换音质格式">
+                  <div
+                    className="pm-quality-switcher pm-quality-switcher-full"
+                    title="切换音质格式"
+                  >
                     {audioGroups.keys.map((q) => (
                       <button
                         key={q}
@@ -1686,6 +1870,25 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
                       </button>
                     ))}
                   </div>
+                  <button
+                    type="button"
+                    className="pm-compact-icon-toggle pm-quality-toggle-compact active"
+                    title={
+                      audioGroups.keys.length > 1
+                        ? `当前音质：${selectedQuality}（点击切换下一音质）`
+                        : `当前音质：${selectedQuality}`
+                    }
+                    onClick={() => {
+                      if (audioGroups.keys.length <= 1) return;
+                      const curIdx = audioGroups.keys.indexOf(selectedQuality);
+                      const nextQuality =
+                        audioGroups.keys[(curIdx + 1) % audioGroups.keys.length];
+                      handleSwitchQuality(nextQuality);
+                    }}
+                  >
+                    <AudioLines size={13} />
+                    <span className="pm-compact-q-label">{selectedQuality}</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -1716,6 +1919,16 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
               >
                 A+
               </button>
+              {getExtLabel(activeTextFile.name).toLowerCase() === 'txt' && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setSectionEditorFile(activeTextFile)}
+                  title="编辑此 TXT 台本的合集章节分段"
+                >
+                  <Scissors size={13} /> 编辑章节分段
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -1869,11 +2082,22 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
               if (file.mediaKind === 'audio') metaParts.push(`${ext || '音频'}音频`);
               else if (file.mediaKind === 'video') metaParts.push(`${ext || '视频'}动画 · 独立窗口`);
               else if (file.mediaKind === 'image') metaParts.push(`${ext || '图片'}漫画/图集 · 独立窗口`);
-              else if (file.mediaKind === 'text') metaParts.push(`${ext || 'TXT'}文本/台本`);
-              else if (file.mediaKind === 'pdf') metaParts.push('PDF 文档 · 独立窗口');
+              else if (file.mediaKind === 'text') {
+                metaParts.push(`${ext || 'TXT'}文本/台本`);
+                const savedSec =
+                  sectionConfigVersion >= 0
+                    ? loadCustomScriptSections(work.workId, file.path)
+                    : null;
+                if (savedSec?.enabled && savedSec.markers.length > 0) {
+                  metaParts.push(`已自定义 ${savedSec.markers.length} 集分段`);
+                }
+              } else if (file.mediaKind === 'pdf') metaParts.push('PDF 文档 · 独立窗口');
               else metaParts.push(ext || '文件');
               if (dur) metaParts.push(dur);
               if (size) metaParts.push(size);
+
+              const isTxtFile =
+                file.mediaKind === 'text' || ext.toLowerCase() === 'txt';
 
               return (
                 <button
@@ -1881,6 +2105,20 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
                   type="button"
                   className={`pm-row ${isActive ? 'active' : ''}`}
                   onClick={() => handleOpenFile(file)}
+                  onContextMenu={
+                    isTxtFile
+                      ? (e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setFileContextMenu({
+                            x: Math.min(e.clientX, window.innerWidth - 210),
+                            y: Math.min(e.clientY, window.innerHeight - 130),
+                            file
+                          });
+                        }
+                      : undefined
+                  }
+                  title={isTxtFile ? '左键阅读 · 右键可编辑合集章节分段' : undefined}
                 >
                   <div className={`pm-row-icon ${file.mediaKind || 'other'}`}>
                     {file.mediaKind === 'audio' ? (
@@ -1914,6 +2152,80 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
           </div>
         )}
       </div>
+
+      {/* Right-click Context Menu for TXT / Script Files */}
+      {fileContextMenu && (
+        <div
+          className="pm-file-ctx-menu"
+          style={{ left: `${fileContextMenu.x}px`, top: `${fileContextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="pm-file-ctx-item"
+            onClick={() => {
+              const target = fileContextMenu.file;
+              setFileContextMenu(null);
+              setSectionEditorFile(target);
+            }}
+          >
+            <Scissors size={13} />
+            <span>编辑合集章节分段...</span>
+          </button>
+          {audioGroups.keys.length > 0 && (
+            <button
+              type="button"
+              className="pm-file-ctx-item"
+              onClick={() => {
+                const target = fileContextMenu.file;
+                setFileContextMenu(null);
+                handleSelectManualScript(target.path);
+                setRightViewMode('script');
+              }}
+            >
+              <FileText size={13} />
+              <span>设为当前同步台本</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="pm-file-ctx-item"
+            onClick={() => {
+              const target = fileContextMenu.file;
+              setFileContextMenu(null);
+              handleOpenFile(target);
+            }}
+          >
+            <ExternalLink size={13} />
+            <span>打开阅读全文</span>
+          </button>
+        </div>
+      )}
+
+      {/* Script Chapter / Section Editor Modal */}
+      {sectionEditorFile && (
+        <ScriptSectionEditorModal
+          workId={work.workId}
+          file={sectionEditorFile}
+          playlist={activePlaylist}
+          initialRawText={
+            activeScriptFile?.path === sectionEditorFile.path
+              ? scriptRawText
+              : activeTextFile?.path === sectionEditorFile.path
+                ? textContent
+                : undefined
+          }
+          onClose={() => setSectionEditorFile(null)}
+          onSaved={(savedPath) => {
+            setSectionConfigVersion((v) => v + 1);
+            setManualSectionId('');
+            if (audioGroups.keys.length > 0 && scriptFiles.some((f) => f.path === savedPath)) {
+              handleSelectManualScript(savedPath);
+              setRightViewMode('script');
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

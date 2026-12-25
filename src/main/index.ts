@@ -1205,6 +1205,15 @@ function registerIpcHandlers(): void {
     });
   });
 
+  ipcMain.on('subtitle:setIgnoreMouse', (_e, ignore: boolean) => {
+    if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    if (ignore) {
+      subtitleWindow.setIgnoreMouseEvents(true, { forward: true });
+    } else {
+      subtitleWindow.setIgnoreMouseEvents(false);
+    }
+  });
+
   ipcMain.on('subtitle:contextMenu', (_e, prefs: SubtitlePrefs) => {
     if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
     const sendPatch = (patch: Partial<SubtitlePrefs>) => {
@@ -1259,6 +1268,12 @@ function registerIpcHandlers(): void {
         type: 'checkbox',
         checked: Boolean(prefs.locked),
         click: () => sendPatch({ locked: !prefs.locked })
+      },
+      {
+        label: '关闭变色（纯色字幕）',
+        type: 'checkbox',
+        checked: Boolean(prefs.disableSweep),
+        click: () => sendPatch({ disableSweep: !prefs.disableSweep })
       },
       { type: 'separator' },
       {
@@ -1316,7 +1331,8 @@ function registerIpcHandlers(): void {
             baseColor: '#f1f5f9',
             bgColor: 'rgba(10, 14, 24, 0.28)',
             fontSize: 26,
-            locked: false
+            locked: false,
+            disableSweep: false
           })
       },
       {

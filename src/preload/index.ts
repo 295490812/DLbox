@@ -92,6 +92,7 @@ const api: DlsiteClientApi = {
   focusSubtitleWork: () => ipcRenderer.send('subtitle:focusWork'),
   moveSubtitleWindow: (dx, dy) => ipcRenderer.send('subtitle:moveBy', dx, dy),
   showSubtitleContextMenu: (prefs) => ipcRenderer.send('subtitle:contextMenu', prefs),
+  setSubtitleIgnoreMouse: (ignore) => ipcRenderer.send('subtitle:setIgnoreMouse', ignore),
   launchWork: (workId, options) => ipcRenderer.invoke('work:launch', workId, options),
   createDesktopShortcut: (workId) => ipcRenderer.invoke('work:createDesktopShortcut', workId),
   getSaveVaultInfo: (workId) => ipcRenderer.invoke('saves:info', workId),

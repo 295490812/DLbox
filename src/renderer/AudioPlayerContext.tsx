@@ -7,6 +7,23 @@ export interface GlobalLyricLine {
 }
 
 const WORK_QUEUE_STORAGE_KEY = 'dlsite_audio_work_queue_v1';
+const AUDIO_VOLUME_STORAGE_KEY = 'dlsite_audio_volume_v1';
+const MAX_AUDIO_VOLUME = 3.0;
+
+function loadSavedAudioVolume(): number {
+  try {
+    const raw = localStorage.getItem(AUDIO_VOLUME_STORAGE_KEY);
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0 && n <= MAX_AUDIO_VOLUME) {
+        return n;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 1.0;
+}
 
 function stripExt(name: string): string {
   return name.replace(/\.[a-z0-9]{2,5}$/i, '').trim();
@@ -91,6 +108,9 @@ const AudioPlayerContext = createContext<AudioPlayerContextValue | null>(null);
 export function AudioPlayerProvider({ children }: { children: React.ReactNode }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pendingSeekRef = useRef<{ time: number; autoPlay: boolean } | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
 
   const [playingWork, setPlayingWork] = useState<WorkRecord | null>(null);
   const [activeTrack, setActiveTrack] = useState<PlayTreeNode | null>(null);
@@ -99,10 +119,72 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const [audioTime, setAudioTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
   const [audioSpeed, setAudioSpeed] = useState(1);
-  const [audioVolume, setAudioVolume] = useState(0.9);
+  const [audioVolume, setAudioVolumeState] = useState<number>(loadSavedAudioVolume);
   const [isSubtitleOpen, setIsSubtitleOpen] = useState(false);
   const [lyricLines, setLyricLines] = useState<GlobalLyricLine[]>([]);
   const [workQueue, setWorkQueue] = useState<WorkRecord[]>(loadSavedWorkQueue);
+
+  const setAudioVolume = useCallback((vol: number) => {
+    const clamped = Number.isFinite(vol) ? Math.max(0, Math.min(MAX_AUDIO_VOLUME, vol)) : 1.0;
+    setAudioVolumeState(clamped);
+    try {
+      localStorage.setItem(AUDIO_VOLUME_STORAGE_KEY, String(Number(clamped.toFixed(2))));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const ensureGainGraph = useCallback((el: HTMLAudioElement): GainNode | null => {
+    if (gainNodeRef.current && audioCtxRef.current) {
+      if (audioCtxRef.current.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      return gainNodeRef.current;
+    }
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return null;
+      const ctx = new Ctx();
+      const source = ctx.createMediaElementSource(el);
+      const gain = ctx.createGain();
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -2;
+      limiter.knee.value = 6;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.15;
+
+      source.connect(gain);
+      gain.connect(limiter);
+      limiter.connect(ctx.destination);
+
+      audioCtxRef.current = ctx;
+      sourceNodeRef.current = source;
+      gainNodeRef.current = gain;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      return gain;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const applyAudioVolume = useCallback(
+    (el: HTMLAudioElement, vol: number) => {
+      const clamped = Math.max(0, Math.min(MAX_AUDIO_VOLUME, vol));
+      if (clamped > 1 || gainNodeRef.current) {
+        const gain = ensureGainGraph(el);
+        if (gain && audioCtxRef.current) {
+          el.volume = 1;
+          gain.gain.setTargetAtTime(clamped, audioCtxRef.current.currentTime, 0.015);
+          return;
+        }
+      }
+      el.volume = Math.min(1, clamped);
+    },
+    [ensureGainGraph]
+  );
 
   // Persist work queue
   useEffect(() => {
@@ -118,9 +200,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     const el = audioRef.current;
     if (el) {
       el.playbackRate = audioSpeed;
-      el.volume = audioVolume;
+      applyAudioVolume(el, audioVolume);
     }
-  }, [audioSpeed, audioVolume, activeTrack]);
+  }, [audioSpeed, audioVolume, activeTrack, applyAudioVolume]);
 
   const playWorkTrack = useCallback(
     (
@@ -145,7 +227,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         const el = audioRef.current;
         if (!el) return;
         el.playbackRate = audioSpeed;
-        el.volume = audioVolume;
+        applyAudioVolume(el, audioVolume);
         if (startSec > 0 && Number.isFinite(el.duration) && el.duration > startSec) {
           el.currentTime = startSec;
         }
@@ -154,7 +236,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         }
       }, 30);
     },
-    [playingWork?.workId, audioSpeed, audioVolume]
+    [playingWork?.workId, audioSpeed, audioVolume, applyAudioVolume]
   );
 
   const updatePlaylistForPlayingWork = useCallback(
@@ -449,15 +531,24 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       <audio
         ref={audioRef}
         src={activeTrack?.mediaUrl || ''}
+        crossOrigin="anonymous"
         style={{ display: 'none' }}
-        onPlay={() => setIsPlaying(true)}
+        onPlay={() => {
+          setIsPlaying(true);
+          if (audioCtxRef.current?.state === 'suspended') {
+            void audioCtxRef.current.resume().catch(() => {});
+          }
+          if (audioRef.current) {
+            applyAudioVolume(audioRef.current, audioVolume);
+          }
+        }}
         onPause={() => setIsPlaying(false)}
         onTimeUpdate={(e) => setAudioTime(e.currentTarget.currentTime)}
         onLoadedMetadata={(e) => {
           const el = e.currentTarget;
           setAudioDuration(el.duration || activeTrack?.durationSec || 0);
           el.playbackRate = audioSpeed;
-          el.volume = audioVolume;
+          applyAudioVolume(el, audioVolume);
           const pending = pendingSeekRef.current;
           if (pending) {
             pendingSeekRef.current = null;

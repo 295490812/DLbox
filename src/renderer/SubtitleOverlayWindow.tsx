@@ -10,7 +10,8 @@ const DEFAULT_PREFS: SubtitlePrefs = {
   baseColor: '#f1f5f9',
   bgColor: 'rgba(10, 14, 24, 0.28)',
   fontSize: 26,
-  locked: false
+  locked: false,
+  disableSweep: false
 };
 
 function loadPrefs(): SubtitlePrefs {
@@ -24,7 +25,8 @@ function loadPrefs(): SubtitlePrefs {
         baseColor: typeof p.baseColor === 'string' && p.baseColor ? p.baseColor : DEFAULT_PREFS.baseColor,
         bgColor: typeof p.bgColor === 'string' && p.bgColor ? p.bgColor : DEFAULT_PREFS.bgColor,
         fontSize: typeof p.fontSize === 'number' ? Math.max(16, Math.min(48, p.fontSize)) : DEFAULT_PREFS.fontSize,
-        locked: Boolean(p.locked)
+        locked: Boolean(p.locked),
+        disableSweep: Boolean(p.disableSweep)
       };
     }
   } catch {
@@ -64,6 +66,7 @@ export function SubtitleOverlayWindow() {
 
   const syncedAtRef = useRef<number>(performance.now());
   const clickTimerRef = useRef<number | null>(null);
+  const isHoveringActionsRef = useRef<boolean>(false);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -97,7 +100,23 @@ export function SubtitleOverlayWindow() {
         window.clearTimeout(clickTimerRef.current);
         clickTimerRef.current = null;
       }
+      window.dlsiteApi.setSubtitleIgnoreMouse(!isHoveringActionsRef.current);
+    } else {
+      window.dlsiteApi.setSubtitleIgnoreMouse(false);
     }
+  }, [prefs.locked]);
+
+  useEffect(() => {
+    const onBlur = () => {
+      if (prefs.locked) {
+        isHoveringActionsRef.current = false;
+        window.dlsiteApi.setSubtitleIgnoreMouse(true);
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+    };
   }, [prefs.locked]);
 
   useEffect(() => {
@@ -130,7 +149,7 @@ export function SubtitleOverlayWindow() {
 
   // 60fps smooth KTV karaoke progress interpolation while audio is playing
   useEffect(() => {
-    if (!state.isPlaying) {
+    if (!state.isPlaying || prefs.disableSweep) {
       setProgress(computeProgress(state, performance.now(), syncedAtRef.current));
       return;
     }
@@ -146,7 +165,7 @@ export function SubtitleOverlayWindow() {
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [state]);
+  }, [state, prefs.disableSweep]);
 
   const displayText = state.text?.trim() || state.trackTitle || '等待台本字幕...';
   const fillPercent = Math.max(0, Math.min(100, progress * 100));
@@ -162,6 +181,18 @@ export function SubtitleOverlayWindow() {
     >
       <div
         className="ktv-top-actions"
+        onMouseEnter={() => {
+          isHoveringActionsRef.current = true;
+          if (prefs.locked) {
+            window.dlsiteApi.setSubtitleIgnoreMouse(false);
+          }
+        }}
+        onMouseLeave={() => {
+          isHoveringActionsRef.current = false;
+          if (prefs.locked) {
+            window.dlsiteApi.setSubtitleIgnoreMouse(true);
+          }
+        }}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => {
@@ -267,16 +298,18 @@ export function SubtitleOverlayWindow() {
           >
             {displayText}
           </span>
-          <span
-            className="ktv-karaoke-fill"
-            aria-hidden="true"
-            style={{
-              color: prefs.activeColor,
-              clipPath: `inset(0 ${(100 - fillPercent).toFixed(2)}% 0 0)`
-            }}
-          >
-            {displayText}
-          </span>
+          {!prefs.disableSweep && (
+            <span
+              className="ktv-karaoke-fill"
+              aria-hidden="true"
+              style={{
+                color: prefs.activeColor,
+                clipPath: `inset(0 ${(100 - fillPercent).toFixed(2)}% 0 0)`
+              }}
+            >
+              {displayText}
+            </span>
+          )}
         </div>
       </div>
     </div>
