@@ -18,6 +18,7 @@ import {
 import type {
   AppLocale,
   AppSettings,
+  AppUpdateCheckResult,
   CienFeedMode,
   DownloadTrialInput,
   GameScreenshotItem,
@@ -115,19 +116,25 @@ import {
   fetchCircleProfile,
   fetchGenreList,
   fetchSingleProduct,
+  fetchStoreAnnounce,
   fetchStoreCampaign,
+  fetchStoreCategoryRanking,
   fetchStoreFeed,
   fetchStoreHome,
+  fetchStoreReleaseCalendar,
   fetchStoreWorkDetail,
   followCircle,
-  scanUnownedDlcsForLibrary
+  scanUnownedDlcsForLibrary,
+  syncDlsiteLocaleCookie
 } from './store';
 import { translateTexts } from './translate';
 import {
   applyPatchToWork,
+  cancelDownload,
   detectBestExecutable,
   installDlcIntoBaseWork,
   installOrUpdateWork,
+  isInternalDownloaderWebContents,
   pauseDownload,
   registerDownloadController,
   removeWorkCompletely,
@@ -147,6 +154,30 @@ import {
   getCoversRootDir,
   mergeWorkVersionSlot
 } from './localMedia';
+import { t as i18nT } from '../shared/i18n';
+
+const GITHUB_REPO_URL = 'https://github.com/295490812/DLbox';
+const GITHUB_RELEASES_API = 'https://api.github.com/repos/295490812/DLbox/releases/latest';
+const GITHUB_RELEASES_LIST_API = 'https://api.github.com/repos/295490812/DLbox/releases?per_page=1';
+
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
 
 let mainWindow: BrowserWindow | null = null;
 let loginWindow: BrowserWindow | null = null;
@@ -287,6 +318,21 @@ function quitAppCleanly(): void {
   app.quit();
 }
 
+function rebuildTrayMenu(locale: AppLocale): void {
+  if (!appTray) return;
+  try {
+    appTray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: i18nT(locale, '显示主窗口'), click: () => showMainWindowFromTray() },
+        { type: 'separator' },
+        { label: i18nT(locale, '退出客户端'), click: () => quitAppCleanly() }
+      ])
+    );
+  } catch {
+    // ignore tray menu rebuild error
+  }
+}
+
 function ensureTray(): void {
   if (appTray) return;
   try {
@@ -294,13 +340,7 @@ function ensureTray(): void {
     appTray.setToolTip('DLbox');
     appTray.on('click', () => showMainWindowFromTray());
     appTray.on('double-click', () => showMainWindowFromTray());
-    appTray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: '显示主窗口', click: () => showMainWindowFromTray() },
-        { type: 'separator' },
-        { label: '退出客户端', click: () => quitAppCleanly() }
-      ])
-    );
+    rebuildTrayMenu(getSettings().locale || 'zh-cn');
   } catch {
     // ignore tray init error on unsupported desktop
   }
@@ -584,25 +624,155 @@ function registerIpcHandlers(): void {
     if (partial.r18Enabled !== undefined || partial.locale !== undefined) {
       clearStoreCache();
     }
+    if (partial.locale !== undefined) {
+      await syncDlsiteLocaleCookie(updated.locale);
+      rebuildTrayMenu(updated.locale);
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('settings:localeChanged', updated.locale);
+        }
+      }
+    }
     return updated;
   });
 
   ipcMain.handle('settings:testProxy', async () => {
+    const loc = getSettings().locale || 'zh-cn';
     try {
       const res = await net.fetch('https://www.dlsite.com/maniax/', { method: 'HEAD' });
-      return { ok: res.ok, status: res.status, message: `连接成功 (HTTP ${res.status})` };
+      return { ok: res.ok, status: res.status, message: i18nT(loc, `连接成功 (HTTP ${res.status})`) };
     } catch (err) {
       return {
         ok: false,
-        message: `连接失败：${err instanceof Error ? err.message : String(err)}`
+        message: i18nT(loc, `连接失败：${err instanceof Error ? err.message : String(err)}`)
+      };
+    }
+  });
+
+  ipcMain.handle('app:getVersion', () => app.getVersion());
+
+  ipcMain.handle('app:checkUpdate', async (): Promise<AppUpdateCheckResult> => {
+    const currentVersion = app.getVersion();
+    const fallbackUrl = `${GITHUB_REPO_URL}/releases`;
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `DLbox/${currentVersion}`
+    };
+    try {
+      // Prefer public Atom feed first — immune to GitHub REST API 60/hr IP rate limits (HTTP 403)
+      const atomRes = await net
+        .fetch(`${GITHUB_REPO_URL}/releases.atom`, {
+          headers: {
+            Accept: 'application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+            'User-Agent': `DLbox/${currentVersion}`
+          }
+        })
+        .catch(() => null);
+      if (atomRes && atomRes.ok) {
+        const xml = await atomRes.text();
+        const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/i);
+        if (entryMatch) {
+          const entry = entryMatch[1];
+          const linkMatch = entry.match(/<link[^>]+href="([^"]+)"/i);
+          const tagFromLink = linkMatch?.[1]?.match(/\/releases\/tag\/([^/?#]+)/i)?.[1];
+          const idTag = entry.match(/<id>[^<]*\/([^/<]+)<\/id>/i)?.[1];
+          const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          const updatedMatch = entry.match(/<updated>([^<]+)<\/updated>/i);
+          const rawTag = decodeURIComponent(tagFromLink || idTag || '').trim();
+          if (rawTag) {
+            const latestVersion = rawTag.replace(/^v/i, '');
+            const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+            return {
+              ok: true,
+              currentVersion,
+              latestVersion,
+              hasUpdate,
+              releaseUrl: linkMatch?.[1] || fallbackUrl,
+              releaseName: (titleMatch?.[1] || rawTag).trim(),
+              publishedAt: updatedMatch?.[1]?.trim()
+            };
+          }
+        } else if (/<feed[\s>]/i.test(xml)) {
+          return {
+            ok: true,
+            currentVersion,
+            latestVersion: currentVersion,
+            hasUpdate: false,
+            releaseUrl: fallbackUrl
+          };
+        }
+      }
+
+      let res = await net.fetch(GITHUB_RELEASES_API, { headers });
+      let release: { tag_name?: string; html_url?: string; name?: string; published_at?: string } | null = null;
+
+      if (res.ok) {
+        release = (await res.json()) as {
+          tag_name?: string;
+          html_url?: string;
+          name?: string;
+          published_at?: string;
+        };
+      } else if (res.status === 404) {
+        res = await net.fetch(GITHUB_RELEASES_LIST_API, { headers });
+        if (res.ok) {
+          const list = (await res.json()) as Array<{
+            tag_name?: string;
+            html_url?: string;
+            name?: string;
+            published_at?: string;
+          }>;
+          release = list?.[0] ?? null;
+        }
+      }
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          currentVersion,
+          hasUpdate: false,
+          releaseUrl: fallbackUrl,
+          error: `HTTP ${res.status}`
+        };
+      }
+
+      if (!release?.tag_name) {
+        return {
+          ok: true,
+          currentVersion,
+          latestVersion: currentVersion,
+          hasUpdate: false,
+          releaseUrl: fallbackUrl
+        };
+      }
+
+      const latestVersion = release.tag_name.replace(/^v/i, '');
+      const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+      return {
+        ok: true,
+        currentVersion,
+        latestVersion,
+        hasUpdate,
+        releaseUrl: release.html_url || fallbackUrl,
+        releaseName: release.name || release.tag_name,
+        publishedAt: release.published_at
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        currentVersion,
+        hasUpdate: false,
+        releaseUrl: fallbackUrl,
+        error: err instanceof Error ? err.message : String(err)
       };
     }
   });
 
   ipcMain.handle('dialog:pickFile', async (e, title: string, filters?: { name: string; extensions: string[] }[]) => {
     const owner = BrowserWindow.fromWebContents(e.sender) || mainWindow || loginWindow;
+    const loc = getSettings().locale || 'zh-cn';
     const res = await dialog.showOpenDialog(owner!, {
-      title,
+      title: i18nT(loc, title),
       properties: ['openFile'],
       filters
     });
@@ -611,8 +781,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('dialog:pickFolder', async (e, title: string) => {
     const owner = BrowserWindow.fromWebContents(e.sender) || mainWindow || loginWindow;
+    const loc = getSettings().locale || 'zh-cn';
     const res = await dialog.showOpenDialog(owner!, {
-      title,
+      title: i18nT(loc, title),
       properties: ['openDirectory']
     });
     return res.canceled ? null : res.filePaths[0] || null;
@@ -645,7 +816,7 @@ function registerIpcHandlers(): void {
     }
 
     if (res.needsVerification && res.verificationUrl) {
-      return openAuthPopupWindow(res.verificationUrl, '安全验证');
+      return openAuthPopupWindow(res.verificationUrl, i18nT(getSettings().locale || 'zh-cn', '安全验证'));
     }
 
     return res;
@@ -653,7 +824,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('dlsite:loginWithProvider', async (_e, provider: OAuthProvider): Promise<LoginResult> => {
     const url = `https://login.dlsite.com/login/${provider}`;
-    return openAuthPopupWindow(url, '第三方账号授权');
+    return openAuthPopupWindow(url, i18nT(getSettings().locale || 'zh-cn', '第三方账号授权'));
   });
 
   ipcMain.handle('dlsite:logout', async () => {
@@ -708,6 +879,25 @@ function registerIpcHandlers(): void {
     'store:campaign',
     (_e, site: StoreSite, campaignUrl: string, page?: number, order?: StoreSortOrder) =>
       fetchStoreCampaign(site, campaignUrl, page, order)
+  );
+  ipcMain.handle(
+    'store:announce',
+    (_e, site: StoreSite, mode?: 'day' | 'release', pageUrl?: string) =>
+      fetchStoreAnnounce(site, mode, pageUrl)
+  );
+  ipcMain.handle(
+    'store:releaseCalendar',
+    (_e, site: StoreSite, date?: string, category?: import('../shared/types').StoreCalendarCategory) =>
+      fetchStoreReleaseCalendar(site, date, category)
+  );
+  ipcMain.handle(
+    'store:categoryRanking',
+    (
+      _e,
+      site: StoreSite,
+      category: 'game' | 'video' | 'voice' | 'comic' | 'cg',
+      limit?: number
+    ) => fetchStoreCategoryRanking(site, category, limit)
   );
   ipcMain.handle(
     'store:circleProfile',
@@ -1109,6 +1299,28 @@ function registerIpcHandlers(): void {
   ipcMain.handle('downloads:clearHistory', () => clearDownloadHistory());
   ipcMain.handle('downloads:pause', (_e, workId: string) => pauseDownload(workId));
   ipcMain.handle('downloads:resume', (_e, workId: string) => resumeDownload(workId));
+  ipcMain.handle('downloads:cancel', (_e, workId: string) => cancelDownload(workId));
+  ipcMain.handle('work:fetchFileSize', async (_e, workId: string) => {
+    const id = String(workId || '').trim().toUpperCase();
+    if (!id) return { fileSize: '' };
+    const existing = getWork(id);
+    if (existing?.fileSize) return { fileSize: existing.fileSize };
+    if (/^[RVB]J\d{6,8}$/i.test(id)) {
+      try {
+        const meta = await fetchWorkMetadata(id);
+        if (meta.fileSize) {
+          const updated = upsertWork({ workId: id, fileSize: meta.fileSize });
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('work:updated', updated);
+          }
+          return { fileSize: meta.fileSize };
+        }
+      } catch {
+        // ignore network errors
+      }
+    }
+    return { fileSize: '' };
+  });
   ipcMain.handle('work:checkUpdate', (_e, workId: string) => checkWorkUpdate(workId));
   ipcMain.handle('work:checkAllUpdates', () => checkAllInstalledUpdates());
   ipcMain.handle('work:uninstall', (_e, workId: string, deleteSaves: boolean) =>
@@ -1466,6 +1678,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.on('subtitle:contextMenu', (_e, prefs: SubtitlePrefs) => {
     if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    const loc = getSettings().locale || 'zh-cn';
+    const tr = (s: string) => i18nT(loc, s);
     const sendPatch = (patch: Partial<SubtitlePrefs>) => {
       if (subtitleWindow && !subtitleWindow.isDestroyed()) {
         subtitleWindow.webContents.send('subtitle:prefsChange', patch);
@@ -1473,40 +1687,40 @@ function registerIpcHandlers(): void {
     };
 
     const activeColors: Array<{ label: string; value: string }> = [
-      { label: '晴空蓝', value: '#38bdf8' },
-      { label: '樱花粉', value: '#ff85c0' },
-      { label: '暖阳金', value: '#fde047' },
-      { label: '翡翠绿', value: '#4ade80' },
-      { label: '薰衣草', value: '#c084fc' },
-      { label: '纯白', value: '#ffffff' }
+      { label: tr('晴空蓝'), value: '#38bdf8' },
+      { label: tr('樱花粉'), value: '#ff85c0' },
+      { label: tr('暖阳金'), value: '#fde047' },
+      { label: tr('翡翠绿'), value: '#4ade80' },
+      { label: tr('薰衣草'), value: '#c084fc' },
+      { label: tr('纯白'), value: '#ffffff' }
     ];
 
     const baseColors: Array<{ label: string; value: string }> = [
-      { label: '柔和白', value: '#f1f5f9' },
-      { label: '浅灰白', value: '#cbd5e1' },
-      { label: '雾蓝灰', value: '#94a3b8' },
-      { label: '象牙黄', value: '#fef3c7' }
+      { label: tr('柔和白'), value: '#f1f5f9' },
+      { label: tr('浅灰白'), value: '#cbd5e1' },
+      { label: tr('雾蓝灰'), value: '#94a3b8' },
+      { label: tr('象牙黄'), value: '#fef3c7' }
     ];
 
     const bgColors: Array<{ label: string; value: string }> = [
-      { label: '完全透明', value: 'transparent' },
-      { label: '极浅半透明', value: 'rgba(10, 14, 24, 0.28)' },
-      { label: '半透明深黑', value: 'rgba(10, 14, 24, 0.56)' },
-      { label: '深色护眼', value: 'rgba(15, 23, 42, 0.82)' },
-      { label: '暖夜微醺', value: 'rgba(36, 20, 42, 0.56)' }
+      { label: tr('完全透明'), value: 'transparent' },
+      { label: tr('极浅半透明'), value: 'rgba(10, 14, 24, 0.28)' },
+      { label: tr('半透明深黑'), value: 'rgba(10, 14, 24, 0.56)' },
+      { label: tr('深色护眼'), value: 'rgba(15, 23, 42, 0.82)' },
+      { label: tr('暖夜微醺'), value: 'rgba(36, 20, 42, 0.56)' }
     ];
 
     const opacities = [1, 0.9, 0.8, 0.65, 0.5, 0.35];
     const fontSizes: Array<{ label: string; value: number }> = [
-      { label: '小 (20px)', value: 20 },
-      { label: '标准 (26px)', value: 26 },
-      { label: '大 (32px)', value: 32 },
-      { label: '特大 (38px)', value: 38 }
+      { label: tr('小 (20px)'), value: 20 },
+      { label: tr('标准 (26px)'), value: 26 },
+      { label: tr('大 (32px)'), value: 32 },
+      { label: tr('特大 (38px)'), value: 38 }
     ];
 
     const menu = Menu.buildFromTemplate([
       {
-        label: latestSubtitleState.isPlaying ? '暂停播放' : '继续播放',
+        label: latestSubtitleState.isPlaying ? tr('暂停播放') : tr('继续播放'),
         click: () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('subtitle:togglePlay');
@@ -1514,20 +1728,20 @@ function registerIpcHandlers(): void {
         }
       },
       {
-        label: '锁定位置',
+        label: tr('锁定位置'),
         type: 'checkbox',
         checked: Boolean(prefs.locked),
         click: () => sendPatch({ locked: !prefs.locked })
       },
       {
-        label: '关闭变色（纯色字幕）',
+        label: tr('关闭变色（纯色字幕）'),
         type: 'checkbox',
         checked: Boolean(prefs.disableSweep),
         click: () => sendPatch({ disableSweep: !prefs.disableSweep })
       },
       { type: 'separator' },
       {
-        label: '已唱字幕色（KTV 变色）',
+        label: tr('已唱字幕色（KTV 变色）'),
         submenu: activeColors.map((c) => ({
           label: c.label,
           type: 'radio' as const,
@@ -1536,7 +1750,7 @@ function registerIpcHandlers(): void {
         }))
       },
       {
-        label: '未唱字幕色（底色）',
+        label: tr('未唱字幕色（底色）'),
         submenu: baseColors.map((c) => ({
           label: c.label,
           type: 'radio' as const,
@@ -1545,7 +1759,7 @@ function registerIpcHandlers(): void {
         }))
       },
       {
-        label: '背景颜色',
+        label: tr('背景颜色'),
         submenu: bgColors.map((c) => ({
           label: c.label,
           type: 'radio' as const,
@@ -1554,7 +1768,7 @@ function registerIpcHandlers(): void {
         }))
       },
       {
-        label: '整体透明度',
+        label: tr('整体透明度'),
         submenu: opacities.map((val) => ({
           label: `${Math.round(val * 100)}%`,
           type: 'radio' as const,
@@ -1563,7 +1777,7 @@ function registerIpcHandlers(): void {
         }))
       },
       {
-        label: '字体大小',
+        label: tr('字体大小'),
         submenu: fontSizes.map((s) => ({
           label: s.label,
           type: 'radio' as const,
@@ -1573,7 +1787,7 @@ function registerIpcHandlers(): void {
       },
       { type: 'separator' },
       {
-        label: '重置默认样式',
+        label: tr('重置默认样式'),
         click: () =>
           sendPatch({
             opacity: 0.96,
@@ -1586,7 +1800,7 @@ function registerIpcHandlers(): void {
           })
       },
       {
-        label: '关闭桌面字幕',
+        label: tr('关闭桌面字幕'),
         click: () => {
           if (subtitleWindow && !subtitleWindow.isDestroyed()) {
             subtitleWindow.close();
@@ -1718,6 +1932,7 @@ async function backfillCienCovers(): Promise<void> {
 
 function registerWebviewDownloadCapture(): void {
   session.defaultSession.on('will-download', (_event, item, webContents) => {
+    if (webContents && isInternalDownloaderWebContents(webContents.id)) return;
     const urlChain = typeof item.getURLChain === 'function' ? item.getURLChain() : [];
     const finalDownloadUrl = item.getURL() || '';
     const initialDownloadUrl = urlChain[0] || finalDownloadUrl;
@@ -1732,7 +1947,7 @@ function registerWebviewDownloadCapture(): void {
       /ci-en\.(?:dlsite\.com|net|jp)/i.test(pageUrl);
     const isDlsiteTrial =
       /trial\.dlsite\.com|dlsite\.com\/[^/]+\/download\/=\/product_id\/.*trial|\/trial\//i.test(downloadUrl) ||
-      /dlsite\.com/i.test(pageUrl);
+      (/dlsite\.com/i.test(pageUrl) && !/play\.dlsite\.com/i.test(pageUrl));
 
     if (!isCien && !isDlsiteTrial) return;
 
@@ -1843,6 +2058,9 @@ function registerWebviewDownloadCapture(): void {
       resume: () => {
         if (item.canResume()) item.resume();
         emitItemProgress(false);
+      },
+      cancel: () => {
+        item.cancel();
       }
     };
     registerDownloadController(workId, webviewCtrl);
@@ -1885,14 +2103,21 @@ function registerWebviewDownloadCapture(): void {
           }
         }
       } else {
+        if (state === 'cancelled') {
+          try {
+            if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
+          } catch {
+            // ignore
+          }
+        }
         const reverted = upsertWork({ workId, status: 'not_installed' });
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('work:updated', reverted);
           mainWindow.webContents.send('download:progress', {
             workId,
-            stage: 'error',
+            stage: state === 'cancelled' ? 'cancelled' : 'error',
             percent: 0,
-            message: '下载已取消或失败'
+            message: state === 'cancelled' ? '已取消下载' : '下载失败'
           });
         }
       }

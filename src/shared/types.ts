@@ -78,6 +78,7 @@ export interface WorkRecord {
   downloadUrl?: string;
   parentWorkId?: string;
   versions?: WorkVersionSlot[];
+  fileSize?: string;
   createdAt: string;
 }
 
@@ -143,7 +144,7 @@ export interface AppSettings {
 
 export interface DownloadProgressEvent {
   workId: string;
-  stage: 'downloading' | 'extracting' | 'done' | 'error';
+  stage: 'downloading' | 'extracting' | 'done' | 'error' | 'cancelled';
   percent: number;
   receivedBytes?: number;
   totalBytes?: number;
@@ -185,6 +186,17 @@ export interface UpdateCheckResult {
   error?: string;
 }
 
+export interface AppUpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseName?: string;
+  publishedAt?: string;
+  error?: string;
+}
+
 export type OAuthProvider =
   | 'google'
   | 'twitter'
@@ -213,6 +225,7 @@ export type StoreFeedMode =
   | 'comic'
   | 'cg'
   | 'announce'
+  | 'announce_ranking'
   | 'calendar'
   | 'cn'
   | 'search'
@@ -278,6 +291,7 @@ export interface StoreSearchFilters {
   aiFilter?: StoreAiFilter;
   priceMin?: number;
   priceMax?: number;
+  rankingCategory?: 'game' | 'video' | 'voice' | 'comic' | 'cg';
   page?: number;
 }
 
@@ -320,6 +334,10 @@ export interface StoreWorkItem {
   isOwned: boolean;
   isTranslated?: boolean;
   releaseNote?: string;
+  aiType?: 'none' | 'partial' | 'full';
+  categoryLabel?: string;
+  saleEndDate?: string;
+  isExclusive?: boolean;
 }
 
 export interface StoreWorkContentSection {
@@ -385,6 +403,10 @@ export interface StoreWorkDetail {
   fileSize?: string;
   releaseDate?: string;
   updateDate?: string;
+  isAnnounce?: boolean;
+  expectedReleaseDate?: string;
+  expectedPriceText?: string;
+  wishlistCount?: number;
   dlCount?: number;
   rateAverage?: number;
   rateCount?: number;
@@ -409,11 +431,66 @@ export interface StoreCampaignPageData {
   hasMore: boolean;
 }
 
+export interface StoreAnnounceDateOption {
+  label: string;
+  url: string;
+  active: boolean;
+}
+
+export interface StoreAnnounceWorkItem {
+  workId: string;
+  title: string;
+  circleName: string;
+  makerId?: string;
+  siteId: StoreSite;
+  coverUrl: string;
+  productUrl: string;
+  categoryLabel: string;
+  workType: WorkType;
+  expectedDate: string;
+  badges: string[];
+  priceText: string;
+  description: string;
+  tags: string[];
+  wishlistCount?: number;
+  hasTrial?: boolean;
+}
+
+export interface StoreAnnounceRankItem {
+  rank: number;
+  workId: string;
+  title: string;
+  circleName: string;
+  makerId?: string;
+  coverUrl: string;
+  productUrl: string;
+  siteId: StoreSite;
+}
+
+export interface StoreAnnouncePageData {
+  mode: 'day' | 'release';
+  sectionTitle: string;
+  dateOptions: StoreAnnounceDateOption[];
+  subDateOptions?: StoreAnnounceDateOption[];
+  works: StoreAnnounceWorkItem[];
+  ranking: StoreAnnounceRankItem[];
+}
+
+export type StoreCalendarCategory = 'all' | 'comic' | 'illust' | 'game' | 'voice' | 'etc';
+
+export interface StoreCalendarPageData {
+  date: string;
+  totalCount: number;
+  sectionTitle: string;
+  works: StoreWorkItem[];
+}
+
 export interface StoreHomeData {
   ranking: StoreWorkItem[];
   newest: StoreWorkItem[];
   sale: StoreWorkItem[];
   campaign?: StoreCampaignBanner | null;
+  campaigns?: StoreCampaignBanner[];
 }
 
 export type CienFeedMode = 'following' | 'ranking' | 'search';
@@ -562,6 +639,8 @@ export interface DlsiteClientApi {
   getSettings: () => Promise<AppSettings>;
   saveSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
   testProxyConnection: () => Promise<{ ok: boolean; status?: number; message: string }>;
+  getAppVersion: () => Promise<string>;
+  checkAppUpdate: () => Promise<AppUpdateCheckResult>;
   pickFile: (title: string, filters?: { name: string; extensions: string[] }[]) => Promise<string | null>;
   pickFolder: (title: string) => Promise<string | null>;
   openPath: (targetPath: string) => Promise<string>;
@@ -597,6 +676,21 @@ export interface DlsiteClientApi {
     page?: number,
     order?: StoreSortOrder
   ) => Promise<StoreCampaignPageData>;
+  fetchStoreAnnounce: (
+    site: StoreSite,
+    mode?: 'day' | 'release',
+    pageUrl?: string
+  ) => Promise<StoreAnnouncePageData>;
+  fetchStoreReleaseCalendar: (
+    site: StoreSite,
+    date?: string,
+    category?: StoreCalendarCategory
+  ) => Promise<StoreCalendarPageData>;
+  fetchStoreCategoryRanking: (
+    site: StoreSite,
+    category: 'game' | 'video' | 'voice' | 'comic' | 'cg',
+    limit?: number
+  ) => Promise<StoreWorkItem[]>;
   fetchCircleProfile: (
     site: StoreSite,
     makerId: string,
@@ -672,6 +766,8 @@ export interface DlsiteClientApi {
   clearDownloadHistory: () => Promise<DownloadHistoryItem[]>;
   pauseDownload: (workId: string) => Promise<{ ok: boolean; paused: boolean }>;
   resumeDownload: (workId: string) => Promise<{ ok: boolean; paused: boolean }>;
+  cancelDownload: (workId: string) => Promise<{ ok: boolean }>;
+  fetchWorkFileSize: (workId: string) => Promise<{ fileSize: string }>;
   checkUpdate: (workId: string) => Promise<UpdateCheckResult>;
   checkAllUpdates: () => Promise<UpdateCheckResult[]>;
   uninstallWork: (workId: string, deleteSaves: boolean) => Promise<{ ok: boolean; message: string }>;
@@ -715,4 +811,5 @@ export interface DlsiteClientApi {
   onFocusSubtitleWork: (cb: (workId: string) => void) => () => void;
   onSubtitlePrefsChange: (cb: (patch: Partial<SubtitlePrefs>) => void) => () => void;
   onSubtitleVisibilityChange: (cb: (open: boolean) => void) => () => void;
+  onLocaleChanged: (cb: (locale: AppLocale) => void) => () => void;
 }

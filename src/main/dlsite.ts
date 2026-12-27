@@ -37,58 +37,57 @@ export async function getLoginStatus(): Promise<LoginStatus> {
     };
   }
 
-  // Primary authoritative check: DLsite member status JSON
-  try {
-    const msRes = await session.defaultSession.fetch('https://www.dlsite.com/maniax/load/member/status', {
-      method: 'GET',
-      credentials: 'include',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
-        'X-Requested-With': 'XMLHttpRequest',
-        Referer: 'https://www.dlsite.com/maniax/'
+  // Primary authoritative check: DLsite member status JSON (check both maniax & home floors)
+  const statusEndpoints = [
+    { url: 'https://www.dlsite.com/maniax/load/member/status', referer: 'https://www.dlsite.com/maniax/' },
+    { url: 'https://www.dlsite.com/home/load/member/status', referer: 'https://www.dlsite.com/home/' }
+  ];
+  for (const ep of statusEndpoints) {
+    try {
+      const msRes = await session.defaultSession.fetch(ep.url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: ep.referer
+        }
+      });
+      if (msRes.ok) {
+        const data = (await msRes.json()) as { login_id?: string | null; customer_id?: string | null };
+        if (data && (data.login_id || data.customer_id)) {
+          return {
+            loggedIn: true,
+            cookieCount: cookies.length,
+            message: '已登录 DLsite 账号'
+          };
+        }
       }
-    });
-    if (msRes.ok) {
-      const data = (await msRes.json()) as { login_id?: string | null; customer_id?: string | null };
-      if (data && (data.login_id || data.customer_id)) {
-        return {
-          loggedIn: true,
-          cookieCount: cookies.length,
-          message: '已登录 DLsite 账号'
-        };
-      }
-      if (data && data.login_id === null && data.customer_id === null) {
-        return {
-          loggedIn: false,
-          cookieCount: cookies.length,
-          message: '未登录，请先登录你的 DLsite 账号'
-        };
-      }
+    } catch {
+      // Try next floor or fall through to mypage check
     }
-  } catch {
-    // Fall through to mypage redirect check
   }
 
-  // Secondary authoritative check: request mypage with manual redirect
-  // Guests get 302 to login.dlsite.com or /regist/user
+  // Secondary authoritative check: request mypage via defaultSession (so real session cookies are sent)
+  // Guests get redirected to login.dlsite.com or /regist/user
   try {
-    const res = await net.fetch('https://www.dlsite.com/maniax/mypage', {
+    const res = await session.defaultSession.fetch('https://www.dlsite.com/home/mypage', {
       method: 'GET',
-      redirect: 'manual',
+      credentials: 'include',
+      redirect: 'follow',
       headers: {
-        'User-Agent': BROWSER_UA
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8'
       }
     });
-    const location = res.headers.get('location') || '';
-    const isRedirectToLogin =
-      (res.status >= 300 &&
-        res.status < 400 &&
-        (location.includes('login.dlsite.com') || location.includes('/regist/user'))) ||
+    const finalUrl = res.url || '';
+    const isLoginRedirect =
+      /login\.dlsite\.com|\/regist\/user/i.test(finalUrl) ||
       res.status === 401 ||
       res.status === 403;
 
-    if (res.status === 200 && !isRedirectToLogin) {
+    if (res.ok && !isLoginRedirect && /dlsite\.com/i.test(finalUrl)) {
       return {
         loggedIn: true,
         cookieCount: cookies.length,
@@ -389,6 +388,16 @@ interface DlsiteProductApiItem {
   update_date?: string;
   regist_date?: string;
   site_id?: string;
+  contents_file_size?: number | string;
+}
+
+function formatWorkFileSize(raw: number | string | undefined): string {
+  const bytes = typeof raw === 'number' ? raw : Number(raw || 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
 export async function fetchWorkMetadata(rawId: string): Promise<Partial<WorkRecord> & { workId: string }> {
@@ -449,6 +458,7 @@ export async function fetchWorkMetadata(rawId: string): Promise<Partial<WorkReco
 
   const remoteUpdatedAt = item.update_date || item.regist_date || '';
   const typeCode = item.work_type || '';
+  const fileSize = formatWorkFileSize(item.contents_file_size);
 
   return {
     workId,
@@ -460,7 +470,8 @@ export async function fetchWorkMetadata(rawId: string): Promise<Partial<WorkReco
     productUrl: `https://www.dlsite.com/${matchedBase}/work/=/product_id/${workId}.html`,
     tags,
     remoteVersion: remoteUpdatedAt,
-    remoteUpdatedAt
+    remoteUpdatedAt,
+    ...(fileSize ? { fileSize } : {})
   };
 }
 
@@ -802,12 +813,13 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
   // Clean up bogus image-bucket rows (e.g. RJ01441000, RJ01687000) previously polluted by broad HTML regex
   let cleanedBogus = 0;
   for (const w of listWorks()) {
+    const upperId = w.workId.toUpperCase();
+    const isBucketId = /^[RVB]J\d+000$/.test(upperId);
     if (
       w.isOwned &&
       w.status === 'not_installed' &&
-      w.title === w.workId &&
-      !w.coverUrl &&
-      !foundIds.has(w.workId.toUpperCase())
+      !foundIds.has(upperId) &&
+      ((w.title === w.workId && !w.coverUrl) || isBucketId)
     ) {
       deleteWorkRow(w.workId);
       cleanedBogus += 1;

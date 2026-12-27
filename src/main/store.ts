@@ -2,6 +2,12 @@ import { session } from 'electron';
 import type {
   AppLocale,
   DlcDiscoveryResult,
+  StoreAnnounceDateOption,
+  StoreAnnouncePageData,
+  StoreAnnounceRankItem,
+  StoreAnnounceWorkItem,
+  StoreCalendarCategory,
+  StoreCalendarPageData,
   StoreCampaignBanner,
   StoreCampaignPageData,
   StoreCircleProfile,
@@ -66,7 +72,9 @@ export interface InfoAjaxEntry {
   work_name?: string;
   work_image?: string;
   maker_id?: string;
+  wishlist_count?: number;
   title_id?: string;
+  bulkbuy_key?: string | null;
   site_id?: string;
   work_type?: string;
   dl_count?: number;
@@ -131,6 +139,25 @@ function mapScopeToCategory(scope?: StoreSearchFilters['scope']): string {
   }
 }
 
+function resolveCategoryRankingUrl(
+  site: StoreSite,
+  category: 'game' | 'video' | 'voice' | 'comic' | 'cg'
+): string {
+  const base = `https://www.dlsite.com/${site}/ranking/week`;
+  switch (category) {
+    case 'game':
+      return `${base}?category=game`;
+    case 'video':
+      return `${base}?category=game&sub=MOV`;
+    case 'voice':
+      return `${base}?category=voice&sub=SOU`;
+    case 'comic':
+      return `${base}?category=comic&sub=MNG`;
+    case 'cg':
+      return `${base}?category=comic&sub=ICG`;
+  }
+}
+
 function buildFeedUrl(
   site: StoreSite,
   mode: StoreFeedMode,
@@ -142,6 +169,10 @@ function buildFeedUrl(
   const base = `https://www.dlsite.com/${slug}`;
   const page = filters?.page && filters.page > 1 ? filters.page : 1;
   const order = filters?.order || 'trend';
+
+  if (mode === 'ranking' && filters?.rankingCategory && floor === 'doujin') {
+    return resolveCategoryRankingUrl(site, filters.rankingCategory);
+  }
 
   const hasCustomFilter = Boolean(
     filters?.isSale ||
@@ -465,6 +496,22 @@ export async function fetchSingleProduct(
           p.translation_info?.original_workno ||
           (p.translation_info?.lang && p.translation_info.lang.toUpperCase() !== 'JPN')
       );
+      const rawOpts = String((p as Record<string, unknown>).options || '');
+      const tagsList = Array.isArray(p.genres)
+        ? p.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
+        : [];
+      const isFullAi =
+        /\bAIG\b/i.test(rawOpts) ||
+        p.site_id === 'ai' ||
+        tagsList.some((t) => /^(?:AI生成|AI Generated)$/i.test(t));
+      const isPartialAi =
+        /\bAIP\b/i.test(rawOpts) ||
+        tagsList.some((t) => /^(?:部分使用AI|AI一部使用|Partially AI)$/i.test(t));
+      const aiType: 'none' | 'partial' | 'full' = isFullAi
+        ? 'full'
+        : isPartialAi
+          ? 'partial'
+          : 'none';
 
       const item: StoreWorkItem = {
         workId: id,
@@ -485,13 +532,12 @@ export async function fetchSingleProduct(
         priceCny,
         officialPriceCny,
         discountRate,
-        tags: Array.isArray(p.genres)
-          ? p.genres.map((g) => g.name).filter((n): n is string => Boolean(n))
-          : [],
+        tags: tagsList,
         summary: (p.intro_s || '').replace(/<[^>]+>/g, '').trim(),
         remoteUpdatedAt: p.update_date || p.regist_date || '',
         isOwned,
-        isTranslated
+        isTranslated,
+        aiType
       };
 
       workCache.set(cacheKey, { item, fetchedAt: Date.now() });
@@ -707,18 +753,44 @@ export async function fetchStoreFeed(
   return items;
 }
 
+export async function fetchStoreCategoryRanking(
+  site: StoreSite,
+  category: 'game' | 'video' | 'voice' | 'comic' | 'cg',
+  limit = 20
+): Promise<StoreWorkItem[]> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+  await syncDlsiteLocaleCookie(getSettings().locale);
+  const url = resolveCategoryRankingUrl(site, category);
+  const res = await session.defaultSession.fetch(url, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': getAcceptLanguageHeader()
+    }
+  });
+  if (!res.ok) return [];
+  const html = await res.text();
+  const tableIdx = html.indexOf('ranking_table');
+  const rankChunk = tableIdx >= 0 ? html.slice(tableIdx) : html;
+  const workIds = extractProductIdsFromHtml(rankChunk, limit);
+  if (workIds.length === 0) return [];
+  return hydrateWorkIds(workIds, site, 8, site);
+}
+
 export async function fetchStoreHome(
   site: StoreSite,
   floor: StoreFloor = 'doujin'
 ): Promise<StoreHomeData> {
   const baseFilters: StoreSearchFilters = { floor };
-  const [ranking, newest, sale, campaign] = await Promise.all([
+  const [ranking, newest, sale, campaigns] = await Promise.all([
     fetchStoreFeed(site, 'ranking', undefined, baseFilters, 12).catch(() => []),
     fetchStoreFeed(site, 'new', undefined, baseFilters, 12).catch(() => []),
     fetchStoreFeed(site, 'sale', undefined, baseFilters, 12).catch(() => []),
-    floor === 'doujin' ? fetchActiveCampaignBanner(site).catch(() => null) : Promise.resolve(null)
+    floor === 'doujin' ? fetchActiveCampaignBanners(site).catch(() => []) : Promise.resolve([])
   ]);
-  return { ranking, newest, sale, campaign };
+  return { ranking, newest, sale, campaign: campaigns[0] || null, campaigns };
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -762,6 +834,19 @@ function mapAppLocaleToCookie(locale?: AppLocale): string {
     default:
       return 'zh_CN';
   }
+}
+
+export async function syncDlsiteLocaleCookie(locale?: AppLocale): Promise<void> {
+  const localeCookie = mapAppLocaleToCookie(locale || getSettings().locale);
+  await session.defaultSession.cookies
+    .set({
+      url: 'https://www.dlsite.com',
+      name: 'locale',
+      value: localeCookie,
+      domain: '.dlsite.com',
+      path: '/'
+    })
+    .catch(() => {});
 }
 
 function parseDetailSectionsFromHtml(html: string): StoreWorkContentSection[] {
@@ -906,12 +991,17 @@ export async function fetchStoreWorkDetail(
       .catch(() => '')
   ]);
 
+  let isAnnounce = false;
   let htmlRes = workHtmlRes;
   if (!htmlRes) {
     htmlRes = await session.defaultSession
       .fetch(announceUrl, { credentials: 'include', headers: reqHeaders })
       .then((r) => (r.ok ? r.text() : ''))
       .catch(() => '');
+    if (htmlRes) isAnnounce = true;
+  }
+  if (!isAnnounce && htmlRes && /c-purchaseSideAnnounce/i.test(htmlRes)) {
+    isAnnounce = true;
   }
 
   const raw = (Array.isArray(jsonRes) ? jsonRes[0] : null) as Record<string, unknown> | null;
@@ -1045,12 +1135,66 @@ export async function fetchStoreWorkDetail(
     alsoBoughtPromise
   ]);
 
-  const coverUrl = normalizeUrl((raw?.image_main as { url?: string } | undefined)?.url);
-  const sampleImages = Array.isArray(raw?.image_samples)
+  const htmlTitleMatch = htmlRes.match(/<h1[^>]*id="work_name"[^>]*>([\s\S]*?)<\/h1>/i);
+  const htmlTitle = htmlTitleMatch
+    ? htmlToPlainText(htmlTitleMatch[1]).replace(/\s+/g, ' ').trim()
+    : '';
+
+  const htmlCircleFromLink = htmlRes.match(
+    /<a[^>]*href="[^"]*maker_id\/RG\d{4,10}[^"]*"[^>]*>([\s\S]*?)<\/a>/i
+  );
+  const htmlCircleName =
+    (htmlCircleFromLink ? htmlToPlainText(htmlCircleFromLink[1]).replace(/\s+/g, ' ').trim() : '') ||
+    specs.find((s) => s.linkType === 'circle')?.value ||
+    '';
+
+  const ogImgMatch = htmlRes.match(/<meta[^>]*property="og:image"[^>]*content="([^"]+)"/i);
+  const htmlCoverUrl = ogImgMatch?.[1] ? normalizeUrl(ogImgMatch[1]) : '';
+  const coverUrl =
+    normalizeUrl((raw?.image_main as { url?: string } | undefined)?.url) || htmlCoverUrl;
+
+  let sampleImages = Array.isArray(raw?.image_samples)
     ? (raw.image_samples as { url?: string }[])
         .map((s) => normalizeUrl(s?.url))
         .filter(Boolean)
     : [];
+  if (sampleImages.length === 0 && htmlRes) {
+    const seenSample = new Set<string>();
+    const smpRe = new RegExp(
+      `(?:https?:)?//img\\.dlsite\\.jp/modpub/images2/(?:work|ana)/[^"'\\s<>]+${id}[^"'\\s<>]+_img_smp\\d+\\.(?:jpg|jpeg|png|webp)`,
+      'gi'
+    );
+    for (const sm of htmlRes.matchAll(smpRe)) {
+      const u = normalizeUrl(sm[0]);
+      if (u && !seenSample.has(u)) {
+        seenSample.add(u);
+        sampleImages.push(u);
+      }
+    }
+  }
+
+  const expectedDateMatch = htmlRes.match(
+    /<div[^>]*class="[^"]*c-purchaseBox__key[^"]*"[^>]*>[^<]*(?:预定发售日期|預定發售日期|発売予定日|Scheduled Release|Release Date)[^<]*<\/div>\s*<div[^>]*class="[^"]*c-purchaseBox__value[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+  );
+  const expectedReleaseDate = expectedDateMatch
+    ? htmlToPlainText(expectedDateMatch[1]).replace(/\s+/g, ' ').trim()
+    : undefined;
+
+  const expectedPriceMatch = htmlRes.match(
+    /<div[^>]*class="[^"]*c-purchaseBox__key[^"]*"[^>]*>[^<]*(?:预定价格|預定價格|予定価格|Scheduled Price|Price)[^<]*<\/div>\s*<div[^>]*class="[^"]*c-purchaseBox__value[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+  );
+  const expectedPriceText = expectedPriceMatch
+    ? htmlToPlainText(expectedPriceMatch[1]).replace(/\s+/g, ' ').trim()
+    : undefined;
+
+  const wishlistStatMatch = htmlRes.match(
+    /<dl[^>]*class="[^"]*c-purchaseSideAnnounce__stat[^"]*"[^>]*>[\s\S]*?<dd[^>]*>([\d,]+)<\/dd>/i
+  );
+  const wishlistCount = wishlistStatMatch?.[1]
+    ? Number(wishlistStatMatch[1].replace(/,/g, ''))
+    : typeof stat?.wishlist_count === 'number'
+      ? stat.wishlist_count
+      : undefined;
 
   let trialUrl: string | undefined;
   let trialSize: string | undefined;
@@ -1068,6 +1212,14 @@ export async function fetchStoreWorkDetail(
       trialUrl = normalizeUrl(trialMatch[0]);
     }
   }
+  if (!trialSize && htmlRes) {
+    const trialSizeMatch = htmlRes.match(
+      /class="[^"]*c-productTrialDownloadPc__size[^"]*"[^>]*>\s*\(?([^<()]+)\)?\s*<\/span>/i
+    );
+    if (trialSizeMatch?.[1]) {
+      trialSize = trialSizeMatch[1].trim();
+    }
+  }
 
   const ratingBreakdown =
     raw?.rate_count_detail && typeof raw.rate_count_detail === 'object'
@@ -1076,10 +1228,10 @@ export async function fetchStoreWorkDetail(
 
   return {
     workId: id,
-    title: String(raw?.work_name || id),
-    circleName: String(raw?.maker_name || ''),
+    title: String(raw?.work_name || htmlTitle || id),
+    circleName: String(raw?.maker_name || htmlCircleName || ''),
     makerId,
-    productUrl: workUrl,
+    productUrl: isAnnounce ? announceUrl : workUrl,
     coverUrl,
     sampleImages,
     specs,
@@ -1095,6 +1247,10 @@ export async function fetchStoreWorkDetail(
     fileSize: formatFileSize(raw?.contents_file_size as number | string | undefined),
     releaseDate: typeof raw?.regist_date === 'string' ? raw.regist_date.slice(0, 10) : undefined,
     updateDate: typeof raw?.update_date === 'string' ? raw.update_date.slice(0, 10) : undefined,
+    isAnnounce,
+    expectedReleaseDate,
+    expectedPriceText,
+    wishlistCount,
     dlCount: typeof stat?.dl_count === 'number' ? stat.dl_count : undefined,
     rateAverage: typeof stat?.rate_average_2dp === 'number' ? stat.rate_average_2dp : undefined,
     rateCount: typeof stat?.rate_count === 'number' ? stat.rate_count : undefined,
@@ -1286,7 +1442,7 @@ export async function fetchGenreList(site: StoreSite): Promise<StoreGenreGroup[]
 
 const campaignBannerCache = new Map<
   string,
-  { fetchedAt: number; banner: StoreCampaignBanner | null }
+  { fetchedAt: number; banners: StoreCampaignBanner[] }
 >();
 
 function parseCampaignHeroFromHtml(
@@ -1330,14 +1486,22 @@ function parseCampaignHeroFromHtml(
 export async function fetchActiveCampaignBanner(
   site: StoreSite
 ): Promise<StoreCampaignBanner | null> {
+  const list = await fetchActiveCampaignBanners(site);
+  return list[0] || null;
+}
+
+export async function fetchActiveCampaignBanners(
+  site: StoreSite
+): Promise<StoreCampaignBanner[]> {
   if (site === 'maniax') {
     await ensureAdultCookie();
   }
+  await syncDlsiteLocaleCookie();
   const locale = getSettings().locale || 'zh-cn';
   const cacheKey = `${site}:${locale}`;
   const cached = campaignBannerCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < 15 * 60 * 1000) {
-    return cached.banner;
+    return cached.banners;
   }
 
   const homeUrl = `https://www.dlsite.com/${site}/`;
@@ -1349,68 +1513,112 @@ export async function fetchActiveCampaignBanner(
     }
   });
   if (!res.ok) {
-    return null;
+    return [];
   }
   const html = await res.text();
+  const rawBanners: StoreCampaignBanner[] = [];
+  const seenKeys = new Set<string>();
+  const getCampaignDedupKey = (rawUrl: string): string => {
+    try {
+      const u = new URL(rawUrl);
+      const qKey = u.searchParams.get('key');
+      if (qKey) return `${u.pathname.replace(/\/+$/, '')}|key=${qKey}`;
+      const pathKey = u.pathname.match(/\/key\/([^/]+)/i)?.[1];
+      if (pathKey) return `${u.pathname.split('/=/')[0]}|key=${pathKey}`;
+      return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return rawUrl;
+    }
+  };
+
+  // 1. Header campaign banner (p-headerBannerPc)
   const bannerBlockMatch = html.match(
     /<div[^>]*class="[^"]*p-headerBannerPc[^"]*"[^>]*>([\s\S]*?)<\/ul>\s*<\/div>/i
   );
-  if (!bannerBlockMatch) {
-    campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner: null });
-    return null;
-  }
-
-  const itemMatch = bannerBlockMatch[1].match(
-    /<li[^>]*class="[^"]*p-headerBannerPc__item[^"]*"([^>]*)>([\s\S]*?)<\/li>/i
-  );
-  if (!itemMatch) {
-    campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner: null });
-    return null;
-  }
-
-  const liAttrs = itemMatch[1];
-  const liBody = itemMatch[2];
-  const hrefMatch = liBody.match(/<a[^>]*href="([^"]+)"/i);
-  if (!hrefMatch) {
-    campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner: null });
-    return null;
-  }
-
-  const url = normalizeUrl(decodeHtmlEntities(hrefMatch[1]));
-  const bgMatch = liAttrs.match(/background-color:\s*([^;"]+)/i);
-  const imgMatch = liBody.match(/<img[^>]*class="[^"]*p-headerBannerPc__image[^"]*"[^>]*>/i);
-  const srcMatch = imgMatch ? imgMatch[0].match(/src="([^"]+)"/i) : null;
-  const altMatch = imgMatch ? imgMatch[0].match(/alt="([^"]+)"/i) : null;
-  const limitMatch = liBody.match(
-    /<div[^>]*class="[^"]*p-headerBannerPc__limitContent[^"]*"[^>]*>([\s\S]*?)<\/div>/i
-  );
-
-  let banner: StoreCampaignBanner = {
-    url,
-    bannerImageUrl: srcMatch ? normalizeUrl(decodeHtmlEntities(srcMatch[1])) : '',
-    bgColor: bgMatch ? bgMatch[1].trim() : undefined,
-    limitText: limitMatch ? htmlToPlainText(limitMatch[1]).replace(/\s+/g, ' ').trim() : undefined,
-    title: altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '限时促销活动'
-  };
-
-  try {
-    const campRes = await session.defaultSession.fetch(url, {
-      credentials: 'include',
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': getAcceptLanguageHeader()
-      }
-    });
-    if (campRes.ok) {
-      const campHtml = await campRes.text();
-      banner = parseCampaignHeroFromHtml(campHtml, banner);
+  if (bannerBlockMatch) {
+    const headerItemRe = /<li[^>]*class="[^"]*p-headerBannerPc__item[^"]*"([^>]*)>([\s\S]*?)<\/li>/gi;
+    let hm: RegExpExecArray | null;
+    while ((hm = headerItemRe.exec(bannerBlockMatch[1])) !== null) {
+      const liAttrs = hm[1];
+      const liBody = hm[2];
+      const hrefMatch = liBody.match(/<a[^>]*href="([^"]+)"/i);
+      if (!hrefMatch) continue;
+      const url = normalizeUrl(decodeHtmlEntities(hrefMatch[1]));
+      const dedupKey = url ? getCampaignDedupKey(url) : '';
+      if (!url || seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+      const bgMatch = liAttrs.match(/background-color:\s*([^;"]+)/i);
+      const imgMatch = liBody.match(/<img[^>]*class="[^"]*p-headerBannerPc__image[^"]*"[^>]*>/i);
+      const srcMatch = imgMatch ? imgMatch[0].match(/src="([^"]+)"/i) : null;
+      const altMatch = imgMatch ? imgMatch[0].match(/alt="([^"]+)"/i) : null;
+      const limitMatch = liBody.match(
+        /<div[^>]*class="[^"]*p-headerBannerPc__limitContent[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+      );
+      rawBanners.push({
+        url,
+        bannerImageUrl: srcMatch ? normalizeUrl(decodeHtmlEntities(srcMatch[1])) : '',
+        bgColor: bgMatch ? bgMatch[1].trim() : undefined,
+        limitText: limitMatch ? htmlToPlainText(limitMatch[1]).replace(/\s+/g, ' ').trim() : undefined,
+        title: altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '限时促销活动'
+      });
     }
-  } catch {
-    // Keep header banner fields if campaign detail fetch fails
   }
 
-  campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banner });
-  return banner;
+  // 2. Center carousel DLsite campaign slides (p-centerBannerPc__slide, e.g. bulkbuy / special sale)
+  const slideRe = /<li[^>]*class="[^"]*p-centerBannerPc__slide[^"]*"[^>]*>([\s\S]*?)<\/li>/gi;
+  let sm: RegExpExecArray | null;
+  while ((sm = slideRe.exec(html)) !== null) {
+    if (rawBanners.length >= 6) break;
+    const body = sm[1];
+    const hrefMatch = body.match(/<a[^>]*href="([^"]+)"/i);
+    if (!hrefMatch) continue;
+    const url = normalizeUrl(decodeHtmlEntities(hrefMatch[1]));
+    if (!/^https?:\/\/(?:www\.)?dlsite\.com\/[^/]+\/campaign\//i.test(url)) continue;
+    const dedupKey = getCampaignDedupKey(url);
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    const imgTag = body.match(/<img[^>]*>/i)?.[0] || '';
+    const srcMatch = imgTag.match(/src="([^"]+)"/i);
+    const altMatch = imgTag.match(/(?:alt|title)="([^"]+)"/i);
+    rawBanners.push({
+      url,
+      bannerImageUrl: srcMatch ? normalizeUrl(decodeHtmlEntities(srcMatch[1])) : '',
+      bgColor: '#1e293b',
+      title: altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '限时促销活动'
+    });
+  }
+
+  const hydrated = await Promise.all(
+    rawBanners.map(async (b) => {
+      try {
+        const campRes = await session.defaultSession.fetch(b.url, {
+          credentials: 'include',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            'Accept-Language': getAcceptLanguageHeader()
+          }
+        });
+        if (campRes.ok) {
+          const campHtml = await campRes.text();
+          return parseCampaignHeroFromHtml(campHtml, b);
+        }
+      } catch {
+        // Keep homepage banner fields if campaign detail fetch fails
+      }
+      return b;
+    })
+  );
+
+  const seenFinal = new Set<string>();
+  const deduped = hydrated.filter((b) => {
+    const sig = `${b.title.trim()}|${b.heroImageUrl || ''}`;
+    if (seenFinal.has(sig)) return false;
+    seenFinal.add(sig);
+    return true;
+  });
+
+  campaignBannerCache.set(cacheKey, { fetchedAt: Date.now(), banners: deduped });
+  return deduped;
 }
 
 export async function fetchStoreCampaign(
@@ -1422,11 +1630,13 @@ export async function fetchStoreCampaign(
   if (site === 'maniax') {
     await ensureAdultCookie();
   }
+  await syncDlsiteLocaleCookie();
 
   let targetUrl = campaignUrl;
   try {
     const parsed = new URL(campaignUrl);
-    if (parsed.pathname.includes('/=/')) {
+    const isBulkbuy = /\/campaign\/bulkbuy\//i.test(parsed.pathname);
+    if (parsed.pathname.includes('/=/') && !isBulkbuy) {
       let p = parsed.pathname;
       if (/\/order\/[^/]+/.test(p)) {
         p = p.replace(/\/order\/[^/]+/, `/order/${order}`);
@@ -1441,7 +1651,7 @@ export async function fetchStoreCampaign(
       parsed.pathname = p;
       targetUrl = parsed.toString();
     } else {
-      if (order && order !== 'trend') {
+      if (order && order !== 'trend' && !isBulkbuy) {
         parsed.searchParams.set('order', order);
       }
       if (page > 1) {
@@ -1475,6 +1685,262 @@ export async function fetchStoreCampaign(
     workIds.length >= 24;
 
   return { campaign, works, hasMore };
+}
+
+export async function fetchStoreAnnounce(
+  site: StoreSite,
+  mode: 'day' | 'release' = 'day',
+  pageUrl?: string
+): Promise<StoreAnnouncePageData> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+  await syncDlsiteLocaleCookie();
+
+  const defaultUrl =
+    mode === 'release'
+      ? `https://www.dlsite.com/${site}/announce/list`
+      : `https://www.dlsite.com/${site}/announce/list/day`;
+  const targetUrl = pageUrl && /^https?:\/\/[^/]*dlsite\.com\//i.test(pageUrl) ? pageUrl : defaultUrl;
+
+  const res = await session.defaultSession.fetch(targetUrl, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': getAcceptLanguageHeader()
+    }
+  });
+  if (!res.ok) {
+    throw new Error(`发售预告页加载失败 (HTTP ${res.status})`);
+  }
+  const html = await res.text();
+
+  // 1. Parse date / month / season selector options between option_tab and ana_work_wrapper
+  const tabIdx = html.indexOf('option_tab');
+  const wrapIdx = html.indexOf('id="ana_work_wrapper"');
+  const selectorBlock =
+    tabIdx >= 0 && wrapIdx > tabIdx
+      ? html.slice(tabIdx, wrapIdx)
+      : html.slice(0, Math.min(html.length, 60000));
+
+  const dateOptions: StoreAnnounceDateOption[] = [];
+  const subDateOptions: StoreAnnounceDateOption[] = [];
+
+  if (mode === 'day') {
+    const statusMatch = selectorBlock.match(/<div[^>]+class="[^"]*\bstatus_select\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    if (statusMatch) {
+      const listChunk = statusMatch[1];
+      const liRe = /<li[^>]*>([\s\S]*?)<\/li>/gi;
+      let liM: RegExpExecArray | null;
+      while ((liM = liRe.exec(listChunk)) !== null) {
+        if (/option_tab_item/i.test(liM[0])) continue;
+        const inner = liM[1];
+        const aM = inner.match(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+        if (aM) {
+          const label = htmlToPlainText(aM[2]).replace(/\s+/g, ' ').trim();
+          if (label) {
+            dateOptions.push({ label, url: aM[1], active: false });
+          }
+        } else {
+          const pM = inner.match(/<p[^>]+class="[^"]*select[^"]*"[^>]*>([\s\S]*?)<\/p>/i);
+          if (pM) {
+            const label = htmlToPlainText(pM[1]).replace(/\s+/g, ' ').trim();
+            if (label) {
+              dateOptions.push({ label, url: targetUrl, active: true });
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Release-date mode: parse month links (/year/YYYY/mon/M) and season links (/season/XX)
+    const liRe = /<li[^>]*>([\s\S]*?)<\/li>/gi;
+    let liM: RegExpExecArray | null;
+    while ((liM = liRe.exec(selectorBlock)) !== null) {
+      const inner = liM[1];
+      if (/option_tab_item/i.test(liM[0])) continue;
+      const aM = inner.match(/<a[^>]+href="([^"]*announce\/list[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (aM) {
+        const href = aM[1];
+        const label = htmlToPlainText(aM[2]).replace(/\s+/g, ' ').trim();
+        if (!label) continue;
+        const isSelected = /class="[^"]*(?:select|selected|on)[^"]*"/i.test(liM[0]) || href === targetUrl;
+        if (/\/season\//i.test(href)) {
+          subDateOptions.push({ label, url: href, active: isSelected });
+        } else if (/\/mon\/\d+/i.test(href)) {
+          dateOptions.push({ label, url: href, active: isSelected });
+        }
+      } else {
+        const selM = inner.match(/<(?:p|span|strong)[^>]*class="[^"]*(?:select|on|current)[^"]*"[^>]*>([\s\S]*?)<\/(?:p|span|strong)>/i);
+        if (selM) {
+          const label = htmlToPlainText(selM[1]).replace(/\s+/g, ' ').trim();
+          if (!label) continue;
+          if (/(?:上旬|中旬|下旬|Early|Mid|Late|\(\d+)/i.test(label)) {
+            subDateOptions.push({ label, url: targetUrl, active: true });
+          } else if (/(?:\d+月|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i.test(label)) {
+            dateOptions.push({ label, url: targetUrl, active: true });
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Section title
+  const h3Match = html.match(/<h3[^>]+class="[^"]*work_update[^"]*"[^>]*>([\s\S]*?)<\/h3>/i);
+  const sectionTitle = h3Match
+    ? htmlToPlainText(h3Match[1]).replace(/\s+/g, ' ').trim()
+    : '';
+
+  // 3. Parse 2-column announce work cards
+  const works: StoreAnnounceWorkItem[] = [];
+  const seenWorkIds = new Set<string>();
+  const rightRankIdx = html.indexOf('right_module right_rank');
+  const mainChunk =
+    wrapIdx >= 0
+      ? html.slice(wrapIdx, rightRankIdx > wrapIdx ? rightRankIdx : undefined)
+      : html;
+
+  const itemParts = mainChunk.split(/<div[^>]+class="[^"]*\bn_worklist_item\b[^"]*"[^>]*>/i).slice(1);
+  for (const part of itemParts) {
+    if (works.length >= 80) break;
+    const idMatch = part.match(/product_id\/((?:RJ|VJ|BJ)\d+)/i) || part.match(/data-product_id="((?:RJ|VJ|BJ)\d+)"/i);
+    if (!idMatch) continue;
+    const workId = idMatch[1].toUpperCase();
+    if (seenWorkIds.has(workId)) continue;
+    seenWorkIds.add(workId);
+
+    const imgMatch =
+      part.match(/<img[^>]+class="[^"]*lazy[^"]*"[^>]+(?:data-src|src)="([^"]+)"/i) ||
+      part.match(/<img[^>]+src="([^"]*img\.dlsite\.jp[^"]+)"/i);
+    const coverUrl = normalizeUrl(imgMatch?.[1] || '');
+
+    const catMatch = part.match(/<div[^>]+class="[^"]*work_category\s+type_([A-Z0-9]+)[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const typeCode = catMatch?.[1] || '';
+    const categoryLabel = catMatch ? htmlToPlainText(catMatch[2]).trim() : '';
+
+    const expMatch = part.match(/<span[^>]+class="[^"]*expected_date[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const expectedDate = expMatch ? htmlToPlainText(expMatch[1]).replace(/\s+/g, ' ').trim() : '';
+
+    const badges: string[] = [];
+    const badgeRe = /<span[^>]+class="[^"]*icon_lead[^"]*"[^>]*>([\s\S]*?)<\/span>/gi;
+    let bm: RegExpExecArray | null;
+    while ((bm = badgeRe.exec(part)) !== null) {
+      const b = htmlToPlainText(bm[1]).trim();
+      if (b && !badges.includes(b)) badges.push(b);
+    }
+
+    const titleMatch = part.match(/<dt[^>]+class="[^"]*work_name[^"]*"[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    const productUrl = titleMatch?.[1] || `https://www.dlsite.com/${site}/announce/=/product_id/${workId}.html`;
+    const title = titleMatch ? htmlToPlainText(titleMatch[2]).trim() : workId;
+
+    const makerMatch = part.match(/<dd[^>]+class="[^"]*maker_name[^"]*"[^>]*>[\s\S]*?<a[^>]+href="([^"]*maker_id\/(RG\d+)\.html[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
+    const makerId = makerMatch?.[2]?.toUpperCase();
+    const circleName = makerMatch ? htmlToPlainText(makerMatch[3]).trim() : '';
+
+    const priceWrapMatch = part.match(/<dd[^>]+class="[^"]*work_price_wrap[^"]*"[^>]*>([\s\S]*?)<\/dd>/i);
+    const priceText = priceWrapMatch
+      ? htmlToPlainText(priceWrapMatch[1]).replace(/\s+/g, ' ').trim()
+      : '';
+
+    const textMatch = part.match(/<dd[^>]+class="[^"]*work_text[^"]*"[^>]*>([\s\S]*?)<\/dd>/i);
+    const description = textMatch ? htmlToPlainText(textMatch[1]).replace(/\s+/g, ' ').trim() : '';
+
+    const tags: string[] = [];
+    const genreBlockMatch = part.match(/<dd[^>]+class="[^"]*work_genre[^"]*"[^>]*>([\s\S]*?)<\/dd>/i);
+    if (genreBlockMatch) {
+      const tagRe = /<(?:span|a)[^>]*>([\s\S]*?)<\/(?:span|a)>/gi;
+      let tm: RegExpExecArray | null;
+      while ((tm = tagRe.exec(genreBlockMatch[1])) !== null) {
+        const t = htmlToPlainText(tm[1]).trim();
+        if (t && !tags.includes(t)) tags.push(t);
+      }
+    }
+
+    const hasTrial = /icon_TRI|体验版|体験版|Trial/i.test(part) && !/btn_free_sample\s+disabled/i.test(part);
+
+    works.push({
+      workId,
+      title,
+      circleName,
+      makerId,
+      siteId: site,
+      coverUrl,
+      productUrl,
+      categoryLabel,
+      workType: mapDlsiteTypeToWorkType(typeCode),
+      expectedDate,
+      badges,
+      priceText,
+      description,
+      tags,
+      hasTrial
+    });
+  }
+
+  // Hydrate wishlist counts via batch info ajax
+  if (works.length > 0) {
+    try {
+      const stats = await fetchBatchInfoAjax(
+        works.map((w) => w.workId),
+        site
+      );
+      for (const w of works) {
+        const st = stats[w.workId];
+        if (st && typeof st.wishlist_count === 'number') {
+          w.wishlistCount = st.wishlist_count;
+        }
+      }
+    } catch {
+      // ignore batch info errors
+    }
+  }
+
+  // 4. Parse right sidebar "7日预告排行榜" (up to 30 items)
+  const ranking: StoreAnnounceRankItem[] = [];
+  if (rightRankIdx >= 0) {
+    const rankChunk = html.slice(rightRankIdx, rightRankIdx + 120000);
+    const tableEnd = rankChunk.indexOf('</table>');
+    const rowsChunk = tableEnd > 0 ? rankChunk.slice(0, tableEnd) : rankChunk;
+    const trRe = /<tr[^>]+class="[^"]*\brank(\d+)\b[^"]*"[^>]*>([\s\S]*?)<\/tr>/gi;
+    let trM: RegExpExecArray | null;
+    while ((trM = trRe.exec(rowsChunk)) !== null) {
+      const rank = Number(trM[1]) || ranking.length + 1;
+      const rowHtml = trM[2];
+      const idM =
+        rowHtml.match(/data-product_id="((?:RJ|VJ|BJ)\d+)"/i) ||
+        rowHtml.match(/product_id\/((?:RJ|VJ|BJ)\d+)/i);
+      if (!idM) continue;
+      const workId = idM[1].toUpperCase();
+      const imgM = rowHtml.match(/<img[^>]+src="([^"]*img\.dlsite\.jp[^"]+)"/i);
+      const coverUrl = normalizeUrl(imgM?.[1] || '');
+      const nameM = rowHtml.match(/<dd[^>]+class="[^"]*work_name[^"]*"[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      const productUrl = nameM?.[1] || `https://www.dlsite.com/${site}/announce/=/product_id/${workId}.html`;
+      const title = nameM ? htmlToPlainText(nameM[2]).trim() : workId;
+      const circleM = rowHtml.match(/<dd[^>]+class="[^"]*circle_name[^"]*"[^>]*>[\s\S]*?<a[^>]+href="([^"]*maker_id\/(RG\d+)\.html[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
+      const makerId = circleM?.[2]?.toUpperCase();
+      const circleName = circleM ? htmlToPlainText(circleM[3]).trim() : '';
+
+      ranking.push({
+        rank,
+        workId,
+        title,
+        circleName,
+        makerId,
+        coverUrl,
+        productUrl,
+        siteId: site
+      });
+    }
+  }
+
+  return {
+    mode,
+    sectionTitle,
+    dateOptions,
+    subDateOptions: subDateOptions.length > 0 ? subDateOptions : undefined,
+    works,
+    ranking
+  };
 }
 
 function normalizeDlcMatchKey(raw: string): string {
@@ -1930,5 +2396,180 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
     scannedCircles,
     foundCount,
     itemsByParent: saved
+  };
+}
+
+function getTodayJstDateString(): string {
+  const jst = new Date(Date.now() + 9 * 3600 * 1000);
+  const y = jst.getUTCFullYear();
+  const m = String(jst.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(jst.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export async function fetchStoreReleaseCalendar(
+  site: StoreSite,
+  date?: string,
+  category: StoreCalendarCategory = 'all'
+): Promise<StoreCalendarPageData> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+  await syncDlsiteLocaleCookie();
+
+  const targetDate =
+    date && /^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? date.trim() : getTodayJstDateString();
+  const cdate = targetDate.slice(0, 7);
+  const catSeg =
+    category && category !== 'all' ? `/work_type_category/${encodeURIComponent(category)}` : '';
+  const targetUrl = `https://www.dlsite.com/${site}/new/=/date/${targetDate}/cdate/${cdate}${catSeg}/show_layout/2`;
+
+  const res = await session.defaultSession.fetch(targetUrl, {
+    credentials: 'include',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': getAcceptLanguageHeader()
+    }
+  });
+  if (!res.ok) {
+    throw new Error(`发售日历加载失败 (HTTP ${res.status})`);
+  }
+  const html = await res.text();
+
+  const headerMatch = html.match(/<h3[^>]+class="[^"]*work_update[^"]*"[^>]*>([\s\S]*?)<\/h3>/i);
+  const rawHeader = headerMatch ? htmlToPlainText(headerMatch[1]).replace(/\s+/g, ' ').trim() : '';
+  const countMatch = rawHeader.match(/[（(]\s*(\d+)/);
+
+  const works: StoreWorkItem[] = [];
+  const seenIds = new Set<string>();
+  const parts = html.split(/<div\s+class="n_worklist_item"/i);
+
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i].slice(0, 12000);
+    const idMatch = part.match(/data-product_id="([RVB]J\d{6,8})"/i) || part.match(/product_id\/([RVB]J\d{6,8})\.html/i);
+    if (!idMatch) continue;
+    const workId = idMatch[1].toUpperCase();
+    if (seenIds.has(workId)) continue;
+    seenIds.add(workId);
+
+    const rawName = part.match(/data-work_name="([^"]+)"/i)?.[1];
+    const linkTitle = part.match(/<dt[^>]+class="[^"]*work_name[^"]*"[^>]*>[\s\S]*?<a[^>]+title="([^"]+)"/i)?.[1];
+    const title = decodeHtmlEntities((rawName || linkTitle || workId).trim());
+
+    const makerId = part.match(/data-maker_id="(RG\d+)"/i)?.[1]?.toUpperCase() || '';
+    const makerLinkMatch = part.match(/<dd[^>]+class="[^"]*maker_name[^"]*"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i);
+    const circleName = makerLinkMatch ? htmlToPlainText(makerLinkMatch[1]).trim() : '';
+
+    const typeCode = (part.match(/data-work_type="([A-Z0-9]+)"/i)?.[1] || '').toUpperCase();
+    const catMatch = part.match(/<div[^>]+class="[^"]*work_category[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const categoryLabel = catMatch ? htmlToPlainText(catMatch[1]).trim() : '';
+
+    const thumbMatch =
+      part.match(/((?:https?:)?\/\/img\.dlsite\.jp\/(?:resize|modpub)\/images2\/[^'"\s)]+\.(?:jpg|webp|png))/i);
+    let coverUrl = thumbMatch ? thumbMatch[1] : '';
+    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+
+    const price = Number(part.match(/data-price="(\d+)"/i)?.[1] || 0);
+    const officialPrice = Number(part.match(/data-official_price="(\d+)"/i)?.[1] || price);
+    const discountRate =
+      officialPrice > 0 && price < officialPrice
+        ? Math.round(((officialPrice - price) / officialPrice) * 100)
+        : 0;
+
+    const periodMatch = part.match(/<span[^>]+class="[^"]*period_date[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const saleEndDate = periodMatch ? htmlToPlainText(periodMatch[1]).trim() : '';
+    const isExclusive = /type_exclusive/i.test(part);
+
+    const textMatch = part.match(/<dd[^>]+class="[^"]*work_text[^"]*"[^>]*>([\s\S]*?)<\/dd>/i);
+    const summary = textMatch ? htmlToPlainText(textMatch[1]).replace(/\s+/g, ' ').trim() : '';
+
+    const tags: string[] = [];
+    const tagBlock = part.match(/<div[^>]+class="[^"]*search_tag[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    if (tagBlock) {
+      const tagRe = /<a[^>]*>([\s\S]*?)<\/a>/gi;
+      let tm: RegExpExecArray | null;
+      while ((tm = tagRe.exec(tagBlock[1])) !== null) {
+        const tg = htmlToPlainText(tm[1]).trim();
+        if (tg && !tags.includes(tg)) tags.push(tg);
+      }
+    }
+
+    const optionsStr = (part.match(/data-options="([^"]*)"/i)?.[1] || '').toUpperCase();
+    const optTokens = optionsStr.split('#').filter(Boolean);
+    const aiType: 'none' | 'partial' | 'full' = optTokens.includes('AIG')
+      ? 'full'
+      : optTokens.includes('AIP')
+        ? 'partial'
+        : 'none';
+
+    const dlMatch = part.match(/class="[^"]*work_dl[^"]*"[^>]*>[\s\S]*?(\d[\d,]*)/i);
+    const dlCount = dlMatch ? Number(dlMatch[1].replace(/,/g, '')) : undefined;
+
+    const localWork = getWork(workId);
+    works.push({
+      workId,
+      title,
+      circleName,
+      makerId,
+      siteId: site,
+      workType: mapDlsiteTypeToWorkType(typeCode),
+      dlsiteTypeCode: typeCode,
+      coverUrl,
+      sampleImages: coverUrl ? [coverUrl] : [],
+      productUrl: `https://www.dlsite.com/${site}/work/=/product_id/${workId}.html`,
+      price,
+      officialPrice,
+      discountRate,
+      dlCount,
+      tags,
+      summary,
+      remoteUpdatedAt: targetDate,
+      isOwned: Boolean(localWork?.isOwned),
+      aiType,
+      categoryLabel,
+      saleEndDate,
+      isExclusive
+    });
+  }
+
+  // Batch hydrate CNY prices, accurate ratings, and sales counts via info/ajax
+  if (works.length > 0) {
+    const chunkSize = 80;
+    for (let offset = 0; offset < works.length; offset += chunkSize) {
+      const slice = works.slice(offset, offset + chunkSize);
+      try {
+        const stats = await fetchBatchInfoAjax(
+          slice.map((w) => w.workId),
+          site
+        );
+        for (const w of slice) {
+          const st = stats[w.workId];
+          if (!st) continue;
+          if (typeof st.price === 'number') w.price = st.price;
+          if (typeof st.official_price === 'number') w.officialPrice = st.official_price;
+          if (typeof st.discount_rate === 'number' && st.discount_rate > 0) w.discountRate = st.discount_rate;
+          if (st.locale_price?.zh_CN !== undefined) w.priceCny = Number(st.locale_price.zh_CN) || undefined;
+          if (st.locale_official_price?.zh_CN !== undefined) {
+            w.officialPriceCny = Number(st.locale_official_price.zh_CN) || undefined;
+          }
+          if (typeof st.dl_count === 'number') w.dlCount = st.dl_count;
+          if (typeof st.rate_average_2dp === 'number') w.rateAverage = st.rate_average_2dp;
+          if (typeof st.rate_count === 'number') w.rateCount = st.rate_count;
+        }
+      } catch {
+        // ignore chunk error
+      }
+    }
+  }
+
+  const [yStr, mStr, dStr] = targetDate.split('-');
+  const totalCount = countMatch ? Number(countMatch[1]) : works.length;
+  const sectionTitle = rawHeader || `${yStr}年 ${Number(mStr)}月${Number(dStr)}日 (${totalCount}部)`;
+
+  return {
+    date: targetDate,
+    totalCount,
+    sectionTitle,
+    works
   };
 }

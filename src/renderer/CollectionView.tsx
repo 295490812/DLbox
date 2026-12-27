@@ -18,10 +18,14 @@ interface CollectionViewProps {
   kind: 'wishlist' | 'cart';
   locale?: AppLocale;
   r18Enabled?: boolean;
+  syncToken?: number;
   onOpenLibraryWork: (workId: string) => void;
   onOpenStoreWork?: (work: StoreWorkItem) => void;
   onNotify?: (msg: string) => void;
   onCheckoutComplete?: () => void;
+  onWishlistSaleCountChange?: (count: number) => void;
+  onWishlistMutated?: () => void;
+  onCartMutated?: () => void;
 }
 
 type WishlistSort = 'recent' | 'release_d' | 'price_a' | 'price_d' | 'discount_d' | 'rate_d';
@@ -90,10 +94,14 @@ export default function CollectionView({
   kind,
   locale = 'zh-cn',
   r18Enabled = true,
+  syncToken = 0,
   onOpenLibraryWork,
   onOpenStoreWork,
   onNotify,
-  onCheckoutComplete
+  onCheckoutComplete,
+  onWishlistSaleCountChange,
+  onWishlistMutated,
+  onCartMutated
 }: CollectionViewProps) {
   const [items, setItems] = useState<StoreWorkItem[]>([]);
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
@@ -102,6 +110,13 @@ export default function CollectionView({
   const [totalCount, setTotalCount] = useState(0);
   const [coupons, setCoupons] = useState<OwnedCoupon[]>([]);
   const [loading, setLoading] = useState(false);
+  const [hasLoadedWishlist, setHasLoadedWishlist] = useState(false);
+
+  useEffect(() => {
+    if (kind !== 'wishlist' || !hasLoadedWishlist || !onWishlistSaleCountChange) return;
+    const saleCount = items.filter((it) => it.discountRate > 0).length;
+    onWishlistSaleCountChange(saleCount);
+  }, [kind, hasLoadedWishlist, items, onWishlistSaleCountChange]);
   const [removingId, setRemovingId] = useState('');
   const [cartAddingId, setCartAddingId] = useState('');
   const [cartedIds, setCartedIds] = useState<Set<string>>(() => new Set());
@@ -125,8 +140,8 @@ export default function CollectionView({
   const autoSubmittedRef = useRef(false);
   const completedNotifiedRef = useRef(false);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       if (kind === 'wishlist') {
         const [data, flags] = await Promise.all([
@@ -138,6 +153,7 @@ export default function CollectionView({
         setTotalCount(data.totalCount);
         setCoupons(data.coupons || []);
         setCartedIds(new Set(flags.cartIds.map((id) => id.toUpperCase())));
+        setHasLoadedWishlist(true);
       } else {
         const data = await window.dlsiteApi.fetchCartData();
         setCartItems(data.items);
@@ -146,7 +162,7 @@ export default function CollectionView({
         setTotalCount(data.items.length);
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -161,6 +177,12 @@ export default function CollectionView({
     setCheckoutLoading(false);
     void load();
   }, [kind]);
+
+  useEffect(() => {
+    if (syncToken > 0) {
+      void load(true);
+    }
+  }, [syncToken]);
 
   const startInAppCheckout = () => {
     if (selectedCartItems.length === 0) {
@@ -395,6 +417,8 @@ export default function CollectionView({
       if (res.ok) {
         setItems((prev) => prev.filter((it) => it.workId !== workId));
         setCartItems((prev) => prev.filter((it) => it.workId !== workId));
+        if (kind === 'wishlist') onWishlistMutated?.();
+        else onCartMutated?.();
       }
       onNotify?.(res.message);
     } finally {
@@ -482,6 +506,7 @@ export default function CollectionView({
           else next.add(upper);
           return next;
         });
+        onCartMutated?.();
       }
       onNotify?.(res.message);
     } finally {

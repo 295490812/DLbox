@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AppLocale,
   DlsiteClientApi,
   DownloadProgressEvent,
   SubtitleOverlayState,
@@ -11,6 +12,8 @@ const api: DlsiteClientApi = {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (partial) => ipcRenderer.invoke('settings:save', partial),
   testProxyConnection: () => ipcRenderer.invoke('settings:testProxy'),
+  getAppVersion: () => ipcRenderer.invoke('app:getVersion'),
+  checkAppUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
   pickFile: (title, filters) => ipcRenderer.invoke('dialog:pickFile', title, filters),
   pickFolder: (title) => ipcRenderer.invoke('dialog:pickFolder', title),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
@@ -36,6 +39,12 @@ const api: DlsiteClientApi = {
   fetchGenreList: (site) => ipcRenderer.invoke('store:genreList', site),
   fetchStoreCampaign: (site, campaignUrl, page, order) =>
     ipcRenderer.invoke('store:campaign', site, campaignUrl, page, order),
+  fetchStoreAnnounce: (site, mode, pageUrl) =>
+    ipcRenderer.invoke('store:announce', site, mode, pageUrl),
+  fetchStoreReleaseCalendar: (site, date, category) =>
+    ipcRenderer.invoke('store:releaseCalendar', site, date, category),
+  fetchStoreCategoryRanking: (site, category, limit) =>
+    ipcRenderer.invoke('store:categoryRanking', site, category, limit),
   fetchCircleProfile: (site, makerId, order, page, lang) =>
     ipcRenderer.invoke('store:circleProfile', site, makerId, order, page, lang),
   followCircle: (site, makerId) => ipcRenderer.invoke('store:followCircle', site, makerId),
@@ -87,6 +96,8 @@ const api: DlsiteClientApi = {
   clearDownloadHistory: () => ipcRenderer.invoke('downloads:clearHistory'),
   pauseDownload: (workId) => ipcRenderer.invoke('downloads:pause', workId),
   resumeDownload: (workId) => ipcRenderer.invoke('downloads:resume', workId),
+  cancelDownload: (workId) => ipcRenderer.invoke('downloads:cancel', workId),
+  fetchWorkFileSize: (workId) => ipcRenderer.invoke('work:fetchFileSize', workId),
   checkUpdate: (workId) => ipcRenderer.invoke('work:checkUpdate', workId),
   checkAllUpdates: () => ipcRenderer.invoke('work:checkAllUpdates'),
   uninstallWork: (workId, deleteSaves) => ipcRenderer.invoke('work:uninstall', workId, deleteSaves),
@@ -167,6 +178,12 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, open: boolean) => cb(open);
     ipcRenderer.on('subtitle:visibility', listener);
     return () => ipcRenderer.removeListener('subtitle:visibility', listener);
+  }
+  ,
+  onLocaleChanged: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, locale: AppLocale) => cb(locale);
+    ipcRenderer.on('settings:localeChanged', listener);
+    return () => ipcRenderer.removeListener('settings:localeChanged', listener);
   }
 };
 

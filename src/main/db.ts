@@ -72,6 +72,7 @@ export async function initDatabase(): Promise<void> {
       download_url TEXT DEFAULT '',
       parent_work_id TEXT DEFAULT '',
       versions_json TEXT DEFAULT '[]',
+      file_size TEXT DEFAULT '',
       created_at TEXT NOT NULL
     );
   `);
@@ -94,6 +95,11 @@ export async function initDatabase(): Promise<void> {
   }
   try {
     db.run("ALTER TABLE works ADD COLUMN versions_json TEXT DEFAULT '[]'");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.run("ALTER TABLE works ADD COLUMN file_size TEXT DEFAULT ''");
   } catch {
     // Column already exists
   }
@@ -205,6 +211,7 @@ interface RawWorkRow {
   download_url?: string;
   parent_work_id?: string;
   versions_json?: string;
+  file_size?: string;
   created_at: string;
 }
 
@@ -259,6 +266,7 @@ function mapRowToWork(row: RawWorkRow): WorkRecord {
     downloadUrl: row.download_url || '',
     parentWorkId: row.parent_work_id || '',
     versions,
+    fileSize: row.file_size || '',
     createdAt: row.created_at
   };
 }
@@ -314,6 +322,7 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
     downloadUrl: input.downloadUrl ?? existing?.downloadUrl ?? '',
     parentWorkId: input.parentWorkId ?? existing?.parentWorkId ?? '',
     versions: input.versions ?? existing?.versions ?? [],
+    fileSize: input.fileSize ?? existing?.fileSize ?? '',
     createdAt: existing?.createdAt ?? now
   };
 
@@ -323,8 +332,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       cover_url, product_url, tags_json, remote_version, remote_updated_at,
       installed_version, installed_at, install_dir, exe_path, use_locale_emulator,
       save_engine, save_source_path, save_last_synced_at, play_time_sec, last_played_at,
-      status, has_update, is_owned, library_category, download_url, parent_work_id, versions_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, has_update, is_owned, library_category, download_url, parent_work_id, versions_json, file_size, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       merged.workId,
       merged.title,
@@ -353,6 +362,7 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       merged.downloadUrl || '',
       merged.parentWorkId || '',
       JSON.stringify(merged.versions || []),
+      merged.fileSize || '',
       merged.createdAt
     ]
   );

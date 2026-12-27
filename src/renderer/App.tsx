@@ -49,6 +49,7 @@ import {
 import type {
   AppLocale,
   AppSettings,
+  AppUpdateCheckResult,
   DownloadHistoryItem,
   DownloadProgressEvent,
   LibraryCategory,
@@ -68,6 +69,7 @@ import type {
 } from '../shared/types';
 import CollectionView from './CollectionView';
 import { useGlobalAudio } from './AudioPlayerContext';
+import { useI18n } from './i18n';
 import LoginGate from './LoginGate';
 import MyPageView from './MyPageView';
 import { PlayMediaBrowser } from './PlayMediaBrowser';
@@ -305,6 +307,10 @@ function MainApp() {
   const [works, setWorks] = useState<WorkRecord[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const { setLocale: setI18nLocale } = useI18n();
+  const [appVersion, setAppVersion] = useState<string>('');
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
+  const [appUpdateResult, setAppUpdateResult] = useState<AppUpdateCheckResult | null>(null);
   const [cachedR18, setCachedR18] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('dlsite_last_r18_enabled');
@@ -346,6 +352,14 @@ function MainApp() {
     displayName: '未登录',
     avatarUrl: ''
   });
+  const [wishlistSaleCount, setWishlistSaleCount] = useState(0);
+  const [mountedCollections, setMountedCollections] = useState<{ wishlist: boolean; cart: boolean }>({
+    wishlist: false,
+    cart: false
+  });
+  const [wishlistSyncToken, setWishlistSyncToken] = useState(0);
+  const [cartSyncToken, setCartSyncToken] = useState(0);
+  const [storeFlagsSyncToken, setStoreFlagsSyncToken] = useState(0);
   const [upgrades, setUpgrades] = useState<UpgradeNotification[]>([]);
   const [myPageSubView, setMyPageSubView] = useState<'home' | 'upgrade'>('home');
   const [bellOpen, setBellOpen] = useState(false);
@@ -556,21 +570,23 @@ function MainApp() {
 
   useEffect(() => {
     (async () => {
-      const [s, list, login, profile, savedCols, dlHist, discDlcs] = await Promise.all([
+      const [s, list, login, savedCols, dlHist, discDlcs, ver] = await Promise.all([
         window.dlsiteApi.getSettings(),
         window.dlsiteApi.listWorks(),
         window.dlsiteApi.getLoginStatus(),
-        window.dlsiteApi.getUserProfile(),
         window.dlsiteApi.getCollections().catch(() => [] as LibraryCollection[]),
         window.dlsiteApi.getDownloadHistory().catch(() => [] as DownloadHistoryItem[]),
-        window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>))
+        window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>)),
+        window.dlsiteApi.getAppVersion().catch(() => '')
       ]);
       setSettings(s);
+      if (ver) setAppVersion(ver);
       setCollections(savedCols);
       setDownloadHistory(dlHist);
       setDiscoveredDlcsByParent(discDlcs);
       setCachedR18(s.r18Enabled);
       setCachedLocale(s.locale);
+      setI18nLocale(s.locale);
       try {
         window.localStorage.setItem('dlsite_last_r18_enabled', String(s.r18Enabled));
         window.localStorage.setItem('dlsite_last_locale', s.locale);
@@ -579,18 +595,55 @@ function MainApp() {
       }
       setWorks(list);
       setLoginStatus(login);
-      setUserProfile(profile);
       if (list.length > 0) setSelectedWorkId(list[0].workId);
       if (login.loggedIn) {
+        setUserProfile((prev) =>
+          prev.loggedIn ? prev : { ...prev, loggedIn: true, displayName: 'DLsite 用户' }
+        );
         window.dlsiteApi
           .fetchUpgradeNotifications()
           .then(setUpgrades)
           .catch(() => {});
+        window.dlsiteApi
+          .fetchWishlistData()
+          .then((data) => {
+            const count = (data?.items || []).filter((it) => !it.isOwned && it.discountRate > 0).length;
+            setWishlistSaleCount(count);
+          })
+          .catch(() => {});
       }
+      // Fetch full user profile (nickname, avatar, points) without blocking initial UI render
+      window.dlsiteApi
+        .getUserProfile()
+        .then((profile) => {
+          if (profile.loggedIn) {
+            setUserProfile(profile);
+            setLoginStatus((prev) => (prev.loggedIn ? prev : { ...prev, loggedIn: true }));
+            if (!login.loggedIn) {
+              window.dlsiteApi
+                .fetchWishlistData()
+                .then((data) => {
+                  const count = (data?.items || []).filter((it) => !it.isOwned && it.discountRate > 0).length;
+                  setWishlistSaleCount(count);
+                })
+                .catch(() => {});
+            }
+          } else if (!login.loggedIn) {
+            setUserProfile(profile);
+          }
+        })
+        .catch(() => {});
     })();
 
     const offProgress = window.dlsiteApi.onDownloadProgress((ev) => {
-      setProgressMap((prev) => ({ ...prev, [ev.workId]: ev }));
+      setProgressMap((prev) => {
+        if (ev.stage === 'cancelled') {
+          const next = { ...prev };
+          delete next[ev.workId];
+          return next;
+        }
+        return { ...prev, [ev.workId]: ev };
+      });
       if (ev.stage === 'done' || ev.stage === 'error') {
         void window.dlsiteApi.getDownloadHistory().then(setDownloadHistory).catch(() => {});
       }
@@ -642,6 +695,44 @@ function MainApp() {
     () => works.find((w) => w.workId === selectedWorkId) || null,
     [works, selectedWorkId]
   );
+
+  useEffect(() => {
+    if (activeTab === 'wishlist' && !mountedCollections.wishlist) {
+      setMountedCollections((prev) => (prev.wishlist ? prev : { ...prev, wishlist: true }));
+    } else if (activeTab === 'cart' && !mountedCollections.cart) {
+      setMountedCollections((prev) => (prev.cart ? prev : { ...prev, cart: true }));
+    }
+  }, [activeTab, mountedCollections.wishlist, mountedCollections.cart]);
+
+  const refreshWishlistSaleCountBg = () => {
+    window.dlsiteApi
+      .fetchWishlistData()
+      .then((data) => {
+        const count = (data?.items || []).filter((it) => !it.isOwned && it.discountRate > 0).length;
+        setWishlistSaleCount(count);
+      })
+      .catch(() => {});
+  };
+
+  const handleStoreWishlistMutated = () => {
+    setWishlistSyncToken((t) => t + 1);
+    if (!mountedCollections.wishlist) {
+      refreshWishlistSaleCountBg();
+    }
+  };
+
+  const handleStoreCartMutated = () => {
+    setCartSyncToken((t) => t + 1);
+  };
+
+  const fetchedFileSizeIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!selectedWork || selectedWork.fileSize) return;
+    if (!/^[RVB]J\d{6,8}$/i.test(selectedWork.workId)) return;
+    if (fetchedFileSizeIdsRef.current.has(selectedWork.workId)) return;
+    fetchedFileSizeIdsRef.current.add(selectedWork.workId);
+    void window.dlsiteApi.fetchWorkFileSize(selectedWork.workId).catch(() => {});
+  }, [selectedWork?.workId, selectedWork?.fileSize]);
 
   const { dlcParentById, dlcChildrenByParentId } = useMemo(() => {
     const byId = new Map<string, WorkRecord>();
@@ -1366,6 +1457,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     setSettings(updated);
     setCachedR18(updated.r18Enabled);
     setCachedLocale(updated.locale);
+    setI18nLocale(updated.locale);
     try {
       window.localStorage.setItem('dlsite_last_r18_enabled', String(updated.r18Enabled));
       window.localStorage.setItem('dlsite_last_locale', updated.locale);
@@ -1373,6 +1465,28 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
       // Ignore storage errors
     }
     showToast('设置已保存并生效');
+  };
+
+  const handleCheckAppUpdate = async () => {
+    if (checkingAppUpdate) return;
+    setCheckingAppUpdate(true);
+    try {
+      const res = await window.dlsiteApi.checkAppUpdate();
+      setAppUpdateResult(res);
+      if (res.currentVersion) setAppVersion(res.currentVersion);
+      if (res.ok && res.hasUpdate) {
+        showToast('发现新版本，已打开 GitHub 发布页');
+        await window.dlsiteApi.openExternal(res.releaseUrl);
+      } else if (res.ok) {
+        showToast(`当前已是最新版本 (v${res.currentVersion})`);
+      } else {
+        showToast('检测更新失败');
+      }
+    } catch {
+      showToast('检测更新失败');
+    } finally {
+      setCheckingAppUpdate(false);
+    }
   };
 
   const storeSite = effectiveR18 ? 'maniax' : 'home';
@@ -1744,6 +1858,14 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               onClick={() => setActiveTab('wishlist')}
             >
               收藏
+              {wishlistSaleCount > 0 && (
+                <span
+                  className="steam-tab-sale-badge"
+                  title={`收藏夹中有 ${wishlistSaleCount} 部作品正在打折`}
+                >
+                  {wishlistSaleCount}
+                </span>
+              )}
             </button>
             <button
               className={`steam-tab ${activeTab === 'cart' ? 'active' : ''}`}
@@ -1789,7 +1911,6 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               onClick={() => setActiveTab('library')}
             >
               库
-              <span className="steam-tab-count">{works.length}</span>
             </button>
           </nav>
 
@@ -1929,9 +2050,12 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             r18Enabled={effectiveR18}
             route={currentStoreRoute}
             reloadToken={storeReloadToken}
+            flagsSyncToken={storeFlagsSyncToken}
             ownedWorkIds={ownedWorkIds}
             installedTrialWorkIds={installedTrialWorkIds}
             onNavigate={navigateStore}
+            onWishlistMutated={handleStoreWishlistMutated}
+            onCartMutated={handleStoreCartMutated}
             onOpenInLibrary={(workId) => {
               setActiveTab('library', workId);
             }}
@@ -2089,6 +2213,17 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                     <Pause size={13} /> 暂停
                                   </>
                                 )}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                title="取消下载"
+                                onClick={async () => {
+                                  await window.dlsiteApi.cancelDownload(ev.workId);
+                                  showToast('已取消下载');
+                                }}
+                              >
+                                <X size={13} /> 取消
                               </button>
                             </div>
                           )}
@@ -3003,9 +3138,43 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                             )}
                           </>
                         ) : selectedWork.status === 'downloading' || selectedWork.status === 'extracting' ? (
-                          <button className="btn btn-primary" disabled>
-                            {progressMap[selectedWork.workId]?.message || '处理中...'}
-                          </button>
+                          (() => {
+                            const dlProg = progressMap[selectedWork.workId];
+                            const canTogglePause =
+                              selectedWork.status === 'downloading' && dlProg?.stage === 'downloading';
+                            if (!canTogglePause) {
+                              return (
+                                <button className="btn btn-primary" disabled>
+                                  {dlProg?.message || '处理中...'}
+                                </button>
+                              );
+                            }
+                            const pctText = dlProg.percent > 0 ? ` (${dlProg.percent}%)` : '';
+                            return (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                title={dlProg.paused ? '点击继续下载' : '点击暂停下载'}
+                                onClick={async () => {
+                                  if (dlProg.paused) {
+                                    await window.dlsiteApi.resumeDownload(selectedWork.workId);
+                                  } else {
+                                    await window.dlsiteApi.pauseDownload(selectedWork.workId);
+                                  }
+                                }}
+                              >
+                                {dlProg.paused ? (
+                                  <>
+                                    <Play size={15} /> 继续下载{pctText}
+                                  </>
+                                ) : (
+                                  <>
+                                    <Pause size={15} /> 暂停下载{pctText}
+                                  </>
+                                )}
+                              </button>
+                            );
+                          })()
                         ) : (
                           <button
                             className="btn btn-primary"
@@ -3063,6 +3232,21 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           : '未知'}
                       </span>
                     </div>
+
+                    {(() => {
+                      const sizeText =
+                        selectedWork.fileSize ||
+                        (progressMap[selectedWork.workId]?.totalBytes
+                          ? formatFileBytes(progressMap[selectedWork.workId].totalBytes)
+                          : '');
+                      if (!sizeText) return null;
+                      return (
+                        <div className="stat-block">
+                          <span className="stat-label">文件大小</span>
+                          <span className="stat-value">{sizeText}</span>
+                        </div>
+                      );
+                    })()}
 
                     {!isMediaBrowserWork(selectedWork) && (
                       <div className="game-manage-wrap" ref={gameManageRef}>
@@ -3607,42 +3791,70 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           </section>
         )}
 
-        {/* 4. WISHLIST TAB */}
-        {activeTab === 'wishlist' && (
-          <CollectionView
-            kind="wishlist"
-            locale={settings?.locale}
-            onOpenLibraryWork={(id) => {
-              setActiveTab('library', id);
-            }}
-            onOpenStoreWork={(work) => {
-              navigateStore({ kind: 'work', work });
-            }}
-            onNotify={showToast}
-          />
+        {/* 4. WISHLIST TAB (keep-alive once opened so switching tabs never reloads) */}
+        {mountedCollections.wishlist && (
+          <section
+            className="official-web-pane"
+            style={{ display: activeTab === 'wishlist' ? 'flex' : 'none' }}
+          >
+            <CollectionView
+              kind="wishlist"
+              locale={settings?.locale}
+              syncToken={wishlistSyncToken}
+              onOpenLibraryWork={(id) => {
+                setActiveTab('library', id);
+              }}
+              onOpenStoreWork={(work) => {
+                navigateStore({ kind: 'work', work });
+              }}
+              onNotify={showToast}
+              onWishlistSaleCountChange={setWishlistSaleCount}
+              onWishlistMutated={() => setStoreFlagsSyncToken((t) => t + 1)}
+              onCartMutated={() => {
+                setCartSyncToken((t) => t + 1);
+                setStoreFlagsSyncToken((t) => t + 1);
+              }}
+            />
+          </section>
         )}
 
-        {/* 5. CART TAB */}
-        {activeTab === 'cart' && (
-          <CollectionView
-            kind="cart"
-            locale={settings?.locale}
-            r18Enabled={effectiveR18}
-            onOpenLibraryWork={(id) => {
-              setActiveTab('library', id);
-            }}
-            onOpenStoreWork={(work) => {
-              navigateStore({ kind: 'work', work });
-            }}
-            onNotify={showToast}
-            onCheckoutComplete={() => {
-              window.dlsiteApi.getUserProfile().then(setUserProfile).catch(() => {});
-              window.dlsiteApi
-                .syncOwnedLibrary()
-                .then(() => refreshLibrary())
-                .catch(() => {});
-            }}
-          />
+        {/* 5. CART TAB (keep-alive once opened so switching tabs never reloads) */}
+        {mountedCollections.cart && (
+          <section
+            className="official-web-pane"
+            style={{ display: activeTab === 'cart' ? 'flex' : 'none' }}
+          >
+            <CollectionView
+              kind="cart"
+              locale={settings?.locale}
+              r18Enabled={effectiveR18}
+              syncToken={cartSyncToken}
+              onOpenLibraryWork={(id) => {
+                setActiveTab('library', id);
+              }}
+              onOpenStoreWork={(work) => {
+                navigateStore({ kind: 'work', work });
+              }}
+              onNotify={showToast}
+              onCartMutated={() => {
+                setWishlistSyncToken((t) => t + 1);
+                setStoreFlagsSyncToken((t) => t + 1);
+              }}
+              onCheckoutComplete={() => {
+                window.dlsiteApi.getUserProfile().then(setUserProfile).catch(() => {});
+                window.dlsiteApi
+                  .syncOwnedLibrary()
+                  .then(() => refreshLibrary())
+                  .catch(() => {});
+                setWishlistSyncToken((t) => t + 1);
+                setCartSyncToken((t) => t + 1);
+                setStoreFlagsSyncToken((t) => t + 1);
+                if (!mountedCollections.wishlist) {
+                  refreshWishlistSaleCountBg();
+                }
+              }}
+            />
+          </section>
         )}
 
         {/* SETTINGS TAB */}
@@ -3811,6 +4023,85 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   </button>
                 </div>
               </div>
+            </div>
+
+            <div className="card">
+              <h3 className="card-title">
+                <RefreshCw size={16} /> 关于与更新
+              </h3>
+              <div className="form-group">
+                <span className="form-label">当前版本</span>
+                <div className="input-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      fontSize: 14,
+                      padding: '6px 12px',
+                      borderRadius: 6,
+                      background: 'var(--bg-subtle, rgba(148,163,184,0.12))'
+                    }}
+                  >
+                    DLbox v{appVersion || '0.2.0'}
+                  </span>
+                  <button
+                    className="btn btn-primary"
+                    disabled={checkingAppUpdate}
+                    onClick={() => void handleCheckAppUpdate()}
+                  >
+                    <RefreshCw size={14} className={checkingAppUpdate ? 'spin' : ''} />{' '}
+                    {checkingAppUpdate ? '正在检测更新...' : '检测更新'}
+                  </button>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() =>
+                      void window.dlsiteApi.openExternal('https://github.com/295490812/DLbox')
+                    }
+                  >
+                    <ExternalLink size={14} /> 前往 GitHub 仓库
+                  </button>
+                </div>
+              </div>
+
+              {appUpdateResult && (
+                <div
+                  style={{
+                    marginTop: 10,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    fontSize: 13,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    background: appUpdateResult.hasUpdate
+                      ? 'rgba(56, 189, 248, 0.14)'
+                      : appUpdateResult.ok
+                        ? 'rgba(34, 197, 94, 0.12)'
+                        : 'rgba(239, 68, 68, 0.12)',
+                    border: appUpdateResult.hasUpdate
+                      ? '1px solid rgba(56, 189, 248, 0.35)'
+                      : appUpdateResult.ok
+                        ? '1px solid rgba(34, 197, 94, 0.3)'
+                        : '1px solid rgba(239, 68, 68, 0.3)'
+                  }}
+                >
+                  <span>
+                    {appUpdateResult.ok && appUpdateResult.hasUpdate
+                      ? `发现新版本 v${appUpdateResult.latestVersion}（当前 v${appUpdateResult.currentVersion}）`
+                      : appUpdateResult.ok
+                        ? `当前已是最新版本 (v${appUpdateResult.currentVersion})`
+                        : `检测更新失败${appUpdateResult.error ? ` (${appUpdateResult.error})` : ''}`}
+                  </span>
+                  {(appUpdateResult.hasUpdate || !appUpdateResult.ok) && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void window.dlsiteApi.openExternal(appUpdateResult.releaseUrl)}
+                    >
+                      <ExternalLink size={13} /> 前往 GitHub 下载
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </section>
         )}

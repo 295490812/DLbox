@@ -3,8 +3,10 @@ import {
   BookOpen,
   Calendar,
   Check,
+  ChevronLeft,
   ChevronRight,
   Clock,
+  Crown,
   Download,
   ExternalLink,
   Eye,
@@ -41,6 +43,10 @@ import type {
   AppLocale,
   StoreAgeCategory,
   StoreAiFilter,
+  StoreAnnouncePageData,
+  StoreAnnounceWorkItem,
+  StoreCalendarCategory,
+  StoreCalendarPageData,
   StoreCampaignBanner,
   StoreCampaignPageData,
   StoreCircleProfile,
@@ -277,6 +283,7 @@ interface StoreViewProps {
   r18Enabled?: boolean;
   route: StoreRoute;
   reloadToken: number;
+  flagsSyncToken?: number;
   ownedWorkIds: Set<string>;
   installedTrialWorkIds?: Set<string>;
   onNavigate: (next: StoreRoute) => void;
@@ -286,6 +293,8 @@ interface StoreViewProps {
   onChangeLocale?: (next: AppLocale) => void;
   onToggleR18?: (next: boolean) => void;
   onNotify?: (msg: string) => void;
+  onWishlistMutated?: () => void;
+  onCartMutated?: () => void;
 }
 
 const FLOOR_TABS: { key: StoreFloor; label: string }[] = [
@@ -494,6 +503,7 @@ export default function StoreView({
   r18Enabled = true,
   route,
   reloadToken,
+  flagsSyncToken = 0,
   ownedWorkIds,
   installedTrialWorkIds,
   onNavigate,
@@ -502,7 +512,9 @@ export default function StoreView({
   onOpenCienUrl,
   onChangeLocale,
   onToggleR18,
-  onNotify
+  onNotify,
+  onWishlistMutated,
+  onCartMutated
 }: StoreViewProps) {
   const activeFloor: StoreFloor = route.floor || 'doujin';
   const currentSubTabs = FLOOR_SUB_TABS[activeFloor] || FLOOR_SUB_TABS.doujin;
@@ -555,6 +567,60 @@ export default function StoreView({
 
   // Feed & pagination state
   const [homeData, setHomeData] = useState<StoreHomeData | null>(null);
+  const [announceData, setAnnounceData] = useState<StoreAnnouncePageData | null>(null);
+  const [announceMode, setAnnounceMode] = useState<'day' | 'release'>('day');
+  const [announcePageUrl, setAnnouncePageUrl] = useState<string>('');
+  const [announceRankTab, setAnnounceRankTab] = useState<0 | 1 | 2>(0);
+  const todayJstStr = useMemo(() => {
+    const jst = new Date(Date.now() + 9 * 3600 * 1000);
+    const y = jst.getUTCFullYear();
+    const m = String(jst.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(jst.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }, []);
+  const [calendarDate, setCalendarDate] = useState<string>(() => {
+    const jst = new Date(Date.now() + 9 * 3600 * 1000);
+    const y = jst.getUTCFullYear();
+    const m = String(jst.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(jst.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  });
+  const [calendarViewYm, setCalendarViewYm] = useState<{ year: number; month: number }>(() => {
+    const jst = new Date(Date.now() + 9 * 3600 * 1000);
+    return { year: jst.getUTCFullYear(), month: jst.getUTCMonth() + 1 };
+  });
+  const [calendarCategory, setCalendarCategory] = useState<StoreCalendarCategory>('all');
+  const [calendarData, setCalendarData] = useState<StoreCalendarPageData | null>(null);
+  const [categoryRanking, setCategoryRanking] = useState<StoreWorkItem[]>([]);
+  const categoryRankTrackRef = useRef<HTMLDivElement | null>(null);
+  const storeRouteCacheRef = useRef<Map<string, { ts: number; payload: any }>>(new Map());
+  const lastReloadTokenRef = useRef<number>(reloadToken);
+  const [campaignSlideIdx, setCampaignSlideIdx] = useState(0);
+  const [campaignHovered, setCampaignHovered] = useState(false);
+
+  const homeCampaigns = useMemo(() => {
+    if (homeData?.campaigns && homeData.campaigns.length > 0) return homeData.campaigns;
+    return homeData?.campaign ? [homeData.campaign] : [];
+  }, [homeData]);
+
+  useEffect(() => {
+    setCampaignSlideIdx(0);
+  }, [site, activeFloor, homeCampaigns.length]);
+
+  useEffect(() => {
+    if (route.kind !== 'top' || activeFloor !== 'doujin' || homeCampaigns.length <= 1 || campaignHovered) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setCampaignSlideIdx((prev) => (prev + 1) % homeCampaigns.length);
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [route.kind, activeFloor, homeCampaigns.length, campaignHovered]);
+
+  // Reset announce sub-URL when switching between maniax (R18) and home (All-Ages)
+  useEffect(() => {
+    setAnnouncePageUrl('');
+  }, [site]);
   const [campaignData, setCampaignData] = useState<StoreCampaignPageData | null>(null);
   const [campaignOrder, setCampaignOrder] = useState<StoreSortOrder>('trend');
   const [campaignPage, setCampaignPage] = useState(1);
@@ -595,7 +661,19 @@ export default function StoreView({
     });
   };
   const filterVisibleWorks = (items: StoreWorkItem[]) =>
-    hideOwned ? items.filter((item) => !(item.isOwned || ownedWorkIds.has(item.workId))) : items;
+    items.filter((item) => {
+      if (hideOwned && (item.isOwned || ownedWorkIds.has(item.workId))) {
+        return false;
+      }
+      if (aiDisplayMode === 'exclude_ai') {
+        if (item.aiType === 'full' || item.siteId === 'ai') return false;
+      } else if (aiDisplayMode === 'exclude_partial_ai') {
+        if (item.aiType === 'full' || item.aiType === 'partial' || item.siteId === 'ai') {
+          return false;
+        }
+      }
+      return true;
+    });
 
   const [autoTranslate, setAutoTranslate] = useState<boolean>(() => {
     try {
@@ -764,7 +842,7 @@ export default function StoreView({
     return () => {
       cancelled = true;
     };
-  }, [reloadToken]);
+  }, [reloadToken, flagsSyncToken]);
 
   useEffect(() => {
     if (mainRef.current) {
@@ -870,25 +948,122 @@ export default function StoreView({
     setPage(1);
     setHasMore(true);
 
+    const isForcedReload = reloadToken !== lastReloadTokenRef.current;
+    if (isForcedReload) {
+      lastReloadTokenRef.current = reloadToken;
+    }
+
+    const cacheKey = JSON.stringify({
+      site,
+      activeFloor,
+      locale,
+      route,
+      aiDisplayMode,
+      announceMode: route.kind === 'category' && route.mode === 'announce' ? announceMode : undefined,
+      announcePageUrl: route.kind === 'category' && route.mode === 'announce' ? announcePageUrl : undefined,
+      calendarDate: route.kind === 'category' && route.mode === 'calendar' ? calendarDate : undefined,
+      calendarCategory: route.kind === 'category' && route.mode === 'calendar' ? calendarCategory : undefined
+    });
+
+    const CACHE_TTL_MS = 5 * 60 * 1000;
+    const cacheableKind =
+      route.kind === 'top' || route.kind === 'category';
+
+    if (cacheableKind && !isForcedReload) {
+      const cached = storeRouteCacheRef.current.get(cacheKey);
+      if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
+        setError('');
+        setLoading(false);
+        if (route.kind === 'top') {
+          setHomeData(cached.payload);
+        } else if (route.kind === 'category') {
+          if (route.mode === 'announce' || route.mode === 'announce_ranking') {
+            setAnnounceData(cached.payload);
+          } else if (route.mode === 'calendar') {
+            setCalendarData(cached.payload);
+          } else {
+            setListItems(cached.payload.items);
+            setCategoryRanking(cached.payload.rankItems);
+            setHasMore(cached.payload.items.length >= 20);
+          }
+        }
+        return;
+      }
+    }
+
+    const saveCache = (payload: any) => {
+      const map = storeRouteCacheRef.current;
+      if (map.size >= 40) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey) map.delete(oldestKey);
+      }
+      map.set(cacheKey, { ts: Date.now(), payload });
+    };
+
     (async () => {
       setLoading(true);
       setError('');
       try {
         if (route.kind === 'top') {
           const data = await window.dlsiteApi.fetchStoreHome(site, activeFloor);
-          if (!cancelled) setHomeData(data);
-        } else if (route.kind === 'category') {
-          const items = await window.dlsiteApi.fetchStoreFeed(site, route.mode, undefined, {
-            ...route.filters,
-            floor: activeFloor,
-            excludeAi: aiDisplayMode !== 'all',
-            excludePartialAi: aiDisplayMode === 'exclude_partial_ai',
-            aiFilter: aiDisplayMode !== 'all' ? 'exclude_ai' : 'all',
-            page: 1
-          });
           if (!cancelled) {
-            setListItems(items);
-            setHasMore(items.length >= 20);
+            setHomeData(data);
+            saveCache(data);
+          }
+        } else if (route.kind === 'category') {
+          if (route.mode === 'announce' || route.mode === 'announce_ranking') {
+            const data = await window.dlsiteApi.fetchStoreAnnounce(
+              site,
+              route.mode === 'announce_ranking' ? 'day' : announceMode,
+              route.mode === 'announce_ranking' ? undefined : announcePageUrl || undefined
+            );
+            if (!cancelled) {
+              setAnnounceData(data);
+              saveCache(data);
+            }
+          } else if (route.mode === 'calendar') {
+            const data = await window.dlsiteApi.fetchStoreReleaseCalendar(
+              site,
+              calendarDate,
+              calendarCategory
+            );
+            if (!cancelled) {
+              setCalendarData(data);
+              saveCache(data);
+            }
+          } else {
+            const isRankableCategory =
+              activeFloor === 'doujin' &&
+              (route.mode === 'game' ||
+                route.mode === 'video' ||
+                route.mode === 'voice' ||
+                route.mode === 'comic' ||
+                route.mode === 'cg');
+            const [items, rankItems] = await Promise.all([
+              window.dlsiteApi.fetchStoreFeed(site, route.mode, undefined, {
+                ...route.filters,
+                floor: activeFloor,
+                excludeAi: aiDisplayMode !== 'all',
+                excludePartialAi: aiDisplayMode === 'exclude_partial_ai',
+                aiFilter: aiDisplayMode !== 'all' ? 'exclude_ai' : 'all',
+                page: 1
+              }),
+              isRankableCategory
+                ? window.dlsiteApi
+                    .fetchStoreCategoryRanking(
+                      site,
+                      route.mode as 'game' | 'video' | 'voice' | 'comic' | 'cg',
+                      20
+                    )
+                    .catch(() => [] as StoreWorkItem[])
+                : Promise.resolve([] as StoreWorkItem[])
+            ]);
+            if (!cancelled) {
+              setListItems(items);
+              setCategoryRanking(rankItems);
+              setHasMore(items.length >= 20);
+              saveCache({ items, rankItems });
+            }
           }
         } else if (route.kind === 'search') {
           const items = await window.dlsiteApi.fetchStoreFeed(site, 'search', route.query, {
@@ -946,7 +1121,20 @@ export default function StoreView({
     return () => {
       cancelled = true;
     };
-  }, [site, route, reloadToken, circleOrder, circleLang, campaignOrder, aiDisplayMode]);
+  }, [
+    site,
+    route,
+    locale,
+    reloadToken,
+    circleOrder,
+    circleLang,
+    campaignOrder,
+    aiDisplayMode,
+    announceMode,
+    announcePageUrl,
+    calendarDate,
+    calendarCategory
+  ]);
 
   const handleLoadMoreCampaign = async () => {
     if (route.kind !== 'campaign' || !campaignData || campaignLoadingMore || !campaignData.hasMore) {
@@ -1177,11 +1365,11 @@ export default function StoreView({
       }
       const label =
         next === 'all'
-          ? '显示 AI 作品'
+          ? '全部作品'
           : next === 'exclude_ai'
-            ? '排除 AI 生成作品'
-            : '排除 AI 生成及部分使用 AI';
-      onNotify?.(`全局 AI 筛选：${label}`);
+            ? '部分 AI'
+            : '无 AI';
+      onNotify?.(`AI：${label}`);
       return next;
     });
   };
@@ -1507,6 +1695,7 @@ export default function StoreView({
           else next.add(id);
           return next;
         });
+        onCartMutated?.();
       }
       onNotify?.(res.message);
     } finally {
@@ -1532,6 +1721,7 @@ export default function StoreView({
           else next.add(id);
           return next;
         });
+        onWishlistMutated?.();
       }
       onNotify?.(res.message);
     } finally {
@@ -1800,21 +1990,68 @@ export default function StoreView({
               onClick={cycleGlobalAiMode}
               title={
                 aiDisplayMode === 'all'
-                  ? '全局 AI 筛选：显示 AI 作品（点击切换为排除 AI 生成作品）'
+                  ? 'AI：全部作品'
                   : aiDisplayMode === 'exclude_ai'
-                    ? '全局 AI 筛选：排除 AI 生成作品（点击切换为排除 AI 及部分使用 AI）'
-                    : '全局 AI 筛选：排除 AI 及部分使用 AI（点击切换为显示 AI 作品）'
+                    ? 'AI：部分 AI'
+                    : 'AI：无 AI'
               }
               aria-label="全局切换 AI 作品显示模式"
             >
-              <span>AI</span>
+              {aiDisplayMode === 'exclude_ai' ? (
+                <svg
+                  className="dl-ai-split-svg"
+                  viewBox="0 0 32 32"
+                  width="32"
+                  height="32"
+                  aria-hidden="true"
+                >
+                  <defs>
+                    <clipPath id="dl-ai-tl">
+                      <polygon points="0,0 32,0 0,32" />
+                    </clipPath>
+                    <clipPath id="dl-ai-br">
+                      <polygon points="32,0 32,32 0,32" />
+                    </clipPath>
+                  </defs>
+                  <circle cx="16" cy="16" r="15" fill="#ffffff" />
+                  <circle cx="16" cy="16" r="15" fill="#f47272" clipPath="url(#dl-ai-tl)" />
+                  <text
+                    x="16"
+                    y="20.5"
+                    textAnchor="middle"
+                    fontSize="12.5"
+                    fontWeight="800"
+                    fontFamily="system-ui, -apple-system, sans-serif"
+                    fill="#ffffff"
+                    clipPath="url(#dl-ai-tl)"
+                  >
+                    AI
+                  </text>
+                  <text
+                    x="16"
+                    y="20.5"
+                    textAnchor="middle"
+                    fontSize="12.5"
+                    fontWeight="800"
+                    fontFamily="system-ui, -apple-system, sans-serif"
+                    fill="#e05a5a"
+                    clipPath="url(#dl-ai-br)"
+                  >
+                    AI
+                  </text>
+                  <line x1="5" y1="27" x2="27" y2="5" stroke="#f47272" strokeWidth="1.5" />
+                  <circle cx="16" cy="16" r="15" fill="none" stroke="#e86868" strokeWidth="1.2" />
+                </svg>
+              ) : (
+                <span>AI</span>
+              )}
             </button>
 
             <button
               type="button"
               className={`dl-icon-circle-btn dl-icon-r18-btn ${r18Enabled ? 'active-r18' : 'active-safe'}`}
               onClick={() => onToggleR18?.(!r18Enabled)}
-              title={r18Enabled ? '当前为 R18 分区，点击切换为全年龄' : '当前为全年龄分区，点击开启 R18'}
+              title={r18Enabled ? 'R18（点击切全年龄）' : '全年龄（点击切 R18）'}
               aria-label="切换 R18 或全年龄分区"
             >
               <span>{r18Enabled ? '18' : '全'}</span>
@@ -2640,24 +2877,40 @@ export default function StoreView({
                 <span>{route.work.workId}</span>
               </div>
 
+              {(() => {
+                const isAnnounceWork = Boolean(
+                  workDetail?.isAnnounce || route.work.productUrl.includes('/announce/')
+                );
+                const resolvedCover = activeImage || workDetail?.coverUrl || route.work.coverUrl;
+                const resolvedSamples =
+                  (workDetail?.sampleImages?.length
+                    ? workDetail.sampleImages
+                    : route.work.sampleImages) || [];
+                const resolvedTitle =
+                  (workDetail?.title && workDetail.title !== route.work.workId
+                    ? workDetail.title
+                    : '') ||
+                  route.work.title ||
+                  route.work.workId;
+                return (
               <div className="dl-detail-header">
                 <div className="dl-detail-media">
                   <div className="dl-detail-main-img-wrap">
                     <img
                       className="dl-detail-main-img"
-                      src={activeImage || route.work.coverUrl}
-                      alt={route.work.title}
+                      src={resolvedCover}
+                      alt={resolvedTitle}
                     />
                   </div>
-                  {route.work.sampleImages && route.work.sampleImages.length > 0 && (
+                  {resolvedSamples.length > 0 && (
                     <div className="dl-detail-thumbs">
-                      {[route.work.coverUrl, ...route.work.sampleImages]
+                      {[workDetail?.coverUrl || route.work.coverUrl, ...resolvedSamples]
                         .filter(Boolean)
                         .slice(0, 8)
                         .map((imgUrl, idx) => (
                           <button
                             key={`${imgUrl}-${idx}`}
-                            className={`dl-thumb-btn ${(activeImage || route.work.coverUrl) === imgUrl ? 'active' : ''}`}
+                            className={`dl-thumb-btn ${resolvedCover === imgUrl ? 'active' : ''}`}
                             onClick={() => setActiveImage(imgUrl)}
                           >
                             <img src={imgUrl} alt={`预览 ${idx + 1}`} />
@@ -2671,6 +2924,9 @@ export default function StoreView({
                   <div className="dl-detail-badges">
                     <span className="dl-detail-id">{route.work.workId}</span>
                     <span className="dl-detail-type">{TYPE_BADGE[route.work.workType]}</span>
+                    {isAnnounceWork && (
+                      <span className="dl-detail-announce-badge">发售预告</span>
+                    )}
                     {route.work.discountRate > 0 && (
                       <span className="dl-detail-off">{route.work.discountRate}% OFF</span>
                     )}
@@ -2679,13 +2935,13 @@ export default function StoreView({
                   <h1 className="dl-detail-title">
                     {showTranslated && translatedDetail?.title
                       ? translatedDetail.title
-                      : workDetail?.title || route.work.title}
+                      : resolvedTitle}
                   </h1>
                   {showTranslated &&
                     translatedDetail?.title &&
-                    translatedDetail.title !== (workDetail?.title || route.work.title) && (
+                    translatedDetail.title !== resolvedTitle && (
                       <div className="dl-detail-orig-title">
-                        原文：{workDetail?.title || route.work.title}
+                        原文：{resolvedTitle}
                       </div>
                     )}
 
@@ -2704,16 +2960,45 @@ export default function StoreView({
                     </button>
                   )}
 
-                  <div className="dl-detail-price-box">
-                    <div className="dl-detail-price-main">
-                      {formatPrice(route.work, locale).current}
-                    </div>
-                    {formatPrice(route.work, locale).original && (
-                      <div className="dl-detail-price-old">
-                        原价 {formatPrice(route.work, locale).original}
+                  {isAnnounceWork ? (
+                    <div className="dl-detail-price-box dl-detail-announce-box">
+                      <div className="dl-detail-announce-rows">
+                        <div className="dl-detail-announce-row">
+                          <span className="dl-detail-announce-key">预定发售日期</span>
+                          <span className="dl-detail-announce-date">
+                            {workDetail?.expectedReleaseDate ||
+                              route.work.remoteUpdatedAt ||
+                              '未定'}
+                          </span>
+                        </div>
+                        <div className="dl-detail-announce-row">
+                          <span className="dl-detail-announce-key">预定价格</span>
+                          <span className="dl-detail-announce-price">
+                            {workDetail?.expectedPriceText ||
+                              (route.work.price > 0
+                                ? formatPrice(route.work, locale).current
+                                : '未定')}
+                          </span>
+                        </div>
                       </div>
-                    )}
-                  </div>
+                      {typeof workDetail?.wishlistCount === 'number' && (
+                        <div className="dl-detail-announce-stat">
+                          收藏数：{workDetail.wishlistCount.toLocaleString()}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="dl-detail-price-box">
+                      <div className="dl-detail-price-main">
+                        {formatPrice(route.work, locale).current}
+                      </div>
+                      {formatPrice(route.work, locale).original && (
+                        <div className="dl-detail-price-old">
+                          原价 {formatPrice(route.work, locale).original}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="dl-detail-actions">
                     {route.work.isOwned || ownedWorkIds.has(route.work.workId) ? (
@@ -2722,6 +3007,27 @@ export default function StoreView({
                         onClick={() => onOpenInLibrary(route.work.workId)}
                       >
                         <Library size={15} /> 在库中查看 / 安装
+                      </button>
+                    ) : isAnnounceWork ? (
+                      <button
+                        className="btn dl-detail-wish-primary-btn"
+                        disabled={busyActionKey === `wish:${route.work.workId.toUpperCase()}`}
+                        onClick={(e) => void handleToggleWishlist(e, route.work.workId)}
+                        title={
+                          wishedIds.has(route.work.workId.toUpperCase())
+                            ? '点击取消收藏'
+                            : '添加至收藏夹'
+                        }
+                      >
+                        <Star
+                          size={15}
+                          fill={
+                            wishedIds.has(route.work.workId.toUpperCase()) ? '#fbc600' : 'none'
+                          }
+                        />
+                        {wishedIds.has(route.work.workId.toUpperCase())
+                          ? '已添加至收藏夹'
+                          : '添加至收藏夹'}
                       </button>
                     ) : (
                       <>
@@ -2849,6 +3155,8 @@ export default function StoreView({
                   )}
                 </div>
               </div>
+                );
+              })()}
 
               {/* DLsite-style 2-Column Rich Detail Body */}
               <div className="dl-detail-body-grid">
@@ -3518,58 +3826,117 @@ export default function StoreView({
           ) : route.kind === 'top' ? (
             /* Native DLsite TOP Homepage */
             <div className="dl-home-sections">
-              {activeFloor === 'doujin' && homeData?.campaign && (
-                <div
-                  className="dl-campaign-steam-banner"
-                  style={{ backgroundColor: homeData.campaign.bgColor || '#4d0a35' }}
-                  onClick={() =>
-                    onNavigate({
-                      kind: 'campaign',
-                      floor: 'doujin',
-                      campaignUrl: homeData.campaign!.url,
-                      campaign: homeData.campaign!
-                    })
-                  }
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onNavigate({
-                        kind: 'campaign',
-                        floor: 'doujin',
-                        campaignUrl: homeData.campaign!.url,
-                        campaign: homeData.campaign!
-                      });
-                    }
-                  }}
-                >
-                  {(homeData.campaign.heroImageUrl || homeData.campaign.bannerImageUrl) && (
-                    <img
-                      className="dl-campaign-steam-bg"
-                      src={homeData.campaign.heroImageUrl || homeData.campaign.bannerImageUrl}
-                      alt={homeData.campaign.title}
-                    />
-                  )}
-                  <div className="dl-campaign-steam-scrim" />
-                  <div className="dl-campaign-steam-content">
-                    <div className="dl-campaign-steam-text">
-                      {homeData.campaign.subcopy && (
-                        <div className="dl-campaign-steam-sub">{homeData.campaign.subcopy}</div>
-                      )}
-                      <div className="dl-campaign-steam-title">{homeData.campaign.title}</div>
-                      {(homeData.campaign.periodText || homeData.campaign.limitText) && (
-                        <div className="dl-campaign-steam-period">
-                          {homeData.campaign.periodText || homeData.campaign.limitText}
+              {activeFloor === 'doujin' && homeCampaigns.length > 0 && (() => {
+                const safeIdx = campaignSlideIdx % homeCampaigns.length;
+                return (
+                  <div
+                    className={`dl-campaign-carousel ${homeCampaigns.length > 1 ? 'has-multi' : ''}`}
+                    onMouseEnter={() => setCampaignHovered(true)}
+                    onMouseLeave={() => setCampaignHovered(false)}
+                  >
+                    <div
+                      className="dl-campaign-carousel-track"
+                      style={{ transform: `translateX(-${safeIdx * 100}%)` }}
+                    >
+                      {homeCampaigns.map((camp) => (
+                        <div
+                          key={camp.url}
+                          className="dl-campaign-steam-banner dl-campaign-carousel-slide"
+                          style={{ backgroundColor: camp.bgColor || '#4d0a35' }}
+                          onClick={() =>
+                            onNavigate({
+                              kind: 'campaign',
+                              floor: 'doujin',
+                              campaignUrl: camp.url,
+                              campaign: camp
+                            })
+                          }
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onNavigate({
+                                kind: 'campaign',
+                                floor: 'doujin',
+                                campaignUrl: camp.url,
+                                campaign: camp
+                              });
+                            }
+                          }}
+                        >
+                          {(camp.heroImageUrl || camp.bannerImageUrl) && (
+                            <img
+                              className="dl-campaign-steam-bg"
+                              src={camp.heroImageUrl || camp.bannerImageUrl}
+                              alt={camp.title}
+                            />
+                          )}
+                          <div className="dl-campaign-steam-scrim" />
+                          <div className="dl-campaign-steam-content">
+                            <div className="dl-campaign-steam-text">
+                              {camp.subcopy && (
+                                <div className="dl-campaign-steam-sub">{camp.subcopy}</div>
+                              )}
+                              <div className="dl-campaign-steam-title">{camp.title}</div>
+                              {(camp.periodText || camp.limitText) && (
+                                <div className="dl-campaign-steam-period">
+                                  {camp.periodText || camp.limitText}
+                                </div>
+                              )}
+                            </div>
+                            <span className="dl-campaign-steam-cta">
+                              立即查看活动 <ChevronRight size={15} />
+                            </span>
+                          </div>
                         </div>
-                      )}
+                      ))}
                     </div>
-                    <span className="dl-campaign-steam-cta">
-                      立即查看活动 <ChevronRight size={15} />
-                    </span>
+                    {homeCampaigns.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          className="dl-campaign-nav-btn left"
+                          aria-label="上一个活动"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCampaignSlideIdx(
+                              (prev) => (prev - 1 + homeCampaigns.length) % homeCampaigns.length
+                            );
+                          }}
+                        >
+                          <ChevronLeft size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className="dl-campaign-nav-btn right"
+                          aria-label="下一个活动"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCampaignSlideIdx((prev) => (prev + 1) % homeCampaigns.length);
+                          }}
+                        >
+                          <ChevronRight size={16} />
+                        </button>
+                        <div
+                          className="dl-campaign-dots"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {homeCampaigns.map((c, idx) => (
+                            <button
+                              key={c.url}
+                              type="button"
+                              className={`dl-campaign-dot ${idx === safeIdx ? 'active' : ''}`}
+                              aria-label={c.title}
+                              onClick={() => setCampaignSlideIdx(idx)}
+                            />
+                          ))}
+                        </div>
+                      </>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
               {homeData && filterVisibleWorks(homeData.ranking).length > 0 && (() => {
                 const visibleRanking = filterVisibleWorks(homeData.ranking);
                 return (
@@ -3706,9 +4073,936 @@ export default function StoreView({
                   </div>
                 )}
             </div>
+          ) : route.kind === 'category' && route.mode === 'announce' ? (
+            /* Dedicated DLsite Announce / Upcoming Page (left 7-day ranking + right date tabs & 2-col cards) */
+            <div className="dl-announce-layout">
+              {/* Left column: 7-Day Upcoming Ranking */}
+              <aside className="dl-announce-rank-aside">
+                <div className="dl-announce-rank-header">
+                  <Crown size={15} className="dl-announce-rank-header-icon" />
+                  <span>7日预告排行榜</span>
+                </div>
+                <div className="dl-announce-rank-tabs">
+                  {(['第1～10名', '第11～20名', '第21～30名'] as const).map((label, idx) => (
+                    <button
+                      key={label}
+                      type="button"
+                      className={`dl-announce-rank-tab ${announceRankTab === idx ? 'active' : ''}`}
+                      onClick={() => setAnnounceRankTab(idx as 0 | 1 | 2)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="dl-announce-rank-list">
+                  {(announceData?.ranking || [])
+                    .slice(announceRankTab * 10, announceRankTab * 10 + 10)
+                    .map((rk) => (
+                      <div key={`${rk.rank}-${rk.workId}`} className="dl-announce-rank-row">
+                        <div
+                          className="dl-announce-rank-thumb-wrap"
+                          onClick={() =>
+                            onNavigate({
+                              kind: 'work',
+                              floor: activeFloor,
+                              work: {
+                                workId: rk.workId,
+                                title: rk.title,
+                                circleName: rk.circleName,
+                                makerId: rk.makerId,
+                                workType: 'other',
+                                dlsiteTypeCode: '',
+                                siteId: rk.siteId,
+                                coverUrl: rk.coverUrl,
+                                productUrl: rk.productUrl,
+                                price: 0,
+                                officialPrice: 0,
+                                discountRate: 0,
+                                tags: [],
+                                sampleImages: [],
+                                summary: '',
+                                remoteUpdatedAt: '',
+                                isOwned: false
+                              }
+                            })
+                          }
+                        >
+                          {rk.coverUrl ? (
+                            <img
+                              className="dl-announce-rank-thumb"
+                              src={rk.coverUrl}
+                              alt={rk.title}
+                              loading="lazy"
+                            />
+                          ) : (
+                            <div className="dl-announce-rank-thumb-empty" />
+                          )}
+                        </div>
+                        <div className="dl-announce-rank-info">
+                          <span
+                            className={`dl-announce-rank-badge ${
+                              rk.rank === 1
+                                ? 'gold'
+                                : rk.rank === 2
+                                  ? 'silver'
+                                  : rk.rank === 3
+                                    ? 'bronze'
+                                    : ''
+                            }`}
+                          >
+                            {rk.rank}
+                          </span>
+                          <button
+                            type="button"
+                            className="dl-announce-rank-title"
+                            onClick={() =>
+                              onNavigate({
+                                kind: 'work',
+                                floor: activeFloor,
+                                work: {
+                                  workId: rk.workId,
+                                  title: rk.title,
+                                  circleName: rk.circleName,
+                                  makerId: rk.makerId,
+                                  workType: 'other',
+                                  dlsiteTypeCode: '',
+                                  siteId: rk.siteId,
+                                  coverUrl: rk.coverUrl,
+                                  productUrl: rk.productUrl,
+                                  price: 0,
+                                  officialPrice: 0,
+                                  discountRate: 0,
+                                  tags: [],
+                                  sampleImages: [],
+                                  summary: '',
+                                  remoteUpdatedAt: '',
+                                  isOwned: false
+                                }
+                              })
+                            }
+                            title={rk.title}
+                          >
+                            {rk.title}
+                          </button>
+                          {rk.circleName && (
+                            <button
+                              type="button"
+                              className="dl-announce-rank-circle"
+                              onClick={() => {
+                                if (rk.makerId) {
+                                  onNavigate({
+                                    kind: 'circle',
+                                    floor: activeFloor,
+                                    makerId: rk.makerId,
+                                    circleName: rk.circleName
+                                  });
+                                }
+                              }}
+                            >
+                              {rk.circleName}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+                {(announceData?.ranking?.length || 0) > 0 && (
+                  <div className="dl-announce-rank-footer">
+                    <button
+                      type="button"
+                      className="dl-announce-rank-more-btn"
+                      onClick={() =>
+                        onNavigate({
+                          kind: 'category',
+                          floor: activeFloor,
+                          mode: 'announce_ranking',
+                          label: '7日预告排行榜'
+                        })
+                      }
+                    >
+                      <span>查看完整榜单</span>
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                )}
+              </aside>
+
+              {/* Right main area: Announce tabs, dates & 2-col cards */}
+              <div className="dl-announce-main">
+                <div className="dl-announce-header">
+                  <h2 className="dl-announce-heading">
+                    <span className="dl-announce-heading-mark" />
+                    发售预告作品
+                  </h2>
+                  <p className="dl-announce-disclaimer">
+                    预定发售日期是由社团自行决定的，DLsite并不保证准时发售。预定发售日期可能会因社团的开发制作延期、中止等原因发生变更。
+                  </p>
+                </div>
+
+                <div className="dl-announce-tabs">
+                  <button
+                    type="button"
+                    className={`dl-announce-tab ${announceMode === 'day' ? 'active' : ''}`}
+                    onClick={() => {
+                      setAnnounceMode('day');
+                      setAnnouncePageUrl('');
+                    }}
+                  >
+                    按预告开始日期搜索
+                  </button>
+                  <button
+                    type="button"
+                    className={`dl-announce-tab ${announceMode === 'release' ? 'active' : ''}`}
+                    onClick={() => {
+                      setAnnounceMode('release');
+                      setAnnouncePageUrl('');
+                    }}
+                  >
+                    按预定发售日期搜索
+                  </button>
+                </div>
+
+                {announceData && announceData.dateOptions.length > 0 && (
+                  <div className="dl-announce-datebar">
+                    {announceData.dateOptions.map((opt, idx) => (
+                      <button
+                        key={`${opt.url}-${idx}`}
+                        type="button"
+                        className={`dl-announce-date-pill ${opt.active ? 'active' : ''}`}
+                        onClick={() => {
+                          if (!opt.active && opt.url) {
+                            setAnnouncePageUrl(opt.url);
+                          }
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {announceData?.subDateOptions && announceData.subDateOptions.length > 0 && (
+                  <div className="dl-announce-subdatebar">
+                    {announceData.subDateOptions.map((opt, idx) => (
+                      <button
+                        key={`${opt.url}-${idx}`}
+                        type="button"
+                        className={`dl-announce-date-pill ${opt.active ? 'active' : ''}`}
+                        onClick={() => {
+                          if (!opt.active && opt.url) {
+                            setAnnouncePageUrl(opt.url);
+                          }
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {announceData?.sectionTitle && (
+                  <div className="dl-announce-section-bar">
+                    <span className="dl-announce-section-dot" />
+                    <span>{announceData.sectionTitle}</span>
+                  </div>
+                )}
+
+                {announceData && announceData.works.length > 0 ? (
+                  <div className="dl-announce-grid">
+                    {announceData.works.map((aw: StoreAnnounceWorkItem) => {
+                      const isWished = wishedIds.has(aw.workId);
+                      const asStoreWork: StoreWorkItem = {
+                        workId: aw.workId,
+                        title: aw.title,
+                        circleName: aw.circleName,
+                        makerId: aw.makerId,
+                        workType: aw.workType,
+                        dlsiteTypeCode: '',
+                        siteId: aw.siteId,
+                        coverUrl: aw.coverUrl,
+                        productUrl: aw.productUrl,
+                        price: 0,
+                        officialPrice: 0,
+                        discountRate: 0,
+                        tags: aw.tags,
+                        sampleImages: [],
+                        summary: aw.description || '',
+                        remoteUpdatedAt: aw.expectedDate || '',
+                        isOwned: false
+                      };
+                      return (
+                        <div key={aw.workId} className="dl-announce-card">
+                          <div className="dl-announce-card-left">
+                            <div
+                              className="dl-announce-thumb-wrap"
+                              onClick={() => onNavigate({ kind: 'work', floor: activeFloor, work: asStoreWork })}
+                              role="button"
+                              tabIndex={0}
+                            >
+                              {aw.coverUrl ? (
+                                <img
+                                  className="dl-announce-thumb"
+                                  src={aw.coverUrl}
+                                  alt={aw.title}
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <div className="dl-announce-thumb-empty">暂无封面</div>
+                              )}
+                            </div>
+                            {aw.categoryLabel && (
+                              <div className="dl-announce-cat-pill">{aw.categoryLabel}</div>
+                            )}
+                          </div>
+
+                          <div className="dl-announce-card-body">
+                            {aw.expectedDate && (
+                              <div className="dl-announce-expected">{aw.expectedDate}</div>
+                            )}
+                            {aw.badges.length > 0 && (
+                              <div className="dl-announce-badges">
+                                {aw.badges.map((b) => (
+                                  <span key={b} className="dl-announce-badge">
+                                    {b}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              className="dl-announce-title"
+                              onClick={() => onNavigate({ kind: 'work', floor: activeFloor, work: asStoreWork })}
+                              title={aw.title}
+                            >
+                              {aw.title}
+                            </button>
+                            {aw.circleName && (
+                              <button
+                                type="button"
+                                className="dl-announce-circle"
+                                onClick={() => {
+                                  if (aw.makerId) {
+                                    onNavigate({
+                                      kind: 'circle',
+                                      floor: activeFloor,
+                                      makerId: aw.makerId,
+                                      circleName: aw.circleName
+                                    });
+                                  }
+                                }}
+                              >
+                                {aw.circleName}
+                              </button>
+                            )}
+                            <div className="dl-announce-price">
+                              {aw.priceText || '未定'}
+                            </div>
+                            {aw.description && (
+                              <p className="dl-announce-desc">{aw.description}</p>
+                            )}
+                            {aw.tags.length > 0 && (
+                              <div className="dl-announce-tags">
+                                {aw.tags.slice(0, 6).map((tg) => (
+                                  <span key={tg} className="dl-announce-tag">
+                                    {tg}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="dl-announce-footer">
+                              <span className="dl-announce-wishcount">
+                                {typeof aw.wishlistCount === 'number'
+                                  ? `收藏数: ${aw.wishlistCount}`
+                                  : ''}
+                              </span>
+                              <div className="dl-announce-actions">
+                                {aw.hasTrial && (
+                                  <button
+                                    type="button"
+                                    className="dl-announce-preview-btn"
+                                    onClick={() => onNavigate({ kind: 'work', floor: activeFloor, work: asStoreWork })}
+                                  >
+                                    免费预览
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={`dl-announce-star-btn ${isWished ? 'active' : ''}`}
+                                  title={isWished ? '取消收藏' : '加入收藏夹'}
+                                  disabled={busyActionKey === `wish:${aw.workId}`}
+                                  onClick={(e) => void handleToggleWishlist(e, aw.workId)}
+                                >
+                                  <Star size={14} fill={isWished ? 'currentColor' : 'none'} />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="dl-store-empty">当前筛选条件下没有符合的作品</div>
+                )}
+              </div>
+            </div>
+          ) : route.kind === 'category' && route.mode === 'announce_ranking' ? (
+            /* Full 7-Day Upcoming Ranking View */
+            <div className="dl-home-sections">
+              <div className="dl-section-head">
+                <h3>
+                  <Crown size={16} color="#d97706" /> 7日预告排行榜
+                  <span className="dl-section-count">
+                    （共 {announceData?.ranking?.length || 0} 部）
+                  </span>
+                </h3>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() =>
+                    onNavigate({
+                      kind: 'category',
+                      floor: activeFloor,
+                      mode: 'announce',
+                      label: '发售预告作品'
+                    })
+                  }
+                >
+                  <ChevronLeft size={14} /> 返回发售预告作品
+                </button>
+              </div>
+              {announceData && announceData.ranking.length > 0 ? (
+                <div className="dl-announce-full-grid">
+                  {announceData.ranking.map((rk) => {
+                    const isWished = wishedIds.has(rk.workId);
+                    const asStoreWork: StoreWorkItem = {
+                      workId: rk.workId,
+                      title: rk.title,
+                      circleName: rk.circleName,
+                      makerId: rk.makerId,
+                      workType: 'other',
+                      dlsiteTypeCode: '',
+                      siteId: rk.siteId,
+                      coverUrl: rk.coverUrl,
+                      productUrl: rk.productUrl,
+                      price: 0,
+                      officialPrice: 0,
+                      discountRate: 0,
+                      tags: [],
+                      sampleImages: [],
+                      summary: '',
+                      remoteUpdatedAt: '',
+                      isOwned: false
+                    };
+                    return (
+                      <div key={`${rk.rank}-${rk.workId}`} className="dl-announce-full-card">
+                        <div className="dl-announce-full-top">
+                          <span
+                            className={`dl-announce-rank-badge ${
+                              rk.rank === 1
+                                ? 'gold'
+                                : rk.rank === 2
+                                  ? 'silver'
+                                  : rk.rank === 3
+                                    ? 'bronze'
+                                    : ''
+                            }`}
+                          >
+                            {rk.rank}
+                          </span>
+                          <button
+                            type="button"
+                            className={`dl-announce-star-btn ${isWished ? 'active' : ''}`}
+                            title={isWished ? '取消收藏' : '加入收藏夹'}
+                            disabled={busyActionKey === `wish:${rk.workId}`}
+                            onClick={(e) => void handleToggleWishlist(e, rk.workId)}
+                          >
+                            <Star size={14} fill={isWished ? 'currentColor' : 'none'} />
+                          </button>
+                        </div>
+                        <div
+                          className="dl-announce-full-cover-wrap"
+                          onClick={() => onNavigate({ kind: 'work', floor: activeFloor, work: asStoreWork })}
+                        >
+                          {rk.coverUrl ? (
+                            <img
+                              className="dl-announce-full-cover"
+                              src={rk.coverUrl}
+                              alt={rk.title}
+                              loading="lazy"
+                            />
+                          ) : (
+                            <div className="dl-announce-thumb-empty">暂无封面</div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="dl-announce-full-title"
+                          onClick={() => onNavigate({ kind: 'work', floor: activeFloor, work: asStoreWork })}
+                          title={rk.title}
+                        >
+                          {rk.title}
+                        </button>
+                        {rk.circleName && (
+                          <button
+                            type="button"
+                            className="dl-announce-rank-circle"
+                            onClick={() => {
+                              if (rk.makerId) {
+                                onNavigate({
+                                  kind: 'circle',
+                                  floor: activeFloor,
+                                  makerId: rk.makerId,
+                                  circleName: rk.circleName
+                                });
+                              }
+                            }}
+                          >
+                            {rk.circleName}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="dl-store-empty">暂无预告排行榜数据</div>
+              )}
+            </div>
+          ) : route.kind === 'category' && route.mode === 'calendar' ? (
+            (() => {
+              const { year, month } = calendarViewYm;
+              const firstDayOfWeek = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+              const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+              const cells: Array<number | null> = [];
+              for (let i = 0; i < firstDayOfWeek; i++) cells.push(null);
+              for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+              while (cells.length % 7 !== 0) cells.push(null);
+
+              const [todayY, todayM] = todayJstStr.split('-').map(Number);
+              const canGoNextMonth = year < todayY || (year === todayY && month < todayM);
+
+              const shiftCalendarMonth = (delta: number) => {
+                const next = new Date(Date.UTC(year, month - 1 + delta, 1));
+                const ny = next.getUTCFullYear();
+                const nm = next.getUTCMonth() + 1;
+                if (ny > todayY || (ny === todayY && nm > todayM)) return;
+                setCalendarViewYm({ year: ny, month: nm });
+              };
+
+              const shiftCalendarDay = (delta: number) => {
+                const [cy, cm, cd] = calendarDate.split('-').map(Number);
+                const next = new Date(Date.UTC(cy, cm - 1, cd + delta));
+                const ny = next.getUTCFullYear();
+                const nm = next.getUTCMonth() + 1;
+                const nd = next.getUTCDate();
+                const nextStr = `${ny}-${String(nm).padStart(2, '0')}-${String(nd).padStart(2, '0')}`;
+                if (nextStr > todayJstStr) return;
+                setCalendarDate(nextStr);
+                setCalendarViewYm({ year: ny, month: nm });
+              };
+
+              const calCats: Array<{ key: StoreCalendarCategory; label: string }> = [
+                { key: 'all', label: '全部' },
+                { key: 'comic', label: '漫画' },
+                { key: 'illust', label: 'CG・插画' },
+                { key: 'game', label: '游戏・视频' },
+                { key: 'voice', label: '音声・ASMR・音乐' },
+                { key: 'etc', label: '其他' }
+              ];
+
+              const visibleCalWorks = filterVisibleWorks(calendarData?.works || []);
+              const [selY, selM, selD] = calendarDate.split('-').map(Number);
+              const headerLabel =
+                calendarData?.sectionTitle ||
+                `${selY}年 ${selM}月${selD}日 (${visibleCalWorks.length}部)`;
+
+              return (
+                <div className="dl-cal-layout">
+                  {/* Left Calendar Sidebar */}
+                  <aside className="dl-cal-sidebar">
+                    <div className="dl-cal-box">
+                      <div className="dl-cal-box-head">日历</div>
+                      <div className="dl-cal-month-bar">
+                        <button
+                          type="button"
+                          className="dl-cal-month-btn"
+                          onClick={() => shiftCalendarMonth(-1)}
+                          title="上个月"
+                        >
+                          &laquo;
+                        </button>
+                        <span className="dl-cal-month-label">
+                          {year}年{month}月
+                        </span>
+                        <button
+                          type="button"
+                          className="dl-cal-month-btn"
+                          disabled={!canGoNextMonth}
+                          onClick={() => shiftCalendarMonth(1)}
+                          title="下个月"
+                        >
+                          &raquo;
+                        </button>
+                      </div>
+                      <div className="dl-cal-weekdays">
+                        <span className="sun">日</span>
+                        <span>一</span>
+                        <span>二</span>
+                        <span>三</span>
+                        <span>四</span>
+                        <span>五</span>
+                        <span className="sat">六</span>
+                      </div>
+                      <div className="dl-cal-days">
+                        {cells.map((day, idx) => {
+                          if (!day) {
+                            return <span key={`empty-${idx}`} className="dl-cal-day empty" />;
+                          }
+                          const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+                          const isFuture = dateStr > todayJstStr;
+                          const isSelected = dateStr === calendarDate;
+                          const isToday = dateStr === todayJstStr;
+                          const col = idx % 7;
+                          return (
+                            <button
+                              key={dateStr}
+                              type="button"
+                              disabled={isFuture}
+                              className={`dl-cal-day ${col === 0 ? 'sun' : col === 6 ? 'sat' : ''} ${
+                                isSelected ? 'selected' : ''
+                              } ${isToday ? 'today' : ''} ${isFuture ? 'future' : ''}`}
+                              onClick={() => setCalendarDate(dateStr)}
+                              title={dateStr}
+                            >
+                              {day}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </aside>
+
+                  {/* Right Main Calendar Content */}
+                  <div className="dl-cal-main">
+                    <div className="dl-cal-cat-tabs">
+                      {calCats.map((cat) => (
+                        <button
+                          key={cat.key}
+                          type="button"
+                          className={`dl-cal-cat-tab ${calendarCategory === cat.key ? 'active' : ''}`}
+                          onClick={() => setCalendarCategory(cat.key)}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="dl-announce-section-bar dl-cal-date-bar">
+                      <div className="dl-cal-date-bar-left">
+                        <span className="dl-announce-section-dot" />
+                        <span>{headerLabel}</span>
+                      </div>
+                      <div className="dl-cal-day-nav">
+                        <button
+                          type="button"
+                          className="dl-cal-day-nav-btn"
+                          onClick={() => shiftCalendarDay(-1)}
+                        >
+                          &laquo; 上一天
+                        </button>
+                        <button
+                          type="button"
+                          className="dl-cal-day-nav-btn"
+                          disabled={calendarDate >= todayJstStr}
+                          onClick={() => shiftCalendarDay(1)}
+                        >
+                          下一天 &raquo;
+                        </button>
+                      </div>
+                    </div>
+
+                    {visibleCalWorks.length > 0 ? (
+                      <div className="dl-announce-grid">
+                        {visibleCalWorks.map((cw) => {
+                          const priceInfo = formatPrice(cw, locale);
+                          return (
+                            <div key={cw.workId} className="dl-announce-card dl-cal-card">
+                              <div className="dl-announce-card-left">
+                                <button
+                                  type="button"
+                                  className="dl-announce-thumb-wrap"
+                                  onClick={() => onNavigate({ kind: 'work', work: cw })}
+                                >
+                                  {cw.coverUrl ? (
+                                    <img
+                                      src={cw.coverUrl}
+                                      alt={cw.title}
+                                      className="dl-announce-thumb"
+                                      loading="lazy"
+                                    />
+                                  ) : (
+                                    <div className="dl-announce-thumb-empty">暂无封面</div>
+                                  )}
+                                </button>
+                                {cw.categoryLabel && (
+                                  <div className="dl-announce-cat-pill">{cw.categoryLabel}</div>
+                                )}
+                              </div>
+
+                              <div className="dl-announce-card-body">
+                                {cw.saleEndDate && (
+                                  <div className="dl-cal-sale-end">{cw.saleEndDate}</div>
+                                )}
+                                {cw.isExclusive && (
+                                  <div className="dl-announce-badges">
+                                    <span className="dl-cal-exclusive-badge">专卖</span>
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  className="dl-announce-title"
+                                  onClick={() => onNavigate({ kind: 'work', work: cw })}
+                                >
+                                  {cw.title}
+                                </button>
+                                {cw.circleName && (
+                                  <button
+                                    type="button"
+                                    className="dl-announce-circle"
+                                    onClick={() => {
+                                      if (cw.makerId) {
+                                        onNavigate({
+                                          kind: 'circle',
+                                          makerId: cw.makerId,
+                                          circleName: cw.circleName
+                                        });
+                                      } else {
+                                        onNavigate({
+                                          kind: 'search',
+                                          query: cw.circleName,
+                                          filters: { scope: 'all' }
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {cw.circleName}
+                                  </button>
+                                )}
+                                <div className="dl-cal-price-row">
+                                  <span className="dl-cal-price-now">{priceInfo.current}</span>
+                                  {priceInfo.original && (
+                                    <span className="dl-cal-price-orig">{priceInfo.original}</span>
+                                  )}
+                                  {cw.discountRate > 0 && (
+                                    <span className="dl-cal-off-badge">{cw.discountRate}%OFF</span>
+                                  )}
+                                </div>
+                                {cw.summary && <p className="dl-announce-desc">{cw.summary}</p>}
+                                {cw.tags.length > 0 && (
+                                  <div className="dl-announce-tags">
+                                    {cw.tags.slice(0, 6).map((tg) => (
+                                      <span key={tg} className="dl-announce-tag">
+                                        {tg}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                <div className="dl-cal-card-meta">
+                                  {typeof cw.dlCount === 'number' && cw.dlCount > 0 && (
+                                    <span className="dl-cal-sales">
+                                      售出数: {cw.dlCount.toLocaleString('en-US')}
+                                    </span>
+                                  )}
+                                  {typeof cw.rateAverage === 'number' && cw.rateAverage > 0 && (
+                                    <span className="dl-cal-rating">
+                                      <Star size={12} fill="#f59e0b" color="#f59e0b" />
+                                      <span>{cw.rateAverage.toFixed(1)}</span>
+                                      {typeof cw.rateCount === 'number' && cw.rateCount > 0 && (
+                                        <span className="dl-cal-rating-cnt">({cw.rateCount})</span>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="dl-store-empty">该日期暂无符合条件的发售作品</div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()
           ) : (
             /* Category or Search Grid with inline Sort + Pagination */
             <div className="dl-home-sections">
+              {route.kind === 'category' &&
+                activeFloor === 'doujin' &&
+                (route.mode === 'game' ||
+                  route.mode === 'video' ||
+                  route.mode === 'voice' ||
+                  route.mode === 'comic' ||
+                  route.mode === 'cg') &&
+                filterVisibleWorks(categoryRanking).length > 0 && (() => {
+                  const catLabelMap: Record<string, string> = {
+                    game: '游戏',
+                    video: '视频',
+                    voice: '音声・ASMR',
+                    comic: '漫画',
+                    cg: 'CG・插画'
+                  };
+                  const catLabel = catLabelMap[route.mode] || route.label;
+                  const visibleCatRank = filterVisibleWorks(categoryRanking);
+                  return (
+                    <section className="dl-cat-rank-box">
+                      <div className="dl-cat-rank-head">
+                        <div className="dl-cat-rank-title-wrap">
+                          <span className="dl-announce-heading-mark" />
+                          <h3 className="dl-cat-rank-title">
+                            同人 {catLabel} 人气排行榜 (7日)
+                          </h3>
+                        </div>
+                        <button
+                          type="button"
+                          className="dl-cat-rank-all-btn"
+                          onClick={() =>
+                            onNavigate({
+                              kind: 'category',
+                              floor: activeFloor,
+                              mode: 'ranking',
+                              label: `${catLabel} 人气排行榜 (7日)`,
+                              filters: {
+                                rankingCategory: route.mode as
+                                  | 'game'
+                                  | 'video'
+                                  | 'voice'
+                                  | 'comic'
+                                  | 'cg'
+                              }
+                            })
+                          }
+                        >
+                          <ChevronRight size={13} /> {catLabel} 查看所有排行
+                        </button>
+                      </div>
+                      <div className="dl-cat-rank-carousel">
+                        <button
+                          type="button"
+                          className="dl-cat-rank-arrow left"
+                          aria-label="向左滚动"
+                          onClick={() =>
+                            categoryRankTrackRef.current?.scrollBy({
+                              left: -620,
+                              behavior: 'smooth'
+                            })
+                          }
+                        >
+                          <ChevronLeft size={18} />
+                        </button>
+                        <div className="dl-cat-rank-track" ref={categoryRankTrackRef}>
+                          {visibleCatRank.map((item, idx) => {
+                            const rankNo = idx + 1;
+                            const pf = formatPrice(item, locale);
+                            return (
+                              <div key={`cat-rk-${item.workId}`} className="dl-cat-rank-card">
+                                <div
+                                  className={`dl-cat-rank-crown ${
+                                    rankNo === 1
+                                      ? 'gold'
+                                      : rankNo === 2
+                                        ? 'silver'
+                                        : rankNo === 3
+                                          ? 'bronze'
+                                          : 'plain'
+                                  }`}
+                                >
+                                  {rankNo <= 3 ? (
+                                    <>
+                                      <Crown size={14} />
+                                      <span>{rankNo}</span>
+                                    </>
+                                  ) : (
+                                    <span>{rankNo}</span>
+                                  )}
+                                </div>
+                                <div
+                                  className="dl-cat-rank-cover-wrap"
+                                  onClick={() =>
+                                    onNavigate({ kind: 'work', floor: activeFloor, work: item })
+                                  }
+                                >
+                                  <img
+                                    className="dl-cat-rank-cover"
+                                    src={item.coverUrl}
+                                    alt={item.title}
+                                    loading="lazy"
+                                  />
+                                </div>
+                                <div className="dl-cat-rank-type-pill">
+                                  {TYPE_BADGE[item.workType] || catLabel}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="dl-cat-rank-work-title"
+                                  onClick={() =>
+                                    onNavigate({ kind: 'work', floor: activeFloor, work: item })
+                                  }
+                                  title={item.title}
+                                >
+                                  {item.title}
+                                </button>
+                                {item.circleName && (
+                                  <button
+                                    type="button"
+                                    className="dl-cat-rank-circle"
+                                    onClick={() =>
+                                      openCirclePage(item.makerId, item.circleName)
+                                    }
+                                    title={item.circleName}
+                                  >
+                                    {item.circleName}
+                                  </button>
+                                )}
+                                <div className="dl-cat-rank-price-row">
+                                  <span className="dl-cat-rank-price">{pf.current}</span>
+                                  {pf.original && (
+                                    <span className="dl-cat-rank-old-price">{pf.original}</span>
+                                  )}
+                                </div>
+                                {typeof item.dlCount === 'number' && item.dlCount > 0 && (
+                                  <div className="dl-cat-rank-sales">
+                                    售出数: {item.dlCount.toLocaleString()}
+                                  </div>
+                                )}
+                                {item.discountRate > 0 && (
+                                  <span className="dl-cat-rank-off">
+                                    {item.discountRate}%OFF
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          className="dl-cat-rank-arrow right"
+                          aria-label="向右滚动"
+                          onClick={() =>
+                            categoryRankTrackRef.current?.scrollBy({
+                              left: 620,
+                              behavior: 'smooth'
+                            })
+                          }
+                        >
+                          <ChevronRight size={18} />
+                        </button>
+                      </div>
+                    </section>
+                  );
+                })()}
               <div className="dl-section-head">
                 <h3>
                   {route.kind === 'search'

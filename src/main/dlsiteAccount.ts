@@ -192,24 +192,27 @@ export async function getUserProfile(): Promise<UserProfile> {
 
   try {
     // 1. Fast JSON check via member status API
-    const memberStatusUrls = [
-      'https://www.dlsite.com/home/load/member/status',
-      'https://www.dlsite.com/maniax/load/member/status'
+    const memberStatusEndpoints = [
+      { url: 'https://www.dlsite.com/maniax/load/member/status', referer: 'https://www.dlsite.com/maniax/' },
+      { url: 'https://www.dlsite.com/home/load/member/status', referer: 'https://www.dlsite.com/home/' }
     ];
-    for (const msUrl of memberStatusUrls) {
+    for (const { url: msUrl, referer } of memberStatusEndpoints) {
       try {
         const res = await session.defaultSession.fetch(msUrl, {
           credentials: 'include',
           headers: {
             'User-Agent': BROWSER_UA,
             'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
-            'X-Requested-With': 'XMLHttpRequest'
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: referer
           }
         });
         if (!res.ok) continue;
         const json = (await res.json()) as Record<string, any>;
+        // Never abort to "未登录" here since getLoginStatus() already confirmed login;
+        // one floor endpoint may return null fields while the other or mypage HTML succeeds.
         if (json.login_id === null && json.customer_id === null) {
-          return { loggedIn: false, displayName: '未登录', avatarUrl: '', points: undefined };
+          continue;
         }
         if (points === undefined) {
           for (const k of ['available_point', 'user_point', 'total_point', 'hold_point', 'point']) {
@@ -239,8 +242,8 @@ export async function getUserProfile(): Promise<UserProfile> {
     // 2. HTML fetch fallback from mypage & point pages
     if (points === undefined || displayName === 'DLsite 用户') {
       const [mypageHtml, pointHtml] = await Promise.all([
-        fetchAuthedHtml('https://www.dlsite.com/home/mypage'),
-        fetchAuthedHtml('https://www.dlsite.com/home/mypage/point')
+        fetchAuthedHtml('https://www.dlsite.com/maniax/mypage').then((h) => h || fetchAuthedHtml('https://www.dlsite.com/home/mypage')),
+        fetchAuthedHtml('https://www.dlsite.com/maniax/mypage/point').then((h) => h || fetchAuthedHtml('https://www.dlsite.com/home/mypage/point'))
       ]);
 
       if (points === undefined && pointHtml) {
@@ -1209,15 +1212,72 @@ function parseWishlistEntriesFromHtml(html: string, site: StoreSite): WishlistHt
   return entries;
 }
 
+const bulkbuyTitleCache = new Map<string, string>();
+
+function parseBulkbuyTitlesFromWishlistHtml(html: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!html) return result;
+
+  // Match radio/checkbox labels for bulkbuy campaigns on DLsite wishlist page
+  const labelWrapRe =
+    /<label[^>]*>([\s\S]*?<input[^>]*name="[^"]*bulkbuy[^"]*"[^>]*value="([^"]+)"[^>]*>[\s\S]*?)<\/label>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = labelWrapRe.exec(html)) !== null) {
+    const key = m[2].trim();
+    const title = m[1]
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (key && title) result[key] = title;
+  }
+
+  // Fallback: <input id="bulkbuy_..." name="...bulkbuy..." value="KEY"> ... <label for="...">TITLE</label>
+  const inputLabelRe =
+    /<input[^>]*name="[^"]*bulkbuy[^"]*"[^>]*value="([^"]+)"[^>]*>[\s\S]{0,80}?<label[^>]*>([\s\S]*?)<\/label>/gi;
+  while ((m = inputLabelRe.exec(html)) !== null) {
+    const key = m[1].trim();
+    const title = m[2]
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (key && title && !result[key]) result[key] = title;
+  }
+
+  // Fallback: <a href=".../campaign/bulkbuy/=/key/KEY...">TITLE</a>
+  const linkRe = /<a[^>]+href="[^"]*campaign\/bulkbuy\/=\/key\/([^/"'?#]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/gi;
+  while ((m = linkRe.exec(html)) !== null) {
+    const key = m[1].trim();
+    const title = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (key && title && !result[key]) result[key] = title;
+  }
+
+  return result;
+}
+
 async function fetchAllWishlistEntriesForSite(
   site: StoreSite,
   maxPages = 30
-): Promise<{ entries: WishlistHtmlEntry[]; reportedTotal: number }> {
+): Promise<{
+  entries: WishlistHtmlEntry[];
+  reportedTotal: number;
+  bulkbuyTitles: Record<string, string>;
+}> {
   const buildUrl = (page: number) =>
     `https://www.dlsite.com/${site}/mypage/wishlist/=/per_page/100/page/${page}`;
 
   const firstHtml = await fetchAuthedHtml(buildUrl(1)).catch(() => '');
-  if (!firstHtml) return { entries: [], reportedTotal: 0 };
+  if (!firstHtml) return { entries: [], reportedTotal: 0, bulkbuyTitles: {} };
+  const bulkbuyTitles = parseBulkbuyTitlesFromWishlistHtml(firstHtml);
 
   const totalMatch =
     firstHtml.match(/<strong[^>]*>(\d+)<\/strong>\s*(?:件|作品)/i) ||
@@ -1258,7 +1318,7 @@ async function fetchAllWishlistEntriesForSite(
     if (!addedAny) break;
   }
 
-  return { entries: allEntries, reportedTotal };
+  return { entries: allEntries, reportedTotal, bulkbuyTitles };
 }
 
 export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
@@ -1272,6 +1332,13 @@ export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
 
   const entryMap = new Map<string, WishlistHtmlEntry>();
   const orderedIds: string[] = [];
+  const bulkbuyTitles: Record<string, string> = { ...maniaxRes.bulkbuyTitles };
+  if (homeFirstHtml) {
+    Object.assign(bulkbuyTitles, parseBulkbuyTitlesFromWishlistHtml(homeFirstHtml));
+  }
+  for (const [k, v] of Object.entries(bulkbuyTitles)) {
+    bulkbuyTitleCache.set(k, v);
+  }
 
   for (const e of maniaxRes.entries) {
     if (!entryMap.has(e.workId)) {
@@ -1303,12 +1370,51 @@ export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
   // so large wishlists (500+ works) only make ~10 requests instead of 500-2000 and never trigger HTTP 429.
   const statsMap = await fetchBatchInfoAjax(unpurchasedIds, 'maniax');
 
+  // Resolve any missing bulkbuy_title via 1 representative product.json per unique bulkbuy_key
+  const missingBulkbuySamples = new Map<string, { id: string; siteId: StoreSite }>();
+  for (const id of unpurchasedIds) {
+    const st = statsMap[id];
+    const bKey = typeof st?.bulkbuy_key === 'string' && st.bulkbuy_key ? st.bulkbuy_key : '';
+    if (!bKey || bulkbuyTitles[bKey] || bulkbuyTitleCache.has(bKey) || missingBulkbuySamples.has(bKey)) {
+      continue;
+    }
+    const entry = entryMap.get(id);
+    const sId: StoreSite = st?.site_id === 'home' || entry?.siteId === 'home' ? 'home' : 'maniax';
+    missingBulkbuySamples.set(bKey, { id, siteId: sId });
+  }
+  if (missingBulkbuySamples.size > 0) {
+    await Promise.all(
+      [...missingBulkbuySamples.entries()].slice(0, 12).map(async ([bKey, sample]) => {
+        try {
+          const res = await session.defaultSession.fetch(
+            `https://www.dlsite.com/${sample.siteId}/api/=/product.json?workno=${sample.id}`,
+            { credentials: 'include', headers: { 'User-Agent': BROWSER_UA } }
+          );
+          if (!res.ok) return;
+          const arr = (await res.json()) as Array<{ bulkbuy_title?: string | null }>;
+          const title = arr?.[0]?.bulkbuy_title?.trim();
+          if (title) {
+            bulkbuyTitles[bKey] = title;
+            bulkbuyTitleCache.set(bKey, title);
+          }
+        } catch {
+          // Ignore lookup errors
+        }
+      })
+    );
+  }
+
   const finalItems: StoreWorkItem[] = [];
   for (const id of unpurchasedIds) {
     const entry = entryMap.get(id);
     const stat = statsMap[id];
     const siteId: StoreSite =
       stat?.site_id === 'home' || entry?.siteId === 'home' ? 'home' : 'maniax';
+    const bulkbuyKey =
+      typeof stat?.bulkbuy_key === 'string' && stat.bulkbuy_key ? stat.bulkbuy_key : undefined;
+    const bulkbuyTitle = bulkbuyKey
+      ? bulkbuyTitles[bulkbuyKey] || bulkbuyTitleCache.get(bulkbuyKey)
+      : undefined;
 
     let coverUrl = stat?.work_image || entry?.coverUrl || '';
     if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
@@ -1340,6 +1446,8 @@ export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
       circleName: entry?.circleName || '',
       makerId: stat?.maker_id || entry?.makerId,
       siteId,
+      bulkbuyKey,
+      bulkbuyTitle,
       workType: mapWishlistWorkType(stat?.work_type),
       dlsiteTypeCode: stat?.work_type || '',
       coverUrl,

@@ -21,14 +21,22 @@ export interface DownloadController {
   isPaused: () => boolean;
   pause: () => void;
   resume: () => void;
+  cancel: () => void;
 }
 
 interface PauseGate {
   isPaused: () => boolean;
   waitIfPaused: () => Promise<void>;
+  isCancelled: () => boolean;
+  signal: AbortSignal;
 }
 
 const activeDownloadControllers = new Map<string, DownloadController>();
+const internalDownloaderWebContentsIds = new Set<number>();
+
+export function isInternalDownloaderWebContents(webContentsId: number): boolean {
+  return internalDownloaderWebContentsIds.has(webContentsId);
+}
 
 export function registerDownloadController(workId: string, ctrl: DownloadController): void {
   activeDownloadControllers.set(workId.toUpperCase(), ctrl);
@@ -53,6 +61,13 @@ export function resumeDownload(workId: string): { ok: boolean; paused: boolean }
   if (!ctrl) return { ok: false, paused: false };
   ctrl.resume();
   return { ok: true, paused: ctrl.isPaused() };
+}
+
+export function cancelDownload(workId: string): { ok: boolean } {
+  const ctrl = activeDownloadControllers.get(workId.toUpperCase());
+  if (!ctrl) return { ok: false };
+  ctrl.cancel();
+  return { ok: true };
 }
 
 const IGNORED_EXE_PATTERNS = [
@@ -387,8 +402,23 @@ async function streamSingleUrlViaSession(
   const writer = fs.createWriteStream(archivePath);
   try {
     while (true) {
+      if (pauseGate?.isCancelled()) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        writer.destroy();
+        try {
+          if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
+        } catch {
+          // ignore
+        }
+        return { ok: false, statusCode: 0, finalUrl, reason: 'DOWNLOAD_CANCELLED' };
+      }
       if (pauseGate?.isPaused()) {
         await pauseGate.waitIfPaused();
+        if (pauseGate.isCancelled()) continue;
       }
       const { done, value } = await reader.read();
       if (done) break;
@@ -416,6 +446,14 @@ async function streamSingleUrlViaSession(
       writer.destroy();
     } catch {
       // ignore
+    }
+    if (pauseGate?.isCancelled()) {
+      try {
+        if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
+      } catch {
+        // ignore
+      }
+      return { ok: false, statusCode: 0, finalUrl, reason: 'DOWNLOAD_CANCELLED' };
     }
     throw err;
   }
@@ -458,6 +496,9 @@ async function downloadFileViaElectronSession(
   let lastReason: string | undefined;
 
   for (const candidateUrl of candidates) {
+    if (pauseGate?.isCancelled()) {
+      return { ok: false, isHtmlOrAuth: false, statusCode: 0, reason: 'DOWNLOAD_CANCELLED' };
+    }
     const first = await streamSingleUrlViaSession(
       candidateUrl,
       downloadsDir,
@@ -466,6 +507,9 @@ async function downloadFileViaElectronSession(
       (rec, tot) => onProgress(rec, tot),
       pauseGate
     );
+    if (!first.ok && first.reason === 'DOWNLOAD_CANCELLED') {
+      return { ok: false, isHtmlOrAuth: false, statusCode: 0, reason: 'DOWNLOAD_CANCELLED' };
+    }
     if (first.ok) {
       return first;
     }
@@ -559,6 +603,8 @@ async function downloadWorkViaDlsitePlay(
       contextIsolation: true
     }
   });
+  const hiddenWebContentsId = hidden.webContents.id;
+  internalDownloaderWebContentsIds.add(hiddenWebContentsId);
 
   let downloadStarted = false;
   let capturedPopupUrl = '';
@@ -591,6 +637,9 @@ async function downloadWorkViaDlsitePlay(
       resume: () => {
         if (item.canResume()) item.resume();
         onPausedChange?.(false, item.getReceivedBytes(), item.getTotalBytes());
+      },
+      cancel: () => {
+        item.cancel();
       }
     };
     registerDownloadController(workId, itemCtrl);
@@ -614,6 +663,13 @@ async function downloadWorkViaDlsitePlay(
         const tot = item.getTotalBytes() || item.getReceivedBytes();
         onProgress(tot, tot);
         resolveDownload?.({ ok: true, archivePath: savePath, totalBytes: tot });
+      } else if (state === 'cancelled') {
+        try {
+          if (fs.existsSync(savePath)) fs.unlinkSync(savePath);
+        } catch {
+          // ignore
+        }
+        resolveDownload?.({ ok: false, reason: 'DOWNLOAD_CANCELLED' });
       } else {
         resolveDownload?.({ ok: false, reason: `DLsite Play 下载中断 (${state})` });
       }
@@ -640,6 +696,9 @@ async function downloadWorkViaDlsitePlay(
     const deadline = Date.now() + 15000;
 
     while (Date.now() < deadline && !downloadStarted && !hidden.isDestroyed()) {
+      if (pauseGate?.isCancelled()) {
+        return { ok: false, reason: 'DOWNLOAD_CANCELLED' };
+      }
       const curUrl = hidden.webContents.getURL();
 
       // Check if we landed on a split-volume HTML page or modal with direct download links
@@ -746,6 +805,7 @@ async function downloadWorkViaDlsitePlay(
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   } finally {
+    internalDownloaderWebContentsIds.delete(hiddenWebContentsId);
     session.defaultSession.removeListener('will-download', onWillDownload);
     if (!hidden.isDestroyed()) {
       hidden.destroy();
@@ -820,6 +880,8 @@ export async function installOrUpdateWork(
       let lastTotalBytes = 0;
       let lastPartLabel: string | undefined;
       let fetchPaused = false;
+      let fetchCancelled = false;
+      const abortController = new AbortController();
       let resumeResolvers: Array<() => void> = [];
       const pauseGate: PauseGate = {
         isPaused: () => fetchPaused,
@@ -828,7 +890,9 @@ export async function installOrUpdateWork(
             ? new Promise<void>((resolve) => {
                 resumeResolvers.push(resolve);
               })
-            : Promise.resolve()
+            : Promise.resolve(),
+        isCancelled: () => fetchCancelled,
+        signal: abortController.signal
       };
       const emitPauseState = (paused: boolean, rec: number, tot: number, partLabel?: string) => {
         const percent = tot > 0 ? Math.round((rec / tot) * 100) : 0;
@@ -860,6 +924,15 @@ export async function installOrUpdateWork(
           resumeResolvers = [];
           for (const r of resolvers) r();
           emitPauseState(false, lastReceivedBytes, lastTotalBytes, lastPartLabel);
+        },
+        cancel: () => {
+          if (fetchCancelled) return;
+          fetchCancelled = true;
+          fetchPaused = false;
+          const resolvers = resumeResolvers;
+          resumeResolvers = [];
+          for (const r of resolvers) r();
+          abortController.abort();
         }
       };
       registerDownloadController(id, fetchCtrl);
@@ -890,10 +963,12 @@ export async function installOrUpdateWork(
         );
         if (playRes.ok) {
           dlResult = playRes;
+        } else if (playRes.reason === 'DOWNLOAD_CANCELLED') {
+          dlResult = { ok: false, isHtmlOrAuth: false, statusCode: 0, reason: 'DOWNLOAD_CANCELLED' };
         }
       }
 
-      if (!dlResult) {
+      if (!dlResult && !fetchCancelled) {
         const downloadUrl =
           work.downloadUrl || `https://www.dlsite.com/maniax/download/=/product_id/${id}.html`;
         dlResult = await downloadFileViaElectronSession(
@@ -907,18 +982,27 @@ export async function installOrUpdateWork(
       }
       unregisterDownloadController(id, fetchCtrl);
 
-      if (!dlResult.ok) {
+      if (!dlResult || !dlResult.ok) {
         const reverted = upsertWork({
           workId: id,
           status: work.installDir && fs.existsSync(work.installDir) ? 'installed' : 'not_installed'
         });
         emitWorkUpdated(win, reverted);
+        if (fetchCancelled || dlResult?.reason === 'DOWNLOAD_CANCELLED') {
+          emitProgress(win, {
+            workId: id,
+            stage: 'cancelled',
+            percent: 0,
+            message: '已取消下载'
+          });
+          return { ok: false, message: '已取消下载' };
+        }
         const isTrialCien = work.libraryCategory === 'trial_cien';
         const errMsg =
-          dlResult.reason ||
+          dlResult?.reason ||
           (isTrialCien
-            ? `下载链接已失效或需要重新鉴权 (HTTP ${dlResult.statusCode || 403})，请前往 Ci-en 或体验版页面重新点击下载以刷新链接。`
-            : `DLsite 返回了网页而非压缩包流 (HTTP ${dlResult.statusCode || 0})。请确认已登录并拥有该作品，或直接点「导入本地压缩包」一键解压安装。`);
+            ? `下载链接已失效或需要重新鉴权 (HTTP ${dlResult?.statusCode || 403})，请前往 Ci-en 或体验版页面重新点击下载以刷新链接。`
+            : `DLsite 返回了网页而非压缩包流 (HTTP ${dlResult?.statusCode || 0})。请确认已登录并拥有该作品，或直接点「导入本地压缩包」一键解压安装。`);
         addDownloadHistory({
           workId: id,
           title: work.title,
@@ -1479,6 +1563,8 @@ export async function installDlcIntoBaseWork(
       let lastTotalBytes = 0;
       let lastPartLabel: string | undefined;
       let fetchPaused = false;
+      let fetchCancelled = false;
+      const abortController = new AbortController();
       let resumeResolvers: Array<() => void> = [];
       const pauseGate: PauseGate = {
         isPaused: () => fetchPaused,
@@ -1487,7 +1573,9 @@ export async function installDlcIntoBaseWork(
             ? new Promise<void>((resolve) => {
                 resumeResolvers.push(resolve);
               })
-            : Promise.resolve()
+            : Promise.resolve(),
+        isCancelled: () => fetchCancelled,
+        signal: abortController.signal
       };
       const reportProgress = (receivedBytes: number, totalBytes: number, partLabel?: string) => {
         lastReceivedBytes = receivedBytes;
@@ -1542,6 +1630,15 @@ export async function installDlcIntoBaseWork(
           resumeResolvers = [];
           for (const r of resolvers) r();
           emitPauseState(false, lastReceivedBytes, lastTotalBytes, lastPartLabel);
+        },
+        cancel: () => {
+          if (fetchCancelled) return;
+          fetchCancelled = true;
+          fetchPaused = false;
+          const resolvers = resumeResolvers;
+          resumeResolvers = [];
+          for (const r of resolvers) r();
+          abortController.abort();
         }
       };
       registerDownloadController(dlcId, fetchCtrl);
@@ -1564,9 +1661,12 @@ export async function installDlcIntoBaseWork(
           }
         );
         if (playRes.ok) dlResult = playRes;
+        else if (playRes.reason === 'DOWNLOAD_CANCELLED') {
+          dlResult = { ok: false, isHtmlOrAuth: false, statusCode: 0, reason: 'DOWNLOAD_CANCELLED' };
+        }
       }
 
-      if (!dlResult) {
+      if (!dlResult && !fetchCancelled) {
         const downloadUrl =
           dlcWork.downloadUrl || `https://www.dlsite.com/maniax/download/=/product_id/${dlcId}.html`;
         dlResult = await downloadFileViaElectronSession(
@@ -1580,13 +1680,17 @@ export async function installDlcIntoBaseWork(
       }
       unregisterDownloadController(dlcId, fetchCtrl);
 
-      if (!dlResult.ok) {
+      if (!dlResult || !dlResult.ok) {
         const reverted = upsertWork({
           workId: dlcId,
           status: dlcWork.status === 'installed' ? 'installed' : 'not_installed'
         });
         emitWorkUpdated(win, reverted);
-        const errMsg = dlResult.reason || `DLC 下载失败 (HTTP ${dlResult.statusCode || 0})`;
+        if (fetchCancelled || dlResult?.reason === 'DOWNLOAD_CANCELLED') {
+          emitProgress(win, { workId: dlcId, stage: 'cancelled', percent: 0, message: '已取消下载' });
+          return { ok: false, message: '已取消下载' };
+        }
+        const errMsg = dlResult?.reason || `DLC 下载失败 (HTTP ${dlResult?.statusCode || 0})`;
         addDownloadHistory({
           workId: dlcId,
           title: dlcWork.title,
