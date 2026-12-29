@@ -789,6 +789,7 @@ export interface DlsiteClientApi {
   moveSubtitleWindow: (dx: number, dy: number) => void;
   showSubtitleContextMenu: (prefs: SubtitlePrefs) => void;
   setSubtitleIgnoreMouse: (ignore: boolean) => void;
+  setSubtitleLocked: (locked: boolean) => void;
   launchWork: (
     workId: string,
     options?: { forceLocaleEmulator?: boolean }
@@ -811,5 +812,6 @@ export interface DlsiteClientApi {
   onFocusSubtitleWork: (cb: (workId: string) => void) => () => void;
   onSubtitlePrefsChange: (cb: (patch: Partial<SubtitlePrefs>) => void) => () => void;
   onSubtitleVisibilityChange: (cb: (open: boolean) => void) => () => void;
+  onSubtitleHoverZone: (cb: (zone: 'none' | 'window' | 'actions') => void) => () => void;
   onLocaleChanged: (cb: (locale: AppLocale) => void) => () => void;
 }

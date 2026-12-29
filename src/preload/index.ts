@@ -118,6 +118,7 @@ const api: DlsiteClientApi = {
   moveSubtitleWindow: (dx, dy) => ipcRenderer.send('subtitle:moveBy', dx, dy),
   showSubtitleContextMenu: (prefs) => ipcRenderer.send('subtitle:contextMenu', prefs),
   setSubtitleIgnoreMouse: (ignore) => ipcRenderer.send('subtitle:setIgnoreMouse', ignore),
+  setSubtitleLocked: (locked) => ipcRenderer.send('subtitle:setLocked', locked),
   launchWork: (workId, options) => ipcRenderer.invoke('work:launch', workId, options),
   createDesktopShortcut: (workId) => ipcRenderer.invoke('work:createDesktopShortcut', workId),
   getSaveVaultInfo: (workId) => ipcRenderer.invoke('saves:info', workId),
@@ -178,6 +179,12 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, open: boolean) => cb(open);
     ipcRenderer.on('subtitle:visibility', listener);
     return () => ipcRenderer.removeListener('subtitle:visibility', listener);
+  }
+  ,
+  onSubtitleHoverZone: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, zone: 'none' | 'window' | 'actions') => cb(zone);
+    ipcRenderer.on('subtitle:hoverZone', listener);
+    return () => ipcRenderer.removeListener('subtitle:hoverZone', listener);
   }
   ,
   onLocaleChanged: (cb) => {

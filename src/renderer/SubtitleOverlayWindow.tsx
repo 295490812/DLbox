@@ -63,10 +63,10 @@ export function SubtitleOverlayWindow() {
   });
   const [prefs, setPrefs] = useState<SubtitlePrefs>(loadPrefs);
   const [progress, setProgress] = useState(0);
+  const [hoverZone, setHoverZone] = useState<'none' | 'window' | 'actions'>('none');
 
   const syncedAtRef = useRef<number>(performance.now());
   const clickTimerRef = useRef<number | null>(null);
-  const isHoveringActionsRef = useRef<boolean>(false);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -100,23 +100,10 @@ export function SubtitleOverlayWindow() {
         window.clearTimeout(clickTimerRef.current);
         clickTimerRef.current = null;
       }
-      window.dlsiteApi.setSubtitleIgnoreMouse(!isHoveringActionsRef.current);
     } else {
-      window.dlsiteApi.setSubtitleIgnoreMouse(false);
+      setHoverZone('none');
     }
-  }, [prefs.locked]);
-
-  useEffect(() => {
-    const onBlur = () => {
-      if (prefs.locked) {
-        isHoveringActionsRef.current = false;
-        window.dlsiteApi.setSubtitleIgnoreMouse(true);
-      }
-    };
-    window.addEventListener('blur', onBlur);
-    return () => {
-      window.removeEventListener('blur', onBlur);
-    };
+    window.dlsiteApi.setSubtitleLocked(prefs.locked);
   }, [prefs.locked]);
 
   useEffect(() => {
@@ -141,9 +128,14 @@ export function SubtitleOverlayWindow() {
       setPrefs((prev) => ({ ...prev, ...patch }));
     });
 
+    const offHover = window.dlsiteApi.onSubtitleHoverZone((zone) => {
+      setHoverZone(zone);
+    });
+
     return () => {
       offState();
       offPrefs();
+      offHover();
     };
   }, []);
 
@@ -180,19 +172,7 @@ export function SubtitleOverlayWindow() {
       }}
     >
       <div
-        className="ktv-top-actions"
-        onMouseEnter={() => {
-          isHoveringActionsRef.current = true;
-          if (prefs.locked) {
-            window.dlsiteApi.setSubtitleIgnoreMouse(false);
-          }
-        }}
-        onMouseLeave={() => {
-          isHoveringActionsRef.current = false;
-          if (prefs.locked) {
-            window.dlsiteApi.setSubtitleIgnoreMouse(true);
-          }
-        }}
+        className={`ktv-top-actions${prefs.locked && hoverZone !== 'none' ? ' is-revealed' : ''}${prefs.locked && hoverZone === 'actions' ? ' is-active-zone' : ''}`}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => {

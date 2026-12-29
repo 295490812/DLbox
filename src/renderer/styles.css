@@ -9960,9 +9960,14 @@ body.ktv-transparent-doc #root {
   -webkit-app-region: no-drag;
 }
 
+.ktv-top-actions.is-revealed {
+  opacity: 0.78;
+}
+
 .ktv-root:hover .ktv-top-actions,
 .ktv-top-actions:hover,
-.ktv-top-actions:focus-within {
+.ktv-top-actions:focus-within,
+.ktv-top-actions.is-active-zone {
   opacity: 1;
 }
 

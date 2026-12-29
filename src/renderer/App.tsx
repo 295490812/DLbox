@@ -1759,7 +1759,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               title="购买点数 / 查看点数"
             >
               <Coins size={13} />
-              <span>
+              <span data-no-i18n="true">
                 {userProfile.points !== undefined
                   ? `${userProfile.points.toLocaleString('en-US')} pt`
                   : '-- pt'}
@@ -1786,7 +1786,14 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   <User size={12} />
                 </span>
               )}
-              <span className="user-name">{userProfile.displayName}</span>
+              <span
+                className="user-name"
+                data-no-i18n={
+                  loginStatus.loggedIn && userProfile.displayName !== 'DLsite 用户' ? 'true' : undefined
+                }
+              >
+                {userProfile.displayName}
+              </span>
             </button>
 
             <div className="win-controls steam-win-controls">

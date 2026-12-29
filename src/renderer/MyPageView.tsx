@@ -398,7 +398,14 @@ export default function MyPageView({
               </div>
             )}
             <div>
-              <div className="mypage-username">{profile.displayName}</div>
+              <div
+                className="mypage-username"
+                data-no-i18n={
+                  profile.loggedIn && profile.displayName !== 'DLsite 用户' ? 'true' : undefined
+                }
+              >
+                {profile.displayName}
+              </div>
               <div className="mypage-sub">
                 <span>DLsite 个人主页</span>
                 <button

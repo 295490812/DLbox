@@ -95,12 +95,22 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     const applyTextNode = (node: Text, targetLocale: AppLocale) => {
       if (isInsideNoI18n(node)) return;
       const current = node.nodeValue ?? '';
+      if (targetLocale === 'zh-cn') {
+        const savedSource = origTextMap.get(node);
+        if (savedSource !== undefined) {
+          if (savedSource !== current) {
+            node.nodeValue = savedSource;
+          }
+          origTextMap.delete(node);
+        }
+        return;
+      }
       let source = origTextMap.get(node);
       if (source === undefined) {
         source = current;
         origTextMap.set(node, source);
       }
-      const next = targetLocale === 'zh-cn' ? source : translateUiString(source, targetLocale);
+      const next = translateUiString(source, targetLocale);
       if (next !== current) {
         node.nodeValue = next;
       }
@@ -112,6 +122,16 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       for (const attr of TRANSLATABLE_ATTRS) {
         const current = el.getAttribute(attr);
         if (current === null) continue;
+        if (targetLocale === 'zh-cn') {
+          const savedSource = attrStore?.get(attr);
+          if (savedSource !== undefined) {
+            if (savedSource !== current) {
+              el.setAttribute(attr, savedSource);
+            }
+            attrStore?.delete(attr);
+          }
+          continue;
+        }
         if (!attrStore) {
           attrStore = new Map<string, string>();
           origAttrMap.set(el, attrStore);
@@ -121,7 +141,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
           source = current;
           attrStore.set(attr, source);
         }
-        const next = targetLocale === 'zh-cn' ? source : translateUiString(source, targetLocale);
+        const next = translateUiString(source, targetLocale);
         if (next !== current) {
           el.setAttribute(attr, next);
         }

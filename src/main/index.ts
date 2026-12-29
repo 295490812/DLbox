@@ -188,6 +188,69 @@ let isAppQuitting = false;
 const externalVideoProcs = new Set<ChildProcess>();
 const mediaViewerSessions = new Map<string, MediaViewerPayload>();
 let latestSubtitleState: SubtitleOverlayState = { text: '', trackTitle: '', isPlaying: false };
+let subtitleLocked = false;
+let subtitleHoverTimer: NodeJS.Timeout | null = null;
+let subtitleLastHoverZone: 'none' | 'window' | 'actions' = 'none';
+let subtitleIgnoreMouseActive = false;
+
+function stopSubtitleHoverPolling(): void {
+  if (subtitleHoverTimer) {
+    clearInterval(subtitleHoverTimer);
+    subtitleHoverTimer = null;
+  }
+  subtitleLastHoverZone = 'none';
+  subtitleIgnoreMouseActive = false;
+}
+
+function syncSubtitleHoverZone(): void {
+  if (!subtitleWindow || subtitleWindow.isDestroyed() || !subtitleLocked) {
+    stopSubtitleHoverPolling();
+    return;
+  }
+  const b = subtitleWindow.getBounds();
+  const pt = screen.getCursorScreenPoint();
+  const inWindow =
+    pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
+  const centerX = b.x + b.width / 2;
+  const inActions =
+    pt.x >= centerX - 64 && pt.x <= centerX + 64 && pt.y >= b.y - 4 && pt.y <= b.y + 42;
+  const zone: 'none' | 'window' | 'actions' = inActions ? 'actions' : inWindow ? 'window' : 'none';
+  const shouldIgnore = zone !== 'actions';
+
+  if (shouldIgnore !== subtitleIgnoreMouseActive) {
+    subtitleIgnoreMouseActive = shouldIgnore;
+    if (shouldIgnore) {
+      subtitleWindow.setIgnoreMouseEvents(true, { forward: true });
+    } else {
+      subtitleWindow.setIgnoreMouseEvents(false);
+    }
+  }
+  if (zone !== subtitleLastHoverZone) {
+    subtitleLastHoverZone = zone;
+    subtitleWindow.webContents.send('subtitle:hoverZone', zone);
+  }
+}
+
+function applySubtitleLockState(locked: boolean): void {
+  subtitleLocked = locked;
+  rebuildTrayMenu(getSettings().locale || 'zh-cn');
+  if (!subtitleWindow || subtitleWindow.isDestroyed()) {
+    stopSubtitleHoverPolling();
+    return;
+  }
+  if (!locked) {
+    stopSubtitleHoverPolling();
+    subtitleWindow.setIgnoreMouseEvents(false);
+    subtitleWindow.webContents.send('subtitle:hoverZone', 'none');
+    return;
+  }
+  subtitleIgnoreMouseActive = false;
+  subtitleLastHoverZone = 'none';
+  syncSubtitleHoverZone();
+  if (!subtitleHoverTimer) {
+    subtitleHoverTimer = setInterval(syncSubtitleHoverZone, 40);
+  }
+}
 
 function resolveAppIconPath(preferIco = true): string | undefined {
   const names = preferIco ? ['icon.ico', 'icon.png'] : ['icon.png', 'icon.ico'];
@@ -321,13 +384,34 @@ function quitAppCleanly(): void {
 function rebuildTrayMenu(locale: AppLocale): void {
   if (!appTray) return;
   try {
-    appTray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: i18nT(locale, '显示主窗口'), click: () => showMainWindowFromTray() },
-        { type: 'separator' },
-        { label: i18nT(locale, '退出客户端'), click: () => quitAppCleanly() }
-      ])
-    );
+    const items: Electron.MenuItemConstructorOptions[] = [
+      { label: i18nT(locale, '显示主窗口'), click: () => showMainWindowFromTray() }
+    ];
+    if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+      items.push({ type: 'separator' });
+      if (subtitleLocked) {
+        items.push({
+          label: i18nT(locale, '解锁桌面字幕'),
+          click: () => {
+            applySubtitleLockState(false);
+            if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+              subtitleWindow.webContents.send('subtitle:prefsChange', { locked: false });
+            }
+          }
+        });
+      }
+      items.push({
+        label: i18nT(locale, '关闭桌面字幕'),
+        click: () => {
+          if (subtitleWindow && !subtitleWindow.isDestroyed()) {
+            subtitleWindow.close();
+          }
+        }
+      });
+    }
+    items.push({ type: 'separator' });
+    items.push({ label: i18nT(locale, '退出客户端'), click: () => quitAppCleanly() });
+    appTray.setContextMenu(Menu.buildFromTemplate(items));
   } catch {
     // ignore tray menu rebuild error
   }
@@ -1612,11 +1696,15 @@ function registerIpcHandlers(): void {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('subtitle:visibility', true);
     }
+    rebuildTrayMenu(getSettings().locale || 'zh-cn');
     subtitleWindow.on('closed', () => {
+      stopSubtitleHoverPolling();
+      subtitleLocked = false;
       subtitleWindow = null;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('subtitle:visibility', false);
       }
+      rebuildTrayMenu(getSettings().locale || 'zh-cn');
     });
     return { ok: true };
   });
@@ -1674,6 +1762,10 @@ function registerIpcHandlers(): void {
     } else {
       subtitleWindow.setIgnoreMouseEvents(false);
     }
+  });
+
+  ipcMain.on('subtitle:setLocked', (_e, locked: boolean) => {
+    applySubtitleLockState(Boolean(locked));
   });
 
   ipcMain.on('subtitle:contextMenu', (_e, prefs: SubtitlePrefs) => {
