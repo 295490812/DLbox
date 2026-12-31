@@ -9,6 +9,8 @@ import { getWork } from './db';
 import { ensureDlsitePlaySession } from './dlsite';
 
 const playCookieCache = new Map<string, string>();
+const PLAY_SIGN_TIMEOUT_MS = 15_000;
+const PLAY_TREE_TIMEOUT_MS = 20_000;
 const localPlayToken = crypto.randomBytes(16).toString('hex');
 const localVideoSessions = new Map<string, MediaViewerPayload>();
 let localPlayServer: http.Server | null = null;
@@ -478,7 +480,8 @@ export function fetchPlayCdnResponse(
   method = 'GET',
   rangeHeader?: string | null,
   explicitCookieHeader?: string,
-  fileNameHint?: string
+  fileNameHint?: string,
+  timeoutMs?: number
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     const req = net.request({
@@ -496,6 +499,36 @@ export function fetchPlayCdnResponse(
     }
     if (rangeHeader) {
       req.setHeader('Range', rangeHeader);
+    }
+
+    let settled = false;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    const settle = (action: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      action();
+    };
+
+    if (timeoutMs && timeoutMs > 0) {
+      // Only guard the wait for response headers; already-streaming bodies are unaffected.
+      timeoutTimer = setTimeout(() => {
+        settle(() => {
+          try {
+            req.abort();
+          } catch {
+            // Ignore abort errors on an already closed request
+          }
+          const timeoutError = new Error(
+            `请求超时（${Math.max(1, Math.round(timeoutMs / 1000))} 秒未收到响应）`
+          );
+          timeoutError.name = 'TimeoutError';
+          reject(timeoutError);
+        });
+      }, timeoutMs);
     }
 
     req.on('response', (res) => {
@@ -549,16 +582,18 @@ export function fetchPlayCdnResponse(
 
       const status = res.statusCode || 200;
       const body = status === 204 || status === 304 || method === 'HEAD' ? null : stream;
-      resolve(
-        new Response(body, {
-          status,
-          statusText: res.statusMessage || '',
-          headers
-        })
+      settle(() =>
+        resolve(
+          new Response(body, {
+            status,
+            statusText: res.statusMessage || '',
+            headers
+          })
+        )
       );
     });
 
-    req.on('error', (err) => reject(err));
+    req.on('error', (err) => settle(() => reject(err)));
     req.end();
   });
 }
@@ -881,14 +916,38 @@ export async function fetchPlayWorkContent(workId: string): Promise<PlayWorkCont
 
   try {
     const signUrl = `https://play.dlsite.com/api/v3/download/sign/cookie?workno=${encodeURIComponent(id)}`;
-    const signRes = await session.defaultSession.fetch(signUrl, {
-      method: 'GET',
-      credentials: 'include',
-      headers: {
-        Accept: 'application/json, */*',
-        Referer: 'https://play.dlsite.com/'
+    let signRes: Response;
+    try {
+      signRes = await session.defaultSession.fetch(signUrl, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json, */*',
+          Referer: 'https://play.dlsite.com/'
+        },
+        signal: AbortSignal.timeout(PLAY_SIGN_TIMEOUT_MS)
+      });
+    } catch (signErr) {
+      if (hasLocalDir && localWork?.installDir) {
+        return buildLocalWorkContent(id, localWork.installDir);
       }
-    });
+      const signTimedOut =
+        signErr instanceof Error &&
+        (signErr.name === 'TimeoutError' || signErr.name === 'AbortError');
+      console.log('[dlsitePlay] sign/cookie request failed:', {
+        workId: id,
+        error: signErr instanceof Error ? signErr.message : String(signErr)
+      });
+      return {
+        ok: false,
+        workId: id,
+        tree: [],
+        totalFiles: 0,
+        message: signTimedOut
+          ? '连接 DLsite Play 超时，请检查网络后重试'
+          : `获取 DLsite Play 授权失败：${signErr instanceof Error ? signErr.message : String(signErr)}`
+      };
+    }
 
     if (!signRes.ok) {
       if (hasLocalDir && localWork?.installDir) {
@@ -941,7 +1000,35 @@ export async function fetchPlayWorkContent(workId: string): Promise<PlayWorkCont
       signedCookieKeys: Object.keys(signedCookieMap)
     });
 
-    const treeRes = await fetchPlayCdnResponse(`${downloadPrefix}ziptree.json`, 'GET', null, cookieHeader);
+    let treeRes: Response;
+    try {
+      treeRes = await fetchPlayCdnResponse(
+        `${downloadPrefix}ziptree.json`,
+        'GET',
+        null,
+        cookieHeader,
+        undefined,
+        PLAY_TREE_TIMEOUT_MS
+      );
+    } catch (treeErr) {
+      if (hasLocalDir && localWork?.installDir) {
+        return buildLocalWorkContent(id, localWork.installDir);
+      }
+      const treeTimedOut = treeErr instanceof Error && treeErr.name === 'TimeoutError';
+      console.log('[dlsitePlay] ziptree.json request failed:', {
+        workId: id,
+        error: treeErr instanceof Error ? treeErr.message : String(treeErr)
+      });
+      return {
+        ok: false,
+        workId: id,
+        tree: [],
+        totalFiles: 0,
+        message: treeTimedOut
+          ? '获取 DLsite Play 作品目录超时，请检查网络后重试'
+          : `加载作品目录失败：${treeErr instanceof Error ? treeErr.message : String(treeErr)}`
+      };
+    }
 
     if (!treeRes.ok) {
       const errSnippet = await treeRes.text().catch(() => '');
