@@ -8,6 +8,10 @@
 
 **DLbox** 是一款类 Steam 体验的 DLsite Windows 桌面端客户端（Electron + React + TypeScript）。
 
+**QQ：**
+
+![QQ: 281383154](https://count.getloli.com/@DLbox-qq?theme=moebooru&padding=1&num=281383154)
+
 ### 基础功能
 - **原生商店与作品库**：浏览 DLsite 商店、收藏夹与购物车，一键同步已购作品并按类型分类管理。
 - **下载管理与转区启动**：支持下载暂停/继续、自动解压、历史重下，内置 Locale Emulator 日区转区启动。
