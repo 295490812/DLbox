@@ -192,7 +192,12 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
           if (m.type === 'characterData' && m.target.nodeType === Node.TEXT_NODE) {
             const textNode = m.target as Text;
             // React or app code updated the text node to a new value -> treat new value as source
+            // Ignore self-triggered / already-translated values so origTextMap is never overwritten with translated text
             const latest = textNode.nodeValue ?? '';
+            const savedSource = origTextMap.get(textNode);
+            if (savedSource !== undefined && translateUiString(savedSource, curLocale) === latest) {
+              continue;
+            }
             origTextMap.set(textNode, latest);
             applyTextNode(textNode, curLocale);
           } else if (m.type === 'attributes' && m.target instanceof Element && m.attributeName) {
@@ -200,6 +205,10 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
             const latest = el.getAttribute(m.attributeName);
             if (latest !== null) {
               let store = origAttrMap.get(el);
+              const savedSource = store?.get(m.attributeName);
+              if (savedSource !== undefined && translateUiString(savedSource, curLocale) === latest) {
+                continue;
+              }
               if (!store) {
                 store = new Map();
                 origAttrMap.set(el, store);
@@ -214,6 +223,8 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } finally {
+        // Drain mutations queued by our own DOM writes before resetting applyingRef
+        observer.takeRecords();
         applyingRef.current = false;
       }
     });

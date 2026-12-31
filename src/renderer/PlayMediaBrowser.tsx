@@ -28,7 +28,7 @@ import {
   Volume2,
   X
 } from 'lucide-react';
-import type { PlayTreeNode, WorkRecord } from '../shared/types';
+import type { PlaySyncedPlaylist, PlayTreeNode, WorkRecord } from '../shared/types';
 import { useGlobalAudio } from './AudioPlayerContext';
 import {
   buildSectionsFromCustomMarkers,
@@ -439,9 +439,16 @@ const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5, 2.0];
 interface PlayMediaBrowserProps {
   work: WorkRecord;
   onSelectWork?: (workId: string) => void;
+  playPlaylists?: PlaySyncedPlaylist[];
+  worksById?: Map<string, WorkRecord>;
 }
 
-export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) {
+export function PlayMediaBrowser({
+  work,
+  onSelectWork,
+  playPlaylists = [],
+  worksById
+}: PlayMediaBrowserProps) {
   const globalAudio = useGlobalAudio();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -449,12 +456,46 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
   const [totalFiles, setTotalFiles] = useState(0);
   const [folderTrail, setFolderTrail] = useState<string[]>([]);
   const [reloadToken, setReloadToken] = useState(0);
+  const forceRefreshRef = useRef(false);
 
   // Audio Studio local selection / preview state (actual playback runs persistently in globalAudio)
   const [selectedQuality, setSelectedQuality] = useState<string>('');
   const [selectedSeMode, setSelectedSeMode] = useState<SeMode>('se_on');
   const [previewTrack, setPreviewTrack] = useState<PlayTreeNode | null>(null);
   const [leftTab, setLeftTab] = useState<'tracks' | 'queue'>('tracks');
+  // '__local_queue__' represents local workQueue; otherwise PlaySyncedPlaylist.id
+  const [selectedQueueSource, setSelectedQueueSource] = useState<string>('');
+
+  const resolvedQueueSource = useMemo(() => {
+    if (selectedQueueSource === '__local_queue__') return '__local_queue__';
+    if (selectedQueueSource && playPlaylists.some((p) => p.id === selectedQueueSource)) {
+      return selectedQueueSource;
+    }
+    if (
+      globalAudio.activeSyncedPlaylist &&
+      playPlaylists.some((p) => p.id === globalAudio.activeSyncedPlaylist?.playlistId)
+    ) {
+      return globalAudio.activeSyncedPlaylist.playlistId;
+    }
+    const firstNonEmptyPl = playPlaylists.find((p) => p.tracks.length > 0);
+    if (firstNonEmptyPl) return firstNonEmptyPl.id;
+    if (globalAudio.workQueue.length > 0) return '__local_queue__';
+    if (playPlaylists.length > 0) return playPlaylists[0].id;
+    return '__local_queue__';
+  }, [selectedQueueSource, playPlaylists, globalAudio.activeSyncedPlaylist, globalAudio.workQueue.length]);
+
+  const activePlayPlaylist = useMemo(
+    () =>
+      resolvedQueueSource === '__local_queue__'
+        ? null
+        : playPlaylists.find((p) => p.id === resolvedQueueSource) || null,
+    [resolvedQueueSource, playPlaylists]
+  );
+
+  const totalQueueCount = useMemo(() => {
+    const syncedTotal = playPlaylists.reduce((acc, p) => acc + p.tracks.length, 0);
+    return syncedTotal + globalAudio.workQueue.length;
+  }, [playPlaylists, globalAudio.workQueue.length]);
 
   const isThisWorkPlaying = globalAudio.playingWork?.workId === work.workId;
   const activeAudio =
@@ -551,8 +592,10 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     setActiveTextFile(null);
     setTextContent('');
 
+    const shouldForceRefresh = forceRefreshRef.current;
+    forceRefreshRef.current = false;
     window.dlsiteApi
-      .fetchPlayWorkContent(work.workId)
+      .fetchPlayWorkContent(work.workId, shouldForceRefresh)
       .then((res) => {
         if (cancelled) return;
         if (!res.ok) {
@@ -1168,8 +1211,9 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
     }
 
     if (file.mediaKind === 'video') {
+      const playableAll = allVideos.filter((f) => Boolean(f.mediaUrl));
       const folderVideos = currentNodes.files.filter((f) => f.mediaKind === 'video' && f.mediaUrl);
-      const list = folderVideos.length > 0 ? folderVideos : allVideos;
+      const list = playableAll.length > 0 ? playableAll : folderVideos;
       const idx = list.findIndex((f) => f.path === file.path);
       openMediaWindow('video', list, idx >= 0 ? idx : 0);
       return;
@@ -1264,14 +1308,27 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
                   className={`pm-left-tab ${leftTab === 'queue' ? 'active' : ''}`}
                   onClick={() => setLeftTab('queue')}
                 >
-                  播单 ({globalAudio.workQueue.length})
+                  播单 ({totalQueueCount})
                 </button>
               </div>
               {leftTab === 'tracks' ? (
-                <span className="pm-studio-playlist-count">
+                <span
+                  className="pm-studio-playlist-count"
+                  title={`${selectedQuality}${audioGroups.workHasBothSe ? (selectedSeMode === 'se_off' ? ' · 无音效' : ' · 有音效') : ''}`}
+                >
                   {selectedQuality}
                   {audioGroups.workHasBothSe ? (selectedSeMode === 'se_off' ? ' · 无音效' : ' · 有音效') : ''}
                 </span>
+              ) : activePlayPlaylist ? (
+                activePlayPlaylist.tracks.length > 0 ? (
+                  <button
+                    type="button"
+                    className="pm-queue-clear-btn"
+                    onClick={() => void globalAudio.playSyncedPlaylistTrack(activePlayPlaylist, 0, worksById)}
+                  >
+                    连播
+                  </button>
+                ) : null
               ) : globalAudio.workQueue.length > 0 ? (
                 <button
                   type="button"
@@ -1308,52 +1365,117 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
                 })}
               </div>
             ) : (
-              <div className="pm-studio-track-list">
-                {globalAudio.workQueue.length === 0 ? (
-                  <div className="pm-queue-empty">
-                    播单为空
-                    <br />
-                    右键库中音声作品可添加到播放队列
+              <div className="pm-play-pl-wrap">
+                {playPlaylists.length > 0 && (
+                  <select
+                    className="pm-play-pl-select"
+                    value={resolvedQueueSource}
+                    onChange={(e) => setSelectedQueueSource(e.target.value)}
+                  >
+                    {playPlaylists.map((pl) => (
+                      <option key={pl.id} value={pl.id}>
+                        {pl.title} ({pl.tracks.length})
+                      </option>
+                    ))}
+                    <option value="__local_queue__">
+                      临时待播队列 ({globalAudio.workQueue.length})
+                    </option>
+                  </select>
+                )}
+
+                {activePlayPlaylist ? (
+                  <div className="pm-studio-track-list">
+                    {activePlayPlaylist.tracks.length === 0 ? (
+                      <div className="pm-queue-empty">暂无曲目</div>
+                    ) : (
+                      activePlayPlaylist.tracks.map((tr, idx) => {
+                        const trackWork = worksById?.get(tr.workId.toUpperCase());
+                        const isCur =
+                          globalAudio.activeSyncedPlaylist?.playlistId === activePlayPlaylist.id &&
+                          globalAudio.activeSyncedPlaylist.currentIndex === idx;
+                        return (
+                          <div
+                            key={`${activePlayPlaylist.id}-${idx}-${tr.workId}-${tr.src}`}
+                            className={`pm-queue-work-item ${isCur ? 'active' : ''}`}
+                            onClick={() => {
+                              void globalAudio.playSyncedPlaylistTrack(activePlayPlaylist, idx, worksById);
+                            }}
+                          >
+                            {trackWork?.coverUrl ? (
+                              <img className="pm-queue-cover" src={trackWork.coverUrl} alt="" />
+                            ) : (
+                              <span className="pm-studio-track-num">
+                                {isCur && globalAudio.isPlaying ? (
+                                  <Volume2 size={13} />
+                                ) : (
+                                  String(idx + 1).padStart(2, '0')
+                                )}
+                              </span>
+                            )}
+                            <div className="pm-queue-meta">
+                              <div className="pm-queue-title" title={tr.title}>
+                                {tr.title}
+                              </div>
+                              <div className="pm-queue-sub" title={trackWork?.title || tr.workId}>
+                                {isCur && globalAudio.isPlaying
+                                  ? '正在播放'
+                                  : trackWork?.title || tr.workId}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
                   </div>
                 ) : (
-                  globalAudio.workQueue.map((qw, idx) => {
-                    const isPlayingQueued = globalAudio.playingWork?.workId === qw.workId;
-                    return (
-                      <div
-                        key={qw.workId}
-                        className={`pm-queue-work-item ${isPlayingQueued ? 'active' : ''}`}
-                        onClick={() => {
-                          onSelectWork?.(qw.workId);
-                          void globalAudio.playQueuedWork(qw);
-                        }}
-                      >
-                        {qw.coverUrl ? (
-                          <img className="pm-queue-cover" src={qw.coverUrl} alt="" />
-                        ) : (
-                          <span className="pm-studio-track-num">{String(idx + 1).padStart(2, '0')}</span>
-                        )}
-                        <div className="pm-queue-meta">
-                          <div className="pm-queue-title" title={qw.title}>
-                            {qw.title}
-                          </div>
-                          <div className="pm-queue-sub">
-                            {isPlayingQueued ? '正在播放' : qw.circleName || qw.workId}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="pm-queue-remove-btn"
-                          title="从播单移除"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            globalAudio.removeQueuedWork(qw.workId);
-                          }}
-                        >
-                          <X size={12} />
-                        </button>
+                  <div className="pm-studio-track-list">
+                    {globalAudio.workQueue.length === 0 ? (
+                      <div className="pm-queue-empty">
+                        播单为空
+                        <br />
+                        右键库中音声作品可添加到播放队列
                       </div>
-                    );
-                  })
+                    ) : (
+                      globalAudio.workQueue.map((qw, idx) => {
+                        const isPlayingQueued = globalAudio.playingWork?.workId === qw.workId;
+                        return (
+                          <div
+                            key={qw.workId}
+                            className={`pm-queue-work-item ${isPlayingQueued ? 'active' : ''}`}
+                            onClick={() => {
+                              onSelectWork?.(qw.workId);
+                              void globalAudio.playQueuedWork(qw);
+                            }}
+                          >
+                            {qw.coverUrl ? (
+                              <img className="pm-queue-cover" src={qw.coverUrl} alt="" />
+                            ) : (
+                              <span className="pm-studio-track-num">{String(idx + 1).padStart(2, '0')}</span>
+                            )}
+                            <div className="pm-queue-meta">
+                              <div className="pm-queue-title" title={qw.title}>
+                                {qw.title}
+                              </div>
+                              <div className="pm-queue-sub">
+                                {isPlayingQueued ? '正在播放' : qw.circleName || qw.workId}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="pm-queue-remove-btn"
+                              title="从播单移除"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                globalAudio.removeQueuedWork(qw.workId);
+                              }}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -2001,7 +2123,10 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => setReloadToken((t) => t + 1)}
+              onClick={() => {
+                forceRefreshRef.current = true;
+                setReloadToken((t) => t + 1);
+              }}
               disabled={loading}
             >
               <RotateCw size={13} /> 刷新目录
@@ -2018,7 +2143,10 @@ export function PlayMediaBrowser({ work, onSelectWork }: PlayMediaBrowserProps) 
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => setReloadToken((t) => t + 1)}
+                onClick={() => {
+                  forceRefreshRef.current = true;
+                  setReloadToken((t) => t + 1);
+                }}
               >
                 重试
               </button>

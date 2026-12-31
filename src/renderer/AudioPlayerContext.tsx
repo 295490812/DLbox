@@ -1,5 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { PlayTreeNode, SubtitleOverlayState, WorkRecord } from '../shared/types';
+import type {
+  PlaySyncedPlaylist,
+  PlaySyncedPlaylistTrack,
+  PlayTreeNode,
+  SubtitleOverlayState,
+  WorkRecord
+} from '../shared/types';
+
+export interface ActiveSyncedPlaylistSession {
+  playlistId: string;
+  playlistTitle: string;
+  tracks: PlaySyncedPlaylistTrack[];
+  currentIndex: number;
+}
 
 export interface GlobalLyricLine {
   time: number;
@@ -67,6 +80,73 @@ function loadSavedWorkQueue(): WorkRecord[] {
   return [];
 }
 
+function normalizeMediaPath(raw: string): string {
+  return String(raw || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase();
+}
+
+function matchAudioNodeForSrc(allAudios: PlayTreeNode[], src: string): PlayTreeNode | null {
+  if (allAudios.length === 0) return null;
+  const targetNorm = normalizeMediaPath(src);
+  if (!targetNorm) return null;
+  const targetBase = targetNorm.split('/').pop() || targetNorm;
+  const targetStem = stripExt(targetBase).toLowerCase();
+
+  // 1. Exact normalized path match
+  const exact = allAudios.find((n) => normalizeMediaPath(n.path) === targetNorm);
+  if (exact) return exact;
+
+  // 2. Suffix path match (handles optional top-level wrapper folder)
+  const suffix = allAudios.find((n) => {
+    const p = normalizeMediaPath(n.path);
+    return p.endsWith(`/${targetNorm}`) || targetNorm.endsWith(`/${p}`);
+  });
+  if (suffix) return suffix;
+
+  // 3. Exact filename match
+  const byName = allAudios.find((n) => n.name.trim().toLowerCase() === targetBase);
+  if (byName) return byName;
+
+  // 4. Stem match without extension (e.g. wav vs optimized mp3)
+  if (targetStem) {
+    const byStem = allAudios.find((n) => stripExt(n.name).toLowerCase() === targetStem);
+    if (byStem) return byStem;
+  }
+  return null;
+}
+
+function buildFallbackWorkRecord(workId: string, fallbackTitle: string): WorkRecord {
+  const id = workId.toUpperCase();
+  return {
+    workId: id,
+    title: fallbackTitle || id,
+    circleName: '',
+    workType: 'voice',
+    dlsiteTypeCode: 'SOU',
+    coverUrl: '',
+    productUrl: `https://www.dlsite.com/maniax/work/=/product_id/${id}.html`,
+    tags: [],
+    remoteVersion: '',
+    remoteUpdatedAt: '',
+    installedVersion: '',
+    installedAt: '',
+    installDir: '',
+    exePath: '',
+    useLocaleEmulator: false,
+    saveEngine: 'unknown',
+    saveSourcePath: '',
+    saveLastSyncedAt: '',
+    playTimeSec: 0,
+    lastPlayedAt: '',
+    status: 'not_installed',
+    hasUpdate: false,
+    isOwned: true,
+    createdAt: ''
+  };
+}
+
 export interface AudioPlayerContextValue {
   playingWork: WorkRecord | null;
   activeTrack: PlayTreeNode | null;
@@ -78,6 +158,8 @@ export interface AudioPlayerContextValue {
   audioVolume: number;
   isSubtitleOpen: boolean;
   workQueue: WorkRecord[];
+  activeSyncedPlaylist: ActiveSyncedPlaylistSession | null;
+  syncedPlaylistLoading: boolean;
   playWorkTrack: (
     work: WorkRecord,
     track: PlayTreeNode,
@@ -85,6 +167,11 @@ export interface AudioPlayerContextValue {
     startSec?: number,
     autoPlay?: boolean
   ) => void;
+  playSyncedPlaylistTrack: (
+    pl: PlaySyncedPlaylist,
+    index: number,
+    worksMap?: Map<string, WorkRecord>
+  ) => Promise<void>;
   updatePlaylistForPlayingWork: (workId: string, nextPlaylist: PlayTreeNode[]) => void;
   updateLyricsForPlayingWork: (workId: string, lines: GlobalLyricLine[]) => void;
   togglePlayPause: () => void;
@@ -111,6 +198,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
+  const syncedWorksMapRef = useRef<Map<string, WorkRecord>>(new Map());
+  const syncedTreeCacheRef = useRef<Map<string, PlayTreeNode[]>>(new Map());
+  const syncedPlaySeqRef = useRef<number>(0);
 
   const [playingWork, setPlayingWork] = useState<WorkRecord | null>(null);
   const [activeTrack, setActiveTrack] = useState<PlayTreeNode | null>(null);
@@ -123,6 +213,8 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const [isSubtitleOpen, setIsSubtitleOpen] = useState(false);
   const [lyricLines, setLyricLines] = useState<GlobalLyricLine[]>([]);
   const [workQueue, setWorkQueue] = useState<WorkRecord[]>(loadSavedWorkQueue);
+  const [activeSyncedPlaylist, setActiveSyncedPlaylist] = useState<ActiveSyncedPlaylistSession | null>(null);
+  const [syncedPlaylistLoading, setSyncedPlaylistLoading] = useState(false);
 
   const setAudioVolume = useCallback((vol: number) => {
     const clamped = Number.isFinite(vol) ? Math.max(0, Math.min(MAX_AUDIO_VOLUME, vol)) : 1.0;
@@ -204,7 +296,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     }
   }, [audioSpeed, audioVolume, activeTrack, applyAudioVolume]);
 
-  const playWorkTrack = useCallback(
+  const startResolvedTrack = useCallback(
     (
       work: WorkRecord,
       track: PlayTreeNode,
@@ -237,6 +329,98 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       }, 30);
     },
     [playingWork?.workId, audioSpeed, audioVolume, applyAudioVolume]
+  );
+
+  const playWorkTrack = useCallback(
+    (
+      work: WorkRecord,
+      track: PlayTreeNode,
+      nextPlaylist: PlayTreeNode[],
+      startSec = 0,
+      autoPlay = true
+    ) => {
+      syncedPlaySeqRef.current += 1;
+      setActiveSyncedPlaylist(null);
+      setSyncedPlaylistLoading(false);
+      startResolvedTrack(work, track, nextPlaylist, startSec, autoPlay);
+    },
+    [startResolvedTrack]
+  );
+
+  const playSyncedPlaylistIndexInternal = useCallback(
+    async (
+      session: ActiveSyncedPlaylistSession,
+      targetIndex: number,
+      stepDir = 1,
+      skipAttempts = 0
+    ): Promise<void> => {
+      if (targetIndex < 0 || targetIndex >= session.tracks.length) return;
+      const seq = ++syncedPlaySeqRef.current;
+      const item = session.tracks[targetIndex];
+      const wid = item.workId.toUpperCase();
+      setActiveSyncedPlaylist({ ...session, currentIndex: targetIndex });
+      setSyncedPlaylistLoading(true);
+
+      try {
+        let allAudios = syncedTreeCacheRef.current.get(wid);
+        if (!allAudios) {
+          const res = await window.dlsiteApi.fetchPlayWorkContent(wid);
+          if (syncedPlaySeqRef.current !== seq) return;
+          if (res.ok) {
+            allAudios = collectAudioFilesFromTree(res.tree);
+            if (allAudios.length > 0) {
+              syncedTreeCacheRef.current.set(wid, allAudios);
+            }
+          }
+        }
+        if (syncedPlaySeqRef.current !== seq) return;
+
+        const matched = allAudios ? matchAudioNodeForSrc(allAudios, item.src) : null;
+        if (!matched) {
+          if (skipAttempts < 3) {
+            const nextIdx = targetIndex + (stepDir >= 0 ? 1 : -1);
+            if (nextIdx >= 0 && nextIdx < session.tracks.length) {
+              await playSyncedPlaylistIndexInternal(session, nextIdx, stepDir, skipAttempts + 1);
+              return;
+            }
+          }
+          setSyncedPlaylistLoading(false);
+          return;
+        }
+
+        const workRecord =
+          syncedWorksMapRef.current.get(wid) || buildFallbackWorkRecord(wid, item.title);
+        setSyncedPlaylistLoading(false);
+        startResolvedTrack(workRecord, matched, allAudios || [matched], 0, true);
+      } catch {
+        if (syncedPlaySeqRef.current === seq) {
+          setSyncedPlaylistLoading(false);
+        }
+      }
+    },
+    [startResolvedTrack]
+  );
+
+  const playSyncedPlaylistTrack = useCallback(
+    async (
+      pl: PlaySyncedPlaylist,
+      index: number,
+      worksMap?: Map<string, WorkRecord>
+    ): Promise<void> => {
+      if (worksMap) {
+        syncedWorksMapRef.current = worksMap;
+      }
+      if (!pl.tracks || pl.tracks.length === 0) return;
+      const clampedIdx = Math.max(0, Math.min(pl.tracks.length - 1, index));
+      const session: ActiveSyncedPlaylistSession = {
+        playlistId: pl.id,
+        playlistTitle: pl.title,
+        tracks: pl.tracks,
+        currentIndex: clampedIdx
+      };
+      await playSyncedPlaylistIndexInternal(session, clampedIdx, 1, 0);
+    },
+    [playSyncedPlaylistIndexInternal]
   );
 
   const updatePlaylistForPlayingWork = useCallback(
@@ -283,6 +467,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       }
     }
     pendingSeekRef.current = null;
+    syncedPlaySeqRef.current += 1;
+    setActiveSyncedPlaylist(null);
+    setSyncedPlaylistLoading(false);
     setIsPlaying(false);
     setPlayingWork(null);
     setActiveTrack(null);
@@ -348,6 +535,13 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
 
   const playAdjacentTrack = useCallback(
     (delta: number) => {
+      if (activeSyncedPlaylist && activeSyncedPlaylist.tracks.length > 0) {
+        const nextIdx = activeSyncedPlaylist.currentIndex + delta;
+        if (nextIdx >= 0 && nextIdx < activeSyncedPlaylist.tracks.length) {
+          void playSyncedPlaylistIndexInternal(activeSyncedPlaylist, nextIdx, delta >= 0 ? 1 : -1, 0);
+        }
+        return;
+      }
       if (!playingWork || !activeTrack || playlist.length === 0) return;
       const idx = playlist.findIndex((f) => f.path === activeTrack.path);
       if (idx < 0) return;
@@ -363,7 +557,16 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         }
       }
     },
-    [playingWork, activeTrack, playlist, playWorkTrack, workQueue, playQueuedWork]
+    [
+      activeSyncedPlaylist,
+      playSyncedPlaylistIndexInternal,
+      playingWork,
+      activeTrack,
+      playlist,
+      playWorkTrack,
+      workQueue,
+      playQueuedWork
+    ]
   );
 
   const enqueueWork = useCallback((work: WorkRecord): 'added' | 'exists' => {
@@ -421,6 +624,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       lineStartSec,
       lineEndSec,
       audioTimeSec: curSec,
+      trackDurationSec: totalDur,
       playbackRate: audioSpeed,
       updatedAtMs: Date.now()
     };
@@ -432,13 +636,33 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     window.dlsiteApi.updateSubtitleState(buildSubtitlePayload());
   }, [activeTrack, buildSubtitlePayload]);
 
-  // Global listener for click-to-pause/resume from external KTV subtitle window
+  // Global listener for click-to-pause/resume and transport actions from external KTV subtitle window
   useEffect(() => {
-    const off = window.dlsiteApi.onToggleAudioFromSubtitle(() => {
+    const offToggle = window.dlsiteApi.onToggleAudioFromSubtitle(() => {
       togglePlayPause();
     });
-    return off;
-  }, [togglePlayPause]);
+    const offAction = window.dlsiteApi.onSubtitleAudioAction((action) => {
+      if (action === 'togglePlay') {
+        togglePlayPause();
+      } else if (action === 'prev') {
+        playAdjacentTrack(-1);
+      } else if (action === 'next') {
+        playAdjacentTrack(1);
+      } else if (action === 'seekBack15') {
+        seekBy(-15);
+      } else if (action === 'seekForward15') {
+        seekBy(15);
+      }
+    });
+    const offSeek = window.dlsiteApi.onSeekAudioFromSubtitle((targetSec) => {
+      seekTo(targetSec);
+    });
+    return () => {
+      offToggle();
+      offAction();
+      offSeek();
+    };
+  }, [togglePlayPause, playAdjacentTrack, seekBy, seekTo]);
 
   // Sync external KTV subtitle window open/closed state
   useEffect(() => {
@@ -479,7 +703,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       audioVolume,
       isSubtitleOpen,
       workQueue,
+      activeSyncedPlaylist,
+      syncedPlaylistLoading,
       playWorkTrack,
+      playSyncedPlaylistTrack,
       updatePlaylistForPlayingWork,
       updateLyricsForPlayingWork,
       togglePlayPause,
@@ -508,7 +735,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       audioVolume,
       isSubtitleOpen,
       workQueue,
+      activeSyncedPlaylist,
+      syncedPlaylistLoading,
       playWorkTrack,
+      playSyncedPlaylistTrack,
       updatePlaylistForPlayingWork,
       updateLyricsForPlayingWork,
       togglePlayPause,

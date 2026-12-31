@@ -1,6 +1,26 @@
 import { BrowserWindow, net, session } from 'electron';
-import type { LoginResult, LoginStatus, UpdateCheckResult, WorkRecord, WorkType } from '../shared/types';
-import { deleteWorkRow, getWork, listWorks, upsertWork } from './db';
+import type {
+  LibraryCollection,
+  LibrarySyncProgressEvent,
+  LoginResult,
+  LoginStatus,
+  PlaySyncedPlaylist,
+  PlaySyncedPlaylistTrack,
+  SyncPlayListsResult,
+  UpdateCheckResult,
+  WorkRecord,
+  WorkType
+} from '../shared/types';
+import {
+  deleteWorkRow,
+  getLibraryCollections,
+  getPlayPlaylists,
+  getWork,
+  listWorks,
+  saveLibraryCollections,
+  savePlayPlaylists,
+  upsertWork
+} from './db';
 import { fetchBatchInfoAjax } from './store';
 
 const WORK_ID_REGEX = /\b([RVB]J\d{6,8})\b/i;
@@ -114,6 +134,8 @@ export async function getLoginStatus(): Promise<LoginStatus> {
 }
 
 export async function logoutDlsite(): Promise<{ ok: boolean }> {
+  playSessionCached = null;
+  playSessionInFlight = null;
   for (const domainFilter of ['dlsite.com', 'vivion.jp']) {
     const cookies = await session.defaultSession.cookies.get({ domain: domainFilter });
     for (const c of cookies) {
@@ -498,6 +520,11 @@ function pickLocalizedPlayText(val: unknown): string {
   return '';
 }
 
+const PLAY_AUTH_CHECK_TIMEOUT_MS = 10_000;
+const PLAY_SESSION_CACHE_TTL_MS = 10 * 60 * 1000;
+let playSessionCached: { ok: boolean; salesIds: string[]; ts: number } | null = null;
+let playSessionInFlight: Promise<{ ok: boolean; salesIds: string[] }> | null = null;
+
 async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: string[]; status: number; contentType: string }> {
   try {
     const res = await session.defaultSession.fetch('https://play.dlsite.com/api/v3/content/sales?last=0', {
@@ -505,7 +532,8 @@ async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: stri
       headers: {
         Accept: 'application/json',
         Referer: 'https://play.dlsite.com/'
-      }
+      },
+      signal: AbortSignal.timeout(PLAY_AUTH_CHECK_TIMEOUT_MS)
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!res.ok || !contentType.includes('application/json')) {
@@ -532,69 +560,102 @@ async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: stri
 
 /**
  * Ensures the Electron defaultSession is authenticated with play.dlsite.com via SSO.
+ * Deduplicates concurrent callers and caches successful auth for 10 minutes unless forceRefresh=true.
  */
-export async function ensureDlsitePlaySession(timeoutMs = 15000): Promise<{ ok: boolean; salesIds: string[] }> {
-  const direct = await checkDlsitePlayApiAuthed();
-  if (direct.ok) {
-    return { ok: true, salesIds: direct.salesIds };
+export async function ensureDlsitePlaySession(
+  timeoutMs = 15000,
+  forceRefresh = false
+): Promise<{ ok: boolean; salesIds: string[] }> {
+  if (
+    !forceRefresh &&
+    playSessionCached &&
+    playSessionCached.ok &&
+    Date.now() - playSessionCached.ts < PLAY_SESSION_CACHE_TTL_MS
+  ) {
+    return { ok: true, salesIds: playSessionCached.salesIds };
   }
 
-  const hidden = new BrowserWindow({
-    width: 1000,
-    height: 700,
-    show: false,
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true
-    }
-  });
+  if (playSessionInFlight) {
+    return playSessionInFlight;
+  }
 
-  try {
-    await hidden.loadURL('https://play.dlsite.com/login').catch(() => {});
-    let lastClickAt = 0;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !hidden.isDestroyed()) {
-      const probe = await checkDlsitePlayApiAuthed();
-      if (probe.ok) {
-        console.log('[dlsitePlay] SSO authenticated, sales count:', probe.salesIds.length);
-        return { ok: true, salesIds: probe.salesIds };
-      }
-
-      const curUrl = hidden.webContents.getURL();
-      if (/^https:\/\/play\.dlsite\.com/i.test(curUrl) && Date.now() - lastClickAt > 2500) {
-        const clicked = await hidden.webContents
-          .executeJavaScript(`
-            (function() {
-              const directLink = document.querySelector('a[href*="login.dlsite.com"], a[href*="/authorize"], a[href*="oauth"]');
-              if (directLink) { directLink.click(); return 'link:' + directLink.getAttribute('href'); }
-              const btns = Array.from(document.querySelectorAll('button, a'));
-              const b = btns.find((el) => /ログイン|Log in|登录|Sign in/i.test((el.textContent || '').trim()));
-              if (b) { b.click(); return 'btn:' + (b.textContent || '').trim().slice(0, 30); }
-              return '';
-            })()
-          `)
-          .catch(() => '');
-        if (clicked) {
-          lastClickAt = Date.now();
-          console.log('[dlsitePlay] clicked login trigger:', clicked);
-        }
-      }
-      await new Promise((r) => setTimeout(r, 500));
+  const run = (async (): Promise<{ ok: boolean; salesIds: string[] }> => {
+    const direct = await checkDlsitePlayApiAuthed();
+    if (direct.ok) {
+      playSessionCached = { ok: true, salesIds: direct.salesIds, ts: Date.now() };
+      return { ok: true, salesIds: direct.salesIds };
     }
 
-    const finalProbe = await checkDlsitePlayApiAuthed();
-    console.log('[dlsitePlay] auth ended:', {
-      ok: finalProbe.ok,
-      url: hidden.isDestroyed() ? '' : hidden.webContents.getURL(),
-      status: finalProbe.status,
-      contentType: finalProbe.contentType
+    const hidden = new BrowserWindow({
+      width: 1000,
+      height: 700,
+      show: false,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true
+      }
     });
-    return { ok: finalProbe.ok, salesIds: finalProbe.salesIds };
-  } catch {
-    return { ok: false, salesIds: [] };
+
+    try {
+      await hidden.loadURL('https://play.dlsite.com/login').catch(() => {});
+      let lastClickAt = 0;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline && !hidden.isDestroyed()) {
+        const probe = await checkDlsitePlayApiAuthed();
+        if (probe.ok) {
+          console.log('[dlsitePlay] SSO authenticated, sales count:', probe.salesIds.length);
+          playSessionCached = { ok: true, salesIds: probe.salesIds, ts: Date.now() };
+          return { ok: true, salesIds: probe.salesIds };
+        }
+
+        const curUrl = hidden.webContents.getURL();
+        if (/^https:\/\/play\.dlsite\.com/i.test(curUrl) && Date.now() - lastClickAt > 2500) {
+          const clicked = await hidden.webContents
+            .executeJavaScript(`
+              (function() {
+                const directLink = document.querySelector('a[href*="login.dlsite.com"], a[href*="/authorize"], a[href*="oauth"]');
+                if (directLink) { directLink.click(); return 'link:' + directLink.getAttribute('href'); }
+                const btns = Array.from(document.querySelectorAll('button, a'));
+                const b = btns.find((el) => /ログイン|Log in|登录|Sign in/i.test((el.textContent || '').trim()));
+                if (b) { b.click(); return 'btn:' + (b.textContent || '').trim().slice(0, 30); }
+                return '';
+              })()
+            `)
+            .catch(() => '');
+          if (clicked) {
+            lastClickAt = Date.now();
+            console.log('[dlsitePlay] clicked login trigger:', clicked);
+          }
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+
+      const finalProbe = await checkDlsitePlayApiAuthed();
+      console.log('[dlsitePlay] auth ended:', {
+        ok: finalProbe.ok,
+        url: hidden.isDestroyed() ? '' : hidden.webContents.getURL(),
+        status: finalProbe.status,
+        contentType: finalProbe.contentType
+      });
+      if (finalProbe.ok) {
+        playSessionCached = { ok: true, salesIds: finalProbe.salesIds, ts: Date.now() };
+      }
+      return { ok: finalProbe.ok, salesIds: finalProbe.salesIds };
+    } catch {
+      return { ok: false, salesIds: [] };
+    } finally {
+      if (!hidden.isDestroyed()) {
+        hidden.destroy();
+      }
+    }
+  })();
+
+  playSessionInFlight = run;
+  try {
+    return await run;
   } finally {
-    if (!hidden.isDestroyed()) {
-      hidden.destroy();
+    if (playSessionInFlight === run) {
+      playSessionInFlight = null;
     }
   }
 }
@@ -634,7 +695,10 @@ function parsePlayWorkItem(w: Record<string, any>): { wid: string; meta: PlayWor
   };
 }
 
-export async function fetchMetaViaDlsitePlay(ids: string[]): Promise<Map<string, PlayWorkMeta>> {
+export async function fetchMetaViaDlsitePlay(
+  ids: string[],
+  onProgress?: (done: number, total: number) => void
+): Promise<Map<string, PlayWorkMeta>> {
   const result = new Map<string, PlayWorkMeta>();
   if (ids.length === 0) return result;
 
@@ -645,6 +709,7 @@ export async function fetchMetaViaDlsitePlay(ids: string[]): Promise<Map<string,
   }
 
   let lastStatus = 0;
+  onProgress?.(0, ids.length);
   for (let i = 0; i < ids.length; i += 100) {
     const chunk = ids.slice(i, i + 100);
     try {
@@ -675,11 +740,13 @@ export async function fetchMetaViaDlsitePlay(ids: string[]): Promise<Map<string,
     } catch {
       // Ignore chunk error
     }
+    onProgress?.(Math.min(ids.length, i + chunk.length), ids.length);
   }
 
   // Individual /api/work/<id> fallback for any IDs missing from batch (e.g. up to 30 delisted items)
   const missing = ids.filter((id) => !result.has(id)).slice(0, 30);
-  for (const id of missing) {
+  for (let idx = 0; idx < missing.length; idx++) {
+    const id = missing[idx];
     try {
       const res = await session.defaultSession.fetch(`https://play.dlsite.com/api/work/${id}`, {
         credentials: 'include',
@@ -692,6 +759,9 @@ export async function fetchMetaViaDlsitePlay(ids: string[]): Promise<Map<string,
       if (parsed) result.set(parsed.wid, parsed.meta);
     } catch {
       // Ignore
+    }
+    if (missing.length > 0 && (idx % 3 === 0 || idx === missing.length - 1)) {
+      onProgress?.(ids.length, ids.length);
     }
   }
 
@@ -707,9 +777,29 @@ export async function fetchMetaViaDlsitePlay(ids: string[]): Promise<Map<string,
 /**
  * Syncs owned works from DLsite using the logged-in Electron session cookies.
  */
-export async function syncOwnedLibrary(): Promise<{ added: number; updated: number; total: number; message: string }> {
+export async function syncOwnedLibrary(
+  onProgress?: (event: LibrarySyncProgressEvent) => void
+): Promise<{ added: number; updated: number; total: number; message: string }> {
+  const emit = (
+    phase: LibrarySyncProgressEvent['phase'],
+    percent: number,
+    message: string,
+    current?: number,
+    total?: number
+  ) => {
+    onProgress?.({
+      phase,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      message,
+      current,
+      total
+    });
+  };
+
+  emit('auth', 3, '正在检查 DLsite 登录状态...');
   const login = await getLoginStatus();
   if (!login.loggedIn) {
+    emit('error', 100, '尚未登录 DLsite');
     return {
       added: 0,
       updated: 0,
@@ -727,7 +817,8 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
   const userbuyMeta = new Map<string, { title?: string; circleName?: string; coverUrl?: string }>();
 
   // 1) Primary source: DLsite Play purchased list (includes active + delisted/sales-ended works)
-  const playAuth = await ensureDlsitePlaySession();
+  emit('list', 8, '正在获取 DLsite Play 已购清单...');
+  const playAuth = await ensureDlsitePlaySession(15000, true);
   const playSalesSet = new Set<string>();
   if (playAuth.ok) {
     for (const id of playAuth.salesIds) {
@@ -736,7 +827,9 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
     }
   }
 
-  for (const url of jsonEndpoints) {
+  for (let i = 0; i < jsonEndpoints.length; i++) {
+    const url = jsonEndpoints[i];
+    emit('list', 14 + i * 4, `正在拉取站点已购记录 (${i + 1}/${jsonEndpoints.length})...`);
     try {
       const res = await session.defaultSession.fetch(url, {
         credentials: 'include',
@@ -758,6 +851,7 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
 
   // Also fetch mypage/userbuy HTML to extract real product_id links (NEVER image-bucket URLs like /RJ01441000/)
   // and fallback titles/covers for delisted/sales-ended works that product/info/ajax no longer returns.
+  emit('list', 22, '正在补全已下架作品信息...');
   try {
     const res = await session.defaultSession.fetch('https://www.dlsite.com/maniax/mypage/userbuy', {
       credentials: 'include',
@@ -802,6 +896,7 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
   }
 
   if (foundIds.size === 0) {
+    emit('error', 100, '未获取到已购作品');
     return {
       added: 0,
       updated: 0,
@@ -828,19 +923,32 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
 
   // Primary metadata & cover source: DLsite Play API v3 (works for both active and delisted works)
   const allIds = [...foundIds];
-  const playMetaMap = await fetchMetaViaDlsitePlay(allIds);
+  emit('meta_play', 26, `正在获取作品元数据 (0/${allIds.length})...`, 0, allIds.length);
+  const playMetaMap = await fetchMetaViaDlsitePlay(allIds, (done, total) => {
+    const pct = total > 0 ? 26 + (done / total) * 46 : 72;
+    emit('meta_play', pct, `正在获取作品元数据 (${done}/${total})...`, done, total);
+  });
 
   // Fallback to store product/info/ajax only for IDs missing title or cover in DLsite Play
   const missingFromPlay = allIds.filter((id) => {
     const pm = playMetaMap.get(id);
     return !pm?.title || !pm?.coverUrl;
   });
+  if (missingFromPlay.length > 0) {
+    emit('meta_store', 75, `正在从商店补全剩余 ${missingFromPlay.length} 部作品信息...`);
+  }
   const maniaxStats =
     missingFromPlay.length > 0 ? await fetchBatchInfoAjax(missingFromPlay, 'maniax') : {};
   const missingFromManiax = missingFromPlay.filter((id) => !maniaxStats[id]?.work_name);
+  if (missingFromManiax.length > 0) {
+    emit('meta_store', 81, `正在从全年龄站补全 ${missingFromManiax.length} 部作品信息...`);
+  }
   const homeStats =
     missingFromManiax.length > 0 ? await fetchBatchInfoAjax(missingFromManiax, 'home') : {};
   const stillMissing = missingFromManiax.filter((id) => !homeStats[id]?.work_name);
+  if (stillMissing.length > 0) {
+    emit('meta_store', 86, `正在从 AI 站补全 ${stillMissing.length} 部作品信息...`);
+  }
   const aiStats = stillMissing.length > 0 ? await fetchBatchInfoAjax(stillMissing, 'ai') : {};
 
   let added = 0;
@@ -848,7 +956,10 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
   let skippedUnresolved = 0;
   const unresolvedIds: string[] = [];
 
-  for (const id of allIds) {
+  emit('saving', 88, `正在写入本地作品库 (0/${allIds.length})...`, 0, allIds.length);
+  const reportStep = Math.max(1, Math.floor(allIds.length / 15));
+  for (let idx = 0; idx < allIds.length; idx++) {
+    const id = allIds[idx];
     const existing = getWork(id);
     const playMeta = playMetaMap.get(id);
     const stat = maniaxStats[id] || homeStats[id] || aiStats[id];
@@ -907,6 +1018,17 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
 
     if (existing) updated += 1;
     else added += 1;
+
+    if ((idx + 1) % reportStep === 0 || idx === allIds.length - 1) {
+      const pct = 88 + ((idx + 1) / allIds.length) * 10;
+      emit(
+        'saving',
+        pct,
+        `正在写入本地作品库 (${idx + 1}/${allIds.length})...`,
+        idx + 1,
+        allIds.length
+      );
+    }
   }
 
   if (unresolvedIds.length > 0) {
@@ -918,6 +1040,24 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
   }
 
   const validTotal = allIds.length - skippedUnresolved;
+
+  // Also silently sync DLsite Play Mylists & Playlists when Play session is available
+  if (playAuth.ok) {
+    try {
+      emit('saving', 98, '正在同步 DLsite Play 我的列表与播放列表...');
+      await syncDlsitePlayLists(true);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  emit(
+    'done',
+    100,
+    `同步完成：共 ${validTotal} 部作品（新增 ${added}，更新 ${updated}）`,
+    validTotal,
+    validTotal
+  );
   return {
     added,
     updated,
@@ -927,6 +1067,475 @@ export async function syncOwnedLibrary(): Promise<{ added: number; updated: numb
         ? `同步完成：共 ${validTotal} 部有效已购作品（新增 ${added}，更新 ${updated}，已清理 ${cleanedBogus} 条已失效/无信息的占位编号）`
         : `同步完成：共发现 ${validTotal} 部有效已购作品（新增 ${added}，更新 ${updated}）`
   };
+}
+
+function stripAudioExtForDisplay(src: string): string {
+  const clean = String(src || '').replace(/\\/g, '/').trim();
+  const base = clean.split('/').filter(Boolean).pop() || clean;
+  return base.replace(/\.[a-z0-9]{2,5}$/i, '').trim() || base;
+}
+
+/**
+ * Syncs "我的列表" (mylists) and "播放列表" (playlists) from DLsite Play.
+ * - Mylists are merged into LibraryCollection with source='dlsite_play' (preserving local collections).
+ * - Playlists are persisted to SQLite via savePlayPlaylists.
+ */
+export async function syncDlsitePlayLists(skipAuthCheck = false): Promise<SyncPlayListsResult> {
+  const currentCollections = getLibraryCollections();
+  const currentPlaylists = getPlayPlaylists();
+
+  if (!skipAuthCheck) {
+    const auth = await ensureDlsitePlaySession();
+    if (!auth.ok) {
+      return {
+        ok: false,
+        mylistsCount: 0,
+        playlistsCount: 0,
+        collections: currentCollections,
+        playlists: currentPlaylists,
+        message: '未能连接到 DLsite Play，请确认已登录账号'
+      };
+    }
+  }
+
+  const fetchPlayJson = async (endpoint: string): Promise<Record<string, unknown> | unknown[] | null> => {
+    try {
+      const res = await session.defaultSession.fetch(`https://play.dlsite.com${endpoint}`, {
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        }
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.ok || !ct.includes('application/json')) return null;
+      return (await res.json()) as Record<string, unknown> | unknown[];
+    } catch {
+      return null;
+    }
+  };
+
+  const [mylistsRaw, playlistsRaw] = await Promise.all([
+    fetchPlayJson('/api/mylists'),
+    fetchPlayJson('/api/playlists')
+  ]);
+
+  if (!mylistsRaw && !playlistsRaw) {
+    return {
+      ok: false,
+      mylistsCount: 0,
+      playlistsCount: 0,
+      collections: currentCollections,
+      playlists: currentPlaylists,
+      message: '拉取 DLsite Play 列表失败，请稍后重试'
+    };
+  }
+
+  let nextCollections = currentCollections;
+  let mylistsCount = currentCollections.filter((c) => c.source === 'dlsite_play').length;
+
+  if (mylistsRaw) {
+    const arr = Array.isArray(mylistsRaw)
+      ? mylistsRaw
+      : Array.isArray((mylistsRaw as Record<string, unknown>).mylists)
+        ? ((mylistsRaw as Record<string, unknown>).mylists as unknown[])
+        : null;
+    if (arr) {
+      const syncedCols: LibraryCollection[] = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const remoteId = rec.id !== undefined && rec.id !== null ? String(rec.id) : '';
+        if (!remoteId) continue;
+        const title = String(rec.title || rec.name || '').trim() || `列表 #${remoteId}`;
+        const rawData = Array.isArray(rec.data) ? rec.data : [];
+        const seen = new Set<string>();
+        const workIds: string[] = [];
+        for (const entry of rawData) {
+          const wid =
+            typeof entry === 'string'
+              ? entry.trim().toUpperCase()
+              : entry && typeof entry === 'object'
+                ? String((entry as Record<string, unknown>).workno || (entry as Record<string, unknown>).work_id || '')
+                    .trim()
+                    .toUpperCase()
+                : '';
+          if (wid && !seen.has(wid)) {
+            seen.add(wid);
+            workIds.push(wid);
+          }
+        }
+        const createdAt =
+          typeof rec.insert_date === 'string' && rec.insert_date
+            ? rec.insert_date
+            : typeof rec.created_at === 'string' && rec.created_at
+              ? rec.created_at
+              : new Date().toISOString();
+        syncedCols.push({
+          id: `play_mylist_${remoteId}`,
+          remoteId,
+          source: 'dlsite_play',
+          name: title,
+          workIds,
+          createdAt
+        });
+      }
+      const localCols = currentCollections.filter((c) => c.source !== 'dlsite_play');
+      nextCollections = saveLibraryCollections([...localCols, ...syncedCols]);
+      mylistsCount = syncedCols.length;
+    }
+  }
+
+  let nextPlaylists = currentPlaylists;
+  let playlistsCount = currentPlaylists.length;
+
+  if (playlistsRaw) {
+    const arr = Array.isArray(playlistsRaw)
+      ? playlistsRaw
+      : Array.isArray((playlistsRaw as Record<string, unknown>).playlists)
+        ? ((playlistsRaw as Record<string, unknown>).playlists as unknown[])
+        : null;
+    if (arr) {
+      const syncedPlaylists: PlaySyncedPlaylist[] = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const remoteId = rec.id !== undefined && rec.id !== null ? String(rec.id) : '';
+        if (!remoteId) continue;
+        const title = String(rec.title || rec.name || '').trim() || `播放列表 #${remoteId}`;
+        const rawData = Array.isArray(rec.data) ? rec.data : [];
+        const tracks: PlaySyncedPlaylistTrack[] = [];
+        for (const entry of rawData) {
+          if (!entry || typeof entry !== 'object') continue;
+          const t = entry as Record<string, unknown>;
+          const workId = String(t.workno || t.work_id || '').trim().toUpperCase();
+          const src = String(t.src || t.path || '').trim();
+          if (!workId || !src) continue;
+          tracks.push({
+            workId,
+            src,
+            title: stripAudioExtForDisplay(src)
+          });
+        }
+        const createdAt =
+          typeof rec.insert_date === 'string' && rec.insert_date
+            ? rec.insert_date
+            : typeof rec.created_at === 'string' && rec.created_at
+              ? rec.created_at
+              : new Date().toISOString();
+        syncedPlaylists.push({
+          id: `play_playlist_${remoteId}`,
+          remoteId,
+          title,
+          tracks,
+          createdAt
+        });
+      }
+      nextPlaylists = savePlayPlaylists(syncedPlaylists);
+      playlistsCount = syncedPlaylists.length;
+    }
+  }
+
+  return {
+    ok: true,
+    mylistsCount,
+    playlistsCount,
+    collections: nextCollections,
+    playlists: nextPlaylists,
+    message: `已同步 ${mylistsCount} 个我的列表、${playlistsCount} 个播放列表`
+  };
+}
+
+export async function updatePlayMylistWork(
+  remoteId: string,
+  workId: string,
+  action: 'add' | 'remove'
+): Promise<{ ok: boolean; message?: string }> {
+  const rid = String(remoteId || '').trim();
+  const wid = String(workId || '').trim().toUpperCase();
+  if (!rid || !wid) return { ok: false, message: '参数无效' };
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) {
+    return { ok: false, message: '未能连接到 DLsite Play，请确认已登录' };
+  }
+
+  try {
+    const url =
+      action === 'add'
+        ? `https://play.dlsite.com/api/mylists/${encodeURIComponent(rid)}/works`
+        : `https://play.dlsite.com/api/mylists/${encodeURIComponent(rid)}/works/${encodeURIComponent(wid)}`;
+    const res = await session.defaultSession.fetch(url, {
+      method: action === 'add' ? 'POST' : 'DELETE',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        Referer: 'https://play.dlsite.com/',
+        ...(action === 'add' ? { 'Content-Type': 'application/json' } : {})
+      },
+      ...(action === 'add' ? { body: JSON.stringify({ workno: wid }) } : {})
+    });
+    if (!res.ok) {
+      return { ok: false, message: `DLsite Play 返回状态 ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : '同步到 DLsite Play 失败' };
+  }
+}
+
+export async function renamePlayMylist(
+  remoteId: string,
+  title: string
+): Promise<{ ok: boolean; message?: string }> {
+  const rid = String(remoteId || '').trim();
+  const cleanTitle = String(title || '').trim();
+  if (!rid || !cleanTitle) return { ok: false, message: '名称不能为空' };
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) {
+    return { ok: false, message: '未能连接到 DLsite Play，请确认已登录' };
+  }
+
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://play.dlsite.com/api/mylists/${encodeURIComponent(rid)}`,
+      {
+        method: 'PUT',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        },
+        body: JSON.stringify({ title: cleanTitle })
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, message: `DLsite Play 重命名失败 (${res.status})` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : '重命名失败' };
+  }
+}
+
+export async function createPlayPlaylist(
+  title: string
+): Promise<{ ok: boolean; playlistId?: string; playlists: PlaySyncedPlaylist[]; message?: string }> {
+  const cleanTitle = String(title || '').trim();
+  const current = getPlayPlaylists();
+  if (!cleanTitle) return { ok: false, playlists: current, message: '请输入播放列表名称' };
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) return { ok: false, playlists: current, message: '请先登录 DLsite 账号' };
+
+  try {
+    const res = await session.defaultSession.fetch('https://play.dlsite.com/api/playlists', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Referer: 'https://play.dlsite.com/'
+      },
+      body: JSON.stringify({ title: cleanTitle })
+    });
+    if (!res.ok) {
+      return { ok: false, playlists: current, message: `创建播放列表失败 (${res.status})` };
+    }
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const remoteId =
+      json.playlist_id !== undefined && json.playlist_id !== null ? String(json.playlist_id) : '';
+    const synced = await syncDlsitePlayLists(true);
+    return {
+      ok: true,
+      playlistId: remoteId ? `play_playlist_${remoteId}` : undefined,
+      playlists: synced.playlists
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      playlists: current,
+      message: err instanceof Error ? err.message : '创建播放列表失败'
+    };
+  }
+}
+
+export async function renamePlayPlaylist(
+  remoteId: string,
+  title: string
+): Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }> {
+  const rid = String(remoteId || '').trim();
+  const cleanTitle = String(title || '').trim();
+  const current = getPlayPlaylists();
+  if (!rid || !cleanTitle) return { ok: false, playlists: current, message: '名称不能为空' };
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) return { ok: false, playlists: current, message: '请先登录 DLsite 账号' };
+
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://play.dlsite.com/api/playlists/${encodeURIComponent(rid)}`,
+      {
+        method: 'PUT',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        },
+        body: JSON.stringify({ title: cleanTitle })
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, playlists: current, message: `重命名播放列表失败 (${res.status})` };
+    }
+    const next = savePlayPlaylists(
+      current.map((p) => (p.remoteId === rid ? { ...p, title: cleanTitle } : p))
+    );
+    return { ok: true, playlists: next };
+  } catch (err) {
+    return {
+      ok: false,
+      playlists: current,
+      message: err instanceof Error ? err.message : '重命名播放列表失败'
+    };
+  }
+}
+
+export async function deletePlayPlaylist(
+  remoteId: string
+): Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }> {
+  const rid = String(remoteId || '').trim();
+  const current = getPlayPlaylists();
+  if (!rid) return { ok: false, playlists: current, message: '参数无效' };
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) return { ok: false, playlists: current, message: '请先登录 DLsite 账号' };
+
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://play.dlsite.com/api/playlists/${encodeURIComponent(rid)}`,
+      {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        }
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, playlists: current, message: `删除播放列表失败 (${res.status})` };
+    }
+    const next = savePlayPlaylists(current.filter((p) => p.remoteId !== rid));
+    return { ok: true, playlists: next };
+  } catch (err) {
+    return {
+      ok: false,
+      playlists: current,
+      message: err instanceof Error ? err.message : '删除播放列表失败'
+    };
+  }
+}
+
+export async function addTrackToPlayPlaylist(
+  remoteId: string,
+  workId: string,
+  src: string
+): Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }> {
+  const rid = String(remoteId || '').trim();
+  const wid = String(workId || '').trim().toUpperCase();
+  const rawSrc = String(src || '').trim().replace(/\\/g, '/');
+  const normSrc = rawSrc.startsWith('/') ? rawSrc : `/${rawSrc}`;
+  const current = getPlayPlaylists();
+  if (!rid || !wid || !rawSrc) return { ok: false, playlists: current, message: '参数无效' };
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) return { ok: false, playlists: current, message: '请先登录 DLsite 账号' };
+
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://play.dlsite.com/api/playlists/${encodeURIComponent(rid)}/audios`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        },
+        body: JSON.stringify({ workno: wid, src: normSrc })
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, playlists: current, message: `添加曲目失败 (${res.status})` };
+    }
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const savedSrc = typeof json.src === 'string' && json.src ? json.src : normSrc;
+    const savedWid = typeof json.workno === 'string' && json.workno ? json.workno.toUpperCase() : wid;
+    const newTrack: PlaySyncedPlaylistTrack = {
+      workId: savedWid,
+      src: savedSrc,
+      title: stripAudioExtForDisplay(savedSrc)
+    };
+    const next = savePlayPlaylists(
+      current.map((p) => (p.remoteId === rid ? { ...p, tracks: [...p.tracks, newTrack] } : p))
+    );
+    return { ok: true, playlists: next };
+  } catch (err) {
+    return {
+      ok: false,
+      playlists: current,
+      message: err instanceof Error ? err.message : '添加曲目失败'
+    };
+  }
+}
+
+export async function removeTrackFromPlayPlaylist(
+  remoteId: string,
+  trackIndex: number
+): Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }> {
+  const rid = String(remoteId || '').trim();
+  const current = getPlayPlaylists();
+  if (!rid || !Number.isInteger(trackIndex) || trackIndex < 0) {
+    return { ok: false, playlists: current, message: '参数无效' };
+  }
+
+  const auth = await ensureDlsitePlaySession();
+  if (!auth.ok) return { ok: false, playlists: current, message: '请先登录 DLsite 账号' };
+
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://play.dlsite.com/api/playlists/${encodeURIComponent(rid)}/audios/${trackIndex}`,
+      {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          Referer: 'https://play.dlsite.com/'
+        }
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, playlists: current, message: `移除曲目失败 (${res.status})` };
+    }
+    const next = savePlayPlaylists(
+      current.map((p) =>
+        p.remoteId === rid
+          ? { ...p, tracks: p.tracks.filter((_t, idx) => idx !== trackIndex) }
+          : p
+      )
+    );
+    return { ok: true, playlists: next };
+  } catch (err) {
+    return {
+      ok: false,
+      playlists: current,
+      message: err instanceof Error ? err.message : '移除曲目失败'
+    };
+  }
 }
 
 export async function checkWorkUpdate(workId: string): Promise<UpdateCheckResult> {

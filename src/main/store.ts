@@ -2,6 +2,7 @@ import { session } from 'electron';
 import type {
   AppLocale,
   DlcDiscoveryResult,
+  LibrarySyncProgressEvent,
   StoreAnnounceDateOption,
   StoreAnnouncePageData,
   StoreAnnounceRankItem,
@@ -17,6 +18,7 @@ import type {
   StoreGenreItem,
   StoreHomeData,
   StoreSearchFilters,
+  StoreSeriesProfile,
   StoreSite,
   StoreSortOrder,
   StoreWorkContentSection,
@@ -24,6 +26,7 @@ import type {
   StoreWorkItem,
   StoreWorkReview,
   StoreWorkSpecRow,
+  StoreWorkTag,
   StoreWorkUpdateEntry,
   UnownedDlcRecord
 } from '../shared/types';
@@ -33,6 +36,24 @@ import { extractDlcBasePrefix, isDlcOrPatchTitle } from './localMedia';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+async function fetchWith429Retry(
+  url: string,
+  init: RequestInit,
+  maxRetries = 2
+): Promise<Response> {
+  let res = await session.defaultSession.fetch(url, init);
+  for (let attempt = 0; attempt < maxRetries && res.status === 429; attempt++) {
+    const retryAfterSec = Number(res.headers.get('retry-after') || '');
+    const waitMs =
+      Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(6000, Math.max(1200, retryAfterSec * 1000))
+        : 1600 * (attempt + 1);
+    await new Promise((r) => setTimeout(r, waitMs));
+    res = await session.defaultSession.fetch(url, init);
+  }
+  return res;
+}
 
 export function getAcceptLanguageHeader(locale?: AppLocale): string {
   const loc = locale || getSettings().locale || 'zh-cn';
@@ -731,7 +752,7 @@ export async function fetchStoreFeed(
 
   const floorSlug = resolveFloorSlug(site, filters?.floor || 'doujin');
   const url = buildFeedUrl(site, mode, query, filters);
-  const res = await session.defaultSession.fetch(url, {
+  const res = await fetchWith429Retry(url, {
     credentials: 'include',
     headers: {
       'User-Agent': BROWSER_UA,
@@ -739,6 +760,9 @@ export async function fetchStoreFeed(
     }
   });
   if (!res.ok) {
+    if (res.status === 429) {
+      throw new Error('DLsite 访问频率受限 (HTTP 429)，请稍等几秒再点重试（使用共享代理节点时可尝试切换节点）');
+    }
     throw new Error(`商店加载失败 (HTTP ${res.status})`);
   }
 
@@ -763,7 +787,7 @@ export async function fetchStoreCategoryRanking(
   }
   await syncDlsiteLocaleCookie(getSettings().locale);
   const url = resolveCategoryRankingUrl(site, category);
-  const res = await session.defaultSession.fetch(url, {
+  const res = await fetchWith429Retry(url, {
     credentials: 'include',
     headers: {
       'User-Agent': BROWSER_UA,
@@ -902,30 +926,34 @@ function parseSpecsFromHtml(html: string): StoreWorkSpecRow[] {
     seenLabels.add(label);
 
     const isCircleRow = /社团|サークル|Circle|Maker|品牌|ブランド/i.test(label);
+    const isSeriesRow = /系列|シリーズ|Series/i.test(label);
     const isSearchableRow =
-      /声优|声優|Voice|插画|イラスト|Illust|剧本|シナリオ|Scenario|音乐|音楽|Music|作者|作家|系列|シリーズ|Series|分类|ジャンル|Genre/i.test(
+      !isSeriesRow &&
+      /声优|声優|Voice|插画|イラスト|Illust|剧本|シナリオ|Scenario|音乐|音楽|Music|作者|作家|分类|ジャンル|Genre/i.test(
         label
       );
 
     let items: string[] | undefined;
-    if (isSearchableRow) {
+    if (isSearchableRow || isSeriesRow) {
       const linkTexts = [...rawDd.matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)]
         .map((am) => htmlToPlainText(am[1]).replace(/\s+/g, ' ').trim())
-        .filter((t) => t && t.length <= 40);
+        .filter((t) => t && t.length <= 60);
       if (linkTexts.length > 0) {
         items = [...new Set(linkTexts)];
       } else {
-        items = value
-          .split(/[\s/／、,，]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        items = isSeriesRow
+          ? [value]
+          : value
+              .split(/[\s/／、,，]+/)
+              .map((s) => s.trim())
+              .filter(Boolean);
       }
     }
 
     specs.push({
       label,
       value,
-      linkType: isCircleRow ? 'circle' : isSearchableRow ? 'search' : undefined,
+      linkType: isCircleRow ? 'circle' : isSeriesRow ? 'series' : isSearchableRow ? 'search' : undefined,
       items
     });
   }
@@ -1022,26 +1050,103 @@ export async function fetchStoreWorkDetail(
     }
   }
 
-  // Extract structured creators (voice actors, illustrators, scenario writers, musicians)
+  // Extract structured creators (author, scenario, illust, voice actors, music)
   const creators: { role: string; names: string[] }[] = [];
+  const seenCreatorRoles = new Set<string>();
+  const pushCreators = (role: string, rawNames: string[]) => {
+    const cleaned = [...new Set(rawNames.map((n) => n.trim()).filter(Boolean))];
+    if (cleaned.length === 0) return;
+    if (seenCreatorRoles.has(role)) {
+      const existing = creators.find((c) => c.role === role);
+      if (existing) {
+        existing.names = [...new Set([...existing.names, ...cleaned])];
+      }
+      return;
+    }
+    seenCreatorRoles.add(role);
+    creators.push({ role, names: cleaned });
+  };
+
   if (raw?.creaters && typeof raw.creaters === 'object' && !Array.isArray(raw.creaters)) {
     const roleMap: Record<string, string> = {
-      voice_by: '声优',
-      illust_by: '插画',
+      created_by: '作家',
+      author_by: '作家',
+      writer_by: '作家',
       scenario_by: '剧本',
+      illust_by: '插画',
+      voice_by: '声优',
       music_by: '音乐',
-      created_by: '制作',
-      others_by: '其他制作'
+      others_by: '其他'
     };
+    const roleOrder = [
+      'created_by',
+      'author_by',
+      'writer_by',
+      'scenario_by',
+      'illust_by',
+      'voice_by',
+      'music_by',
+      'others_by'
+    ];
     const cObj = raw.creaters as Record<string, { name?: string }[]>;
-    for (const [key, list] of Object.entries(cObj)) {
+    const orderedKeys = [
+      ...roleOrder.filter((k) => k in cObj),
+      ...Object.keys(cObj).filter((k) => !roleOrder.includes(k))
+    ];
+    for (const key of orderedKeys) {
+      const list = cObj[key];
       if (!Array.isArray(list) || list.length === 0) continue;
       const names = list.map((x) => (x?.name || '').trim()).filter(Boolean);
-      if (names.length > 0) {
-        creators.push({ role: roleMap[key] || key, names: [...new Set(names)] });
+      pushCreators(roleMap[key] || key, names);
+    }
+  }
+  // HTML specs fallback for creators when product.json omits them
+  for (const row of specs) {
+    if (!row.items || row.items.length === 0) continue;
+    if (/作家|作者|Author/i.test(row.label)) pushCreators('作家', row.items);
+    else if (/剧本|シナリオ|Scenario/i.test(row.label)) pushCreators('剧本', row.items);
+    else if (/插画|イラスト|Illust/i.test(row.label)) pushCreators('插画', row.items);
+    else if (/声优|声優|Voice/i.test(row.label)) pushCreators('声优', row.items);
+    else if (/音乐|音楽|Music/i.test(row.label)) pushCreators('音乐', row.items);
+  }
+
+  // Extract structured tags (genres with optional DLsite search_val ID)
+  const tags: StoreWorkTag[] = [];
+  const seenTagNames = new Set<string>();
+  if (Array.isArray(raw?.genres)) {
+    for (const g of raw.genres as Array<{ id?: number | string; search_val?: string; name?: string }>) {
+      const name = String(g?.name || '').trim();
+      if (!name || seenTagNames.has(name)) continue;
+      seenTagNames.add(name);
+      const gid = String(g?.search_val || g?.id || '').trim();
+      tags.push({ id: gid || undefined, name });
+    }
+  }
+  if (tags.length === 0) {
+    const genreRow = specs.find((r) => /分类|ジャンル|Genre/i.test(r.label));
+    if (genreRow?.items) {
+      for (const name of genreRow.items) {
+        if (!name || seenTagNames.has(name)) continue;
+        seenTagNames.add(name);
+        tags.push({ name });
       }
     }
   }
+
+  // Extract seriesId (SRI...) & seriesName
+  const htmlSeriesMatch = htmlRes
+    ? htmlRes.match(/(?:title_id|series_id)\/(SRI\d{4,12})/i)
+    : null;
+  const seriesId =
+    (typeof raw?.title_id === 'string' && raw.title_id.trim() ? raw.title_id.trim().toUpperCase() : undefined) ||
+    (typeof raw?.series_id === 'string' && raw.series_id.trim() ? raw.series_id.trim().toUpperCase() : undefined) ||
+    (typeof stat?.title_id === 'string' && stat.title_id.trim() ? stat.title_id.trim().toUpperCase() : undefined) ||
+    (htmlSeriesMatch?.[1] ? htmlSeriesMatch[1].toUpperCase() : undefined);
+  const seriesSpecRow = specs.find((r) => r.linkType === 'series');
+  const seriesName =
+    (typeof raw?.title_name === 'string' && raw.title_name.trim() ? raw.title_name.trim() : undefined) ||
+    (typeof raw?.series_name === 'string' && raw.series_name.trim() ? raw.series_name.trim() : undefined) ||
+    (seriesSpecRow?.items?.[0] || seriesSpecRow?.value || undefined);
 
   // Extract update / version history from product.json contents & dates
   const updates: StoreWorkUpdateEntry[] = [];
@@ -1236,6 +1341,9 @@ export async function fetchStoreWorkDetail(
     sampleImages,
     specs,
     creators,
+    tags,
+    seriesId,
+    seriesName,
     sections,
     updates,
     reviews,
@@ -1341,6 +1449,84 @@ export async function fetchCircleProfile(
     circleName: circleName || works[0]?.circleName || makerId,
     site,
     cienUrl,
+    totalWorks,
+    works
+  };
+}
+
+export async function fetchSeriesProfile(
+  site: StoreSite,
+  seriesId: string,
+  seriesNameHint?: string,
+  page = 1
+): Promise<StoreSeriesProfile> {
+  const sid = seriesId.trim().toUpperCase();
+  await ensureAdultCookie();
+  const localeCookie = mapAppLocaleToCookie(getSettings().locale);
+  try {
+    await session.defaultSession.cookies.set({
+      url: 'https://www.dlsite.com',
+      name: 'locale',
+      value: localeCookie,
+      domain: '.dlsite.com',
+      path: '/'
+    });
+  } catch {
+    // Ignore
+  }
+
+  const fetchSiteHtml = async (targetSite: StoreSite): Promise<string> => {
+    const pageSeg = page > 1 ? `/page/${page}` : '';
+    const url = `https://www.dlsite.com/${targetSite}/fsr/=/title_id/${encodeURIComponent(sid)}/per_page/100${pageSeg}`;
+    try {
+      const res = await session.defaultSession.fetch(url, {
+        credentials: 'include',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': getAcceptLanguageHeader()
+        }
+      });
+      return res.ok ? await res.text() : '';
+    } catch {
+      return '';
+    }
+  };
+
+  let effectiveSite: StoreSite = site;
+  let html = await fetchSiteHtml(site);
+  let ids = extractProductIdsFromHtml(html, 100);
+  if (ids.length === 0) {
+    const altSite: StoreSite = site === 'maniax' ? 'home' : 'maniax';
+    const altHtml = await fetchSiteHtml(altSite);
+    const altIds = extractProductIdsFromHtml(altHtml, 100);
+    if (altIds.length > 0) {
+      effectiveSite = altSite;
+      html = altHtml;
+      ids = altIds;
+    }
+  }
+
+  const totalMatch =
+    html.match(/<strong[^>]*>(\d+)<\/strong>\s*(?:件|作品)/i) || html.match(/(\d+)\s*件中/);
+  const works = await hydrateWorkIds(ids, effectiveSite, 6);
+  const totalWorks = totalMatch?.[1] ? Math.max(Number(totalMatch[1]), works.length) : works.length;
+
+  const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const parsedHeading = h1Match
+    ? htmlToPlainText(h1Match[1])
+        .replace(/の?作品一覧|系列作品|シリーズ|「|」/g, '')
+        .trim()
+    : '';
+  const seriesName = seriesNameHint?.trim() || parsedHeading || sid;
+  const firstWithMeta = works.find((w) => w.circleName || w.coverUrl) || works[0];
+
+  return {
+    seriesId: sid,
+    seriesName,
+    site: effectiveSite,
+    circleName: firstWithMeta?.circleName,
+    makerId: firstWithMeta?.makerId,
+    coverUrl: firstWithMeta?.coverUrl,
     totalWorks,
     works
   };
@@ -1625,7 +1811,15 @@ export async function fetchStoreCampaign(
   site: StoreSite,
   campaignUrl: string,
   page = 1,
-  order: StoreSortOrder = 'trend'
+  order: StoreSortOrder = 'trend',
+  filters?: {
+    workType?: 'all' | 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other';
+    workTypes?: ('game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[];
+    genres?: string[];
+    keyword?: string;
+    minDiscount?: number;
+    cnOnly?: boolean;
+  }
 ): Promise<StoreCampaignPageData> {
   if (site === 'maniax') {
     await ensureAdultCookie();
@@ -1636,8 +1830,53 @@ export async function fetchStoreCampaign(
   try {
     const parsed = new URL(campaignUrl);
     const isBulkbuy = /\/campaign\/bulkbuy\//i.test(parsed.pathname);
+    const isSaleCampaign = /\/campaign\/sale\b/i.test(parsed.pathname);
     if (parsed.pathname.includes('/=/') && !isBulkbuy) {
       let p = parsed.pathname;
+      const selectedWts =
+        filters?.workTypes && filters.workTypes.length > 0
+          ? filters.workTypes
+          : filters?.workType && filters.workType !== 'all'
+            ? [filters.workType]
+            : [];
+      if (selectedWts.length > 0) {
+        const fsrMap: Record<string, string> = {
+          game: 'game',
+          voice: 'audio',
+          comic: 'comic',
+          cg: 'illust',
+          video: 'movie'
+        };
+        const saleMap: Record<string, string> = {
+          game: 'game',
+          voice: 'music',
+          comic: 'comic',
+          cg: 'illust',
+          video: 'movie',
+          other: 'etc'
+        };
+        if (isSaleCampaign) {
+          p = p.replace(/\/group1(?:%5B|\[)\d+(?:%5D|\])\/[^/]+/gi, '');
+          selectedWts.forEach((wt, idx) => {
+            if (saleMap[wt]) p = `${p.replace(/\/$/, '')}/group1[${idx}]/${saleMap[wt]}`;
+          });
+        } else {
+          p = p.replace(/\/work_type_category(?:%5B|\[)\d+(?:%5D|\])\/[^/]+/gi, '');
+          selectedWts.forEach((wt, idx) => {
+            if (fsrMap[wt]) p = `${p.replace(/\/$/, '')}/work_type_category[${idx}]/${fsrMap[wt]}`;
+          });
+        }
+      }
+      if (filters?.genres && filters.genres.length > 0) {
+        p = p.replace(/\/genre(?:%5B|\[)\d+(?:%5D|\])\/[^/]+/gi, '');
+        filters.genres.forEach((gid, idx) => {
+          if (gid) p = `${p.replace(/\/$/, '')}/genre[${idx}]/${encodeURIComponent(gid)}`;
+        });
+      }
+      if (filters?.keyword?.trim()) {
+        p = p.replace(/\/keyword\/[^/]+/gi, '');
+        p = `${p.replace(/\/$/, '')}/keyword/${encodeURIComponent(filters.keyword.trim())}`;
+      }
       if (/\/order\/[^/]+/.test(p)) {
         p = p.replace(/\/order\/[^/]+/, `/order/${order}`);
       } else {
@@ -1651,6 +1890,49 @@ export async function fetchStoreCampaign(
       parsed.pathname = p;
       targetUrl = parsed.toString();
     } else {
+      if ((isSaleCampaign || isBulkbuy) && filters) {
+        const selectedWts =
+          filters.workTypes && filters.workTypes.length > 0
+            ? filters.workTypes
+            : filters.workType && filters.workType !== 'all'
+              ? [filters.workType]
+              : [];
+        if (selectedWts.length > 0) {
+          const saleMap: Record<string, string> = {
+            game: 'game',
+            voice: 'music',
+            comic: 'comic',
+            cg: 'illust',
+            video: isBulkbuy ? 'game' : 'movie',
+            other: 'etc'
+          };
+          const mapped = [...new Set(selectedWts.map((wt) => saleMap[wt]).filter(Boolean))];
+          mapped.forEach((val, idx) => {
+            parsed.searchParams.set(`group1[${idx}]`, val);
+          });
+        }
+        if (filters.genres && filters.genres.length > 0) {
+          filters.genres.forEach((gid, idx) => {
+            if (gid) parsed.searchParams.set(`genre[${idx}]`, gid);
+          });
+        }
+        if (filters.minDiscount && filters.minDiscount >= 80) {
+          parsed.searchParams.set('discount_rate[0]', 'c13');
+        } else if (filters.minDiscount && filters.minDiscount >= 50) {
+          parsed.searchParams.set('discount_rate[0]', 'c12');
+        }
+        if (filters.cnOnly) {
+          for (const k of [...parsed.searchParams.keys()]) {
+            if (/^group2\[\d+\]$/i.test(k)) {
+              parsed.searchParams.delete(k);
+            }
+          }
+          parsed.searchParams.set('group2[0]', 'CHI_HANS');
+        }
+        if (filters.keyword?.trim()) {
+          parsed.searchParams.set('keyword', filters.keyword.trim());
+        }
+      }
       if (order && order !== 'trend' && !isBulkbuy) {
         parsed.searchParams.set('order', order);
       }
@@ -1663,7 +1945,7 @@ export async function fetchStoreCampaign(
     targetUrl = campaignUrl;
   }
 
-  const res = await session.defaultSession.fetch(targetUrl, {
+  const res = await fetchWith429Retry(targetUrl, {
     credentials: 'include',
     headers: {
       'User-Agent': BROWSER_UA,
@@ -1684,7 +1966,169 @@ export async function fetchStoreCampaign(
     new RegExp(`page/${page + 1}(?:\\b|/|")|page=${page + 1}(?:\\b|&|")`, 'i').test(html) ||
     workIds.length >= 24;
 
-  return { campaign, works, hasMore };
+  // Parse full campaign total work count directly from page metadata/HTML without loading all pages
+  let totalCount: number | undefined;
+  const totalPatterns: RegExp[] = [
+    /"page_info"\s*:\s*\{[^}]{0,160}?"count"\s*:\s*([0-9,]+)/i,
+    /class="[^"]*\bpage_total\b[^"]*"[^>]*>[\s\S]{0,160}?<strong[^>]*>\s*([0-9,]+)\s*<\/strong>/i,
+    /<strong[^>]*>\s*([0-9,]+)\s*<\/strong>\s*(?:件(?:中|の|\/)?|items?|部|件作品)/i,
+    /全\s*<strong[^>]*>\s*([0-9,]+)\s*<\/strong>\s*件/i,
+    /(?:total_count|totalCount|work_count)["']?\s*[:=]\s*["']?([0-9,]+)/i,
+    /data-total(?:_count)?="([0-9,]+)"/i,
+    /([0-9,]+)\s*件中\s*[0-9,]+\s*[〜~\-–]/i
+  ];
+  for (const re of totalPatterns) {
+    const m = html.match(re);
+    if (m?.[1]) {
+      const n = Number(m[1].replace(/,/g, ''));
+      if (Number.isFinite(n) && n >= works.length && n < 1_000_000) {
+        totalCount = n;
+        break;
+      }
+    }
+  }
+  if (totalCount === undefined && !hasMore) {
+    totalCount = works.length;
+  }
+
+  return { campaign, works, hasMore, totalCount };
+}
+
+const campaignTypeCountsCache = new Map<string, { ts: number; counts: Record<string, number> }>();
+
+export async function fetchStoreCampaignTypeCounts(
+  site: StoreSite,
+  campaignUrl: string,
+  filters?: {
+    workType?: 'all' | 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other';
+    workTypes?: ('game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[];
+    genres?: string[];
+    keyword?: string;
+    minDiscount?: number;
+    cnOnly?: boolean;
+  }
+): Promise<Record<string, number>> {
+  if (site === 'maniax') {
+    await ensureAdultCookie();
+  }
+  await syncDlsiteLocaleCookie();
+
+  const genreKey = (filters?.genres || []).join(',');
+  const cacheKey = `${site}|${campaignUrl}|${filters?.keyword?.trim() || ''}|${filters?.minDiscount || 0}|${filters?.cnOnly ? 1 : 0}|${genreKey}`;
+  const cached = campaignTypeCountsCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
+    return cached.counts;
+  }
+
+  const isBulkbuy = /\/campaign\/bulkbuy\//i.test(campaignUrl);
+  const isSaleCampaign = /\/campaign\/sale\b/i.test(campaignUrl);
+  if (!isSaleCampaign && !isBulkbuy && !campaignUrl.includes('/fsr/=/')) {
+    return {};
+  }
+
+  const keys: ('all' | 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[] = isBulkbuy
+    ? ['all', 'game', 'voice', 'comic', 'cg', 'other']
+    : ['all', 'game', 'voice', 'comic', 'cg', 'video', 'other'];
+
+  const buildUrl = (wt: string): string => {
+    try {
+      const parsed = new URL(campaignUrl);
+      if (parsed.pathname.includes('/=/') && !isBulkbuy) {
+        let p = parsed.pathname;
+        if (wt !== 'all') {
+          const m: Record<string, string> = isSaleCampaign
+            ? { game: 'game', voice: 'music', comic: 'comic', cg: 'illust', video: 'movie', other: 'etc' }
+            : { game: 'game', voice: 'audio', comic: 'comic', cg: 'illust', video: 'movie' };
+          if (m[wt]) {
+            p = p.replace(/\/(?:group1|work_type_category)(?:%5B|\[)\d+(?:%5D|\])\/[^/]+/gi, '');
+            p = `${p.replace(/\/$/, '')}/${isSaleCampaign ? 'group1[0]' : 'work_type_category[0]'}/${m[wt]}`;
+          }
+        }
+        if (filters?.keyword?.trim()) {
+          p = p.replace(/\/keyword\/[^/]+/gi, '');
+          p = `${p.replace(/\/$/, '')}/keyword/${encodeURIComponent(filters.keyword.trim())}`;
+        }
+        if (filters?.genres && filters.genres.length > 0) {
+          p = p.replace(/\/genre(?:%5B|\[)\d+(?:%5D|\])\/[^/]+/gi, '');
+          filters.genres.forEach((gid, idx) => {
+            if (gid) p = `${p.replace(/\/$/, '')}/genre[${idx}]/${encodeURIComponent(gid)}`;
+          });
+        }
+        parsed.pathname = p;
+        return parsed.toString();
+      }
+      if (wt !== 'all') {
+        const m: Record<string, string> = {
+          game: 'game',
+          voice: 'music',
+          comic: 'comic',
+          cg: 'illust',
+          video: isBulkbuy ? 'game' : 'movie',
+          other: 'etc'
+        };
+        if (m[wt]) parsed.searchParams.set('group1[0]', m[wt]);
+      }
+      if (filters?.minDiscount && filters.minDiscount >= 80) {
+        parsed.searchParams.set('discount_rate[0]', 'c13');
+      } else if (filters?.minDiscount && filters.minDiscount >= 50) {
+        parsed.searchParams.set('discount_rate[0]', 'c12');
+      }
+      if (filters?.cnOnly) {
+        for (const k of [...parsed.searchParams.keys()]) {
+          if (/^group2\[\d+\]$/i.test(k)) parsed.searchParams.delete(k);
+        }
+        parsed.searchParams.set('group2[0]', 'CHI_HANS');
+      }
+      if (filters?.keyword?.trim()) {
+        parsed.searchParams.set('keyword', filters.keyword.trim());
+      }
+      if (filters?.genres && filters.genres.length > 0) {
+        filters.genres.forEach((gid, idx) => {
+          if (gid) parsed.searchParams.set(`genre[${idx}]`, gid);
+        });
+      }
+      return parsed.toString();
+    } catch {
+      return campaignUrl;
+    }
+  };
+
+  const counts: Record<string, number> = {};
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < keys.length) {
+      const key = keys[cursor++];
+      try {
+        const res = await fetchWith429Retry(buildUrl(key), {
+          credentials: 'include',
+          headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': getAcceptLanguageHeader() }
+        });
+        if (!res.ok) continue;
+        const html = await res.text();
+        const m =
+          html.match(/"page_info"\s*:\s*\{[^}]{0,160}?"count"\s*:\s*([0-9,]+)/i) ||
+          html.match(/class="[^"]*\bpage_total\b[^"]*"[^>]*>[\s\S]{0,160}?<strong[^>]*>\s*([0-9,]+)\s*<\/strong>/i) ||
+          html.match(/<strong[^>]*>\s*([0-9,]+)\s*<\/strong>\s*(?:件|items?|部)/i);
+        if (m?.[1]) {
+          const n = Number(m[1].replace(/,/g, ''));
+          if (Number.isFinite(n) && n >= 0 && n < 1_000_000) {
+            counts[key] = n;
+            continue;
+          }
+        }
+        const listStart = html.indexOf('id="search_result_list"');
+        counts[key] = extractProductIdsFromHtml(listStart >= 0 ? html.slice(listStart) : html, 60).length;
+      } catch {
+        // ignore single facet error
+      }
+    }
+  };
+
+  await Promise.all([worker(), worker()]);
+  if (Object.keys(counts).length > 0) {
+    campaignTypeCountsCache.set(cacheKey, { ts: Date.now(), counts });
+  }
+  return counts;
 }
 
 export async function fetchStoreAnnounce(
@@ -2017,7 +2461,20 @@ function extractWorkTitlesFromCircleHtml(html: string): Array<{ workId: string; 
   return Array.from(found.entries()).map(([workId, title]) => ({ workId, title }));
 }
 
-export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
+export async function scanUnownedDlcsForLibrary(
+  onProgress?: (event: LibrarySyncProgressEvent) => void
+): Promise<DlcDiscoveryResult> {
+  const emitProgress = (percent: number, message: string, current?: number, total?: number) => {
+    onProgress?.({
+      phase: 'dlc_scan',
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      message,
+      current,
+      total
+    });
+  };
+
+  emitProgress(5, '正在准备检测未拥有 DLC...');
   await ensureAdultCookie();
   const localeCookie = mapAppLocaleToCookie(getSettings().locale);
   try {
@@ -2049,6 +2506,7 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
 
   if (ownedBaseGames.length === 0) {
     const cleaned = saveDiscoveredDlcs(getDiscoveredDlcs());
+    emitProgress(100, '库中暂无可检索的已购游戏本体');
     return {
       ok: true,
       message: '库中暂无可检索的 DLsite 已购游戏本体',
@@ -2059,6 +2517,7 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
   }
 
   // Step 1: Batch-resolve maker_id, title_id (series), and site_id via info/ajax (50 works/request)
+  emitProgress(15, `正在解析 ${ownedBaseGames.length} 部游戏所属社团与系列...`);
   const allGameIds = ownedDlsiteGames.map((w) => w.workId.toUpperCase());
   const maniaxInfo = await fetchBatchInfoAjax(allGameIds, 'maniax');
   const missingIds = allGameIds.filter((id) => !maniaxInfo[id]?.maker_id);
@@ -2193,8 +2652,10 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
   let hitRateLimit = false;
 
   // Step 2A: Scan DLsite series pages (title_id) — handles cross-language base game <-> Japanese DLC/Append!
+  const totalScanUnits = Math.max(1, seriesList.length + circleList.length);
+  let completedScanUnits = 0;
   let seriesCursor = 0;
-  const seriesConcurrency = Math.max(1, Math.min(4, seriesList.length));
+  const seriesConcurrency = Math.max(1, Math.min(3, seriesList.length));
   const seriesWorker = async () => {
     while (seriesCursor < seriesList.length) {
       if (Date.now() < rateLimitedUntil) {
@@ -2202,6 +2663,13 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
         break;
       }
       const sGroup = seriesList[seriesCursor++];
+      completedScanUnits += 1;
+      emitProgress(
+        22 + (completedScanUnits / totalScanUnits) * 62,
+        `正在检索系列/社团未拥有 DLC (${completedScanUnits}/${totalScanUnits})...`,
+        completedScanUnits,
+        totalScanUnits
+      );
       try {
         const url = `https://www.dlsite.com/${sGroup.site}/fsr/=/title_id/${sGroup.titleId}/per_page/100`;
         const res = await session.defaultSession.fetch(url, {
@@ -2248,7 +2716,7 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
 
   // Step 2B: Scan circle profile pages (per_page/100) for works not in a formal DLsite series
   let cursor = 0;
-  const concurrency = Math.max(1, Math.min(4, circleList.length));
+  const concurrency = Math.max(1, Math.min(3, circleList.length));
 
   const worker = async () => {
     while (cursor < circleList.length) {
@@ -2257,6 +2725,13 @@ export async function scanUnownedDlcsForLibrary(): Promise<DlcDiscoveryResult> {
         break;
       }
       const group = circleList[cursor++];
+      completedScanUnits += 1;
+      emitProgress(
+        22 + (completedScanUnits / totalScanUnits) * 62,
+        `正在检索系列/社团未拥有 DLC (${completedScanUnits}/${totalScanUnits})...`,
+        completedScanUnits,
+        totalScanUnits
+      );
       try {
         const circleItemsMap = new Map<string, string>();
         for (let page = 1; page <= 4; page += 1) {

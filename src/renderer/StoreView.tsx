@@ -21,6 +21,7 @@ import {
   History,
   Image as ImageIcon,
   Languages,
+  Layers,
   Library,
   Loader2,
   Megaphone,
@@ -60,6 +61,7 @@ import type {
   StoreSalesStatus,
   StoreSearchFilters,
   StoreSearchScope,
+  StoreSeriesProfile,
   StoreSite,
   StoreSortOrder,
   StoreWorkCategory,
@@ -224,6 +226,15 @@ export type StoreRoute =
   | { kind: 'search'; floor?: StoreFloor; query: string; filters?: StoreSearchFilters }
   | { kind: 'campaign'; floor?: StoreFloor; campaignUrl: string; campaign?: StoreCampaignBanner }
   | { kind: 'circle'; floor?: StoreFloor; makerId: string; circleName: string }
+  | {
+      kind: 'series';
+      floor?: StoreFloor;
+      seriesId: string;
+      seriesName: string;
+      circleName?: string;
+      makerId?: string;
+      coverUrl?: string;
+    }
   | { kind: 'work'; floor?: StoreFloor; work: StoreWorkItem };
 
 function getFloorUrlSlug(site: StoreSite, floor: StoreFloor = 'doujin'): string {
@@ -242,6 +253,9 @@ export function getStoreRouteUrl(site: StoreSite, route: StoreRoute): string {
   }
   if (route.kind === 'circle') {
     return `${base}/circle/profile/=/maker_id/${route.makerId}.html`;
+  }
+  if (route.kind === 'series') {
+    return `${base}/fsr/=/title_id/${route.seriesId}`;
   }
   if (route.kind === 'campaign') {
     return route.campaignUrl;
@@ -625,6 +639,125 @@ export default function StoreView({
   const [campaignOrder, setCampaignOrder] = useState<StoreSortOrder>('trend');
   const [campaignPage, setCampaignPage] = useState(1);
   const [campaignLoadingMore, setCampaignLoadingMore] = useState(false);
+  const [campKeyword, setCampKeyword] = useState('');
+  const [campAppliedKeyword, setCampAppliedKeyword] = useState('');
+  const [campWorkTypes, setCampWorkTypes] = useState<
+    ('game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[]
+  >([]);
+  const [campTypeDropdownOpen, setCampTypeDropdownOpen] = useState(false);
+  const [campMinDiscount, setCampMinDiscount] = useState(0);
+  const [campMaxPrice, setCampMaxPrice] = useState(0);
+  const [campCnOnly, setCampCnOnly] = useState(false);
+  const [campWishedOnly, setCampWishedOnly] = useState(false);
+  const [campGenres, setCampGenres] = useState<string[]>([]);
+  const [campGenreModalOpen, setCampGenreModalOpen] = useState(false);
+  const [campGenreDraft, setCampGenreDraft] = useState<string[]>([]);
+  const [campGenreSearch, setCampGenreSearch] = useState('');
+  const [campServerTypeCounts, setCampServerTypeCounts] = useState<Record<string, number> | null>(null);
+  const [campCountsLoading, setCampCountsLoading] = useState(false);
+
+  const campaignRouteUrl = route.kind === 'campaign' ? route.campaignUrl : '';
+  const isBulkbuyCampaign = /\/campaign\/bulkbuy\//i.test(campaignRouteUrl);
+  const isServerFilteredCampaign = /\/campaign\/(?:sale|bulkbuy)\b|\/fsr\/=\//i.test(campaignRouteUrl);
+  useEffect(() => {
+    setCampKeyword('');
+    setCampAppliedKeyword('');
+    setCampWorkTypes([]);
+    setCampTypeDropdownOpen(false);
+    setCampMinDiscount(0);
+    setCampMaxPrice(0);
+    setCampCnOnly(false);
+    setCampWishedOnly(false);
+    setCampGenres([]);
+    setCampServerTypeCounts(null);
+  }, [campaignRouteUrl]);
+
+  useEffect(() => {
+    if (route.kind !== 'campaign' || !campaignRouteUrl) return;
+    let cancelled = false;
+    setCampCountsLoading(true);
+    window.dlsiteApi
+      .fetchStoreCampaignTypeCounts(site, campaignRouteUrl, {
+        keyword: campAppliedKeyword || undefined,
+        minDiscount: campMinDiscount || undefined,
+        cnOnly: campCnOnly || undefined,
+        genres: campGenres.length > 0 ? campGenres : undefined
+      })
+      .then((counts) => {
+        if (!cancelled && counts && Object.keys(counts).length > 0) {
+          setCampServerTypeCounts((prev) => ({ ...(prev || {}), ...counts }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setCampCountsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route.kind, site, campaignRouteUrl, campAppliedKeyword, campMinDiscount, campCnOnly, campGenres]);
+
+  const hasCampFilter =
+    Boolean(campKeyword.trim()) ||
+    campWorkTypes.length > 0 ||
+    campGenres.length > 0 ||
+    campMinDiscount > 0 ||
+    campMaxPrice > 0 ||
+    campCnOnly ||
+    campWishedOnly;
+
+  const resetCampFilters = () => {
+    setCampKeyword('');
+    setCampAppliedKeyword('');
+    setCampWorkTypes([]);
+    setCampGenres([]);
+    setCampMinDiscount(0);
+    setCampMaxPrice(0);
+    setCampCnOnly(false);
+    setCampWishedOnly(false);
+  };
+
+  const getCampCategory = (w: StoreWorkItem): 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other' => {
+    if (/^(ICG|CG)$/i.test(w.dlsiteTypeCode || '')) return 'cg';
+    return w.workType;
+  };
+
+  const applyCampaignFilters = (works: StoreWorkItem[]) => {
+    const kw = campKeyword.trim().toLowerCase();
+    return works.filter((w) => {
+      if (
+        !isServerFilteredCampaign &&
+        campWorkTypes.length > 0 &&
+        !campWorkTypes.includes(getCampCategory(w))
+      ) {
+        return false;
+      }
+      if (!isServerFilteredCampaign && campGenres.length > 0) {
+        const workTags = (w.tags || []).map((t) => t.toLowerCase());
+        const matched = campGenres.some((gid) => {
+          const gName = (genreNameMap.get(gid) || gid).toLowerCase();
+          return workTags.some((t) => t.includes(gName));
+        });
+        if (!matched) return false;
+      }
+      if (campMinDiscount > 0 && (w.discountRate || 0) < campMinDiscount) return false;
+      if (campMaxPrice > 0 && w.price > campMaxPrice) return false;
+      if (campCnOnly && !isServerFilteredCampaign) {
+        const hasCn =
+          Boolean(w.isTranslated) ||
+          /中文|簡体|繁体|漢化|汉化|简体|繁體/i.test(
+            `${w.title} ${(w.tags || []).join(' ')} ${w.summary || ''}`
+          );
+        if (!hasCn) return false;
+      }
+      if (campWishedOnly && !wishedIds.has(w.workId)) return false;
+      if (kw && (!isServerFilteredCampaign || kw !== campAppliedKeyword.trim().toLowerCase())) {
+        const hay = `${w.title} ${w.circleName} ${w.workId} ${(w.tags || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  };
   const [listItems, setListItems] = useState<StoreWorkItem[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
@@ -700,6 +833,13 @@ export default function StoreView({
   const [circleHasMore, setCircleHasMore] = useState(false);
   const [followingCircle, setFollowingCircle] = useState(false);
   const [followedCircles, setFollowedCircles] = useState<Set<string>>(() => new Set());
+
+  // Series Completion (补票) Page state
+  const [seriesProfile, setSeriesProfile] = useState<StoreSeriesProfile | null>(null);
+  const [seriesTab, setSeriesTab] = useState<'all' | 'owned' | 'unowned'>('all');
+  const [seriesSort, setSeriesSort] = useState<'default' | 'price_asc' | 'discount'>('default');
+  const [seriesPage, setSeriesPage] = useState(1);
+  const [seriesLoadingMore, setSeriesLoadingMore] = useState(false);
 
   const toggleAutoTranslate = () => {
     setAutoTranslate((prev) => {
@@ -1083,7 +1223,14 @@ export default function StoreView({
             site,
             route.campaignUrl,
             1,
-            campaignOrder
+            campaignOrder,
+            {
+              workTypes: campWorkTypes.length > 0 ? campWorkTypes : undefined,
+              genres: campGenres.length > 0 ? campGenres : undefined,
+              keyword: campAppliedKeyword || undefined,
+              minDiscount: campMinDiscount || undefined,
+              cnOnly: campCnOnly || undefined
+            }
           );
           if (!cancelled) {
             setCampaignData({
@@ -1094,6 +1241,20 @@ export default function StoreView({
               }
             });
             setCampaignPage(1);
+            if (typeof data.totalCount === 'number') {
+              const countKey =
+                campWorkTypes.length === 0
+                  ? 'all'
+                  : campWorkTypes.length === 1
+                    ? campWorkTypes[0]
+                    : '';
+              if (countKey) {
+              setCampServerTypeCounts((prev) => ({
+                ...(prev || {}),
+                [countKey]: data.totalCount!
+              }));
+              }
+            }
           }
         } else if (route.kind === 'circle') {
           const profile = await window.dlsiteApi.fetchCircleProfile(
@@ -1107,6 +1268,19 @@ export default function StoreView({
             setCircleProfile(profile);
             setCirclePage(1);
             setCircleHasMore(profile.works.length >= 24);
+          }
+        } else if (route.kind === 'series') {
+          setSeriesTab('all');
+          setSeriesSort('default');
+          const profile = await window.dlsiteApi.fetchSeriesProfile(
+            site,
+            route.seriesId,
+            route.seriesName,
+            1
+          );
+          if (!cancelled) {
+            setSeriesProfile(profile);
+            setSeriesPage(1);
           }
         }
       } catch (err) {
@@ -1133,7 +1307,12 @@ export default function StoreView({
     announceMode,
     announcePageUrl,
     calendarDate,
-    calendarCategory
+    calendarCategory,
+    campWorkTypes,
+    campGenres,
+    campAppliedKeyword,
+    campMinDiscount,
+    campCnOnly
   ]);
 
   const handleLoadMoreCampaign = async () => {
@@ -1147,13 +1326,25 @@ export default function StoreView({
         site,
         route.campaignUrl,
         nextPage,
-        campaignOrder
+        campaignOrder,
+        {
+          workTypes: campWorkTypes.length > 0 ? campWorkTypes : undefined,
+          genres: campGenres.length > 0 ? campGenres : undefined,
+          keyword: campAppliedKeyword || undefined,
+          minDiscount: campMinDiscount || undefined,
+          cnOnly: campCnOnly || undefined
+        }
       );
       setCampaignData((prev) => {
         if (!prev) return more;
         const existing = new Set(prev.works.map((w) => w.workId));
         const merged = [...prev.works, ...more.works.filter((w) => !existing.has(w.workId))];
-        return { ...prev, works: merged, hasMore: more.hasMore && more.works.length > 0 };
+        return {
+          ...prev,
+          works: merged,
+          hasMore: more.hasMore && more.works.length > 0,
+          totalCount: more.totalCount ?? prev.totalCount
+        };
       });
       setCampaignPage(nextPage);
     } catch (err) {
@@ -1220,7 +1411,7 @@ export default function StoreView({
   };
 
   useEffect(() => {
-    if (!filterPanelOpen && !genrePickerOpen) return;
+    if (!filterPanelOpen && !genrePickerOpen && !campGenreModalOpen) return;
     if (genreGroups.length > 0 || genreLoading) return;
     let cancelled = false;
     setGenreLoading(true);
@@ -1238,7 +1429,7 @@ export default function StoreView({
     return () => {
       cancelled = true;
     };
-  }, [filterPanelOpen, genrePickerOpen, site, locale]);
+  }, [filterPanelOpen, genrePickerOpen, campGenreModalOpen, site, locale]);
 
   useEffect(() => {
     setGenreGroups([]);
@@ -1629,6 +1820,7 @@ export default function StoreView({
       route.kind === 'top' ||
       route.kind === 'work' ||
       route.kind === 'circle' ||
+      route.kind === 'series' ||
       route.kind === 'campaign'
     ) {
       return;
@@ -2848,6 +3040,250 @@ export default function StoreView({
         </aside>
         )}
 
+        {route.kind === 'campaign' && (() => {
+          const baseCampWorks = filterVisibleWorks(campaignData?.works || []);
+          const typeCounts: Record<string, number> = {
+            all: baseCampWorks.length,
+            game: 0,
+            voice: 0,
+            comic: 0,
+            cg: 0,
+            video: 0,
+            other: 0
+          };
+          for (const w of baseCampWorks) {
+            const cat = getCampCategory(w);
+            if (typeCounts[cat] !== undefined) {
+              typeCounts[cat] += 1;
+            }
+          }
+          const typeOptions: {
+            key: 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other';
+            label: string;
+          }[] = isBulkbuyCampaign
+            ? [
+                { key: 'game', label: '游戏・视频' },
+                { key: 'voice', label: '音声·ASMR' },
+                { key: 'comic', label: '漫画' },
+                { key: 'cg', label: 'CG·插画' },
+                { key: 'other', label: '其他' }
+              ]
+            : [
+                { key: 'game', label: '游戏' },
+                { key: 'voice', label: '音声·ASMR' },
+                { key: 'comic', label: '漫画' },
+                { key: 'cg', label: 'CG·插画' },
+                { key: 'video', label: '视频' },
+                { key: 'other', label: '其他' }
+              ];
+          const allCount = campServerTypeCounts?.all;
+          const allCountLabel =
+            typeof allCount === 'number'
+              ? ` (${allCount.toLocaleString()})`
+              : campCountsLoading
+                ? ' (...)'
+                : '';
+          const typeTriggerLabel =
+            campWorkTypes.length === 0
+              ? `全部作品${allCountLabel}`
+              : campWorkTypes
+                  .map((k) => typeOptions.find((o) => o.key === k)?.label || k)
+                  .join('、');
+          return (
+            <aside className="dl-store-sidebar">
+              <div className="dl-side-filter-header">
+                <span>活动筛选</span>
+                {hasCampFilter && (
+                  <button
+                    type="button"
+                    className="dl-side-clear-btn"
+                    onClick={resetCampFilters}
+                  >
+                    重置
+                  </button>
+                )}
+              </div>
+
+              <div className="dl-side-box">
+                <div className="dl-side-title">关键词</div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setCampAppliedKeyword(campKeyword.trim());
+                  }}
+                >
+                  <input
+                    type="text"
+                    className="dl-camp-input"
+                    placeholder="输入关键词按回车筛选..."
+                    value={campKeyword}
+                    onChange={(e) => {
+                      setCampKeyword(e.target.value);
+                      if (!e.target.value.trim() && campAppliedKeyword) {
+                        setCampAppliedKeyword('');
+                      }
+                    }}
+                  />
+                </form>
+              </div>
+
+              <div className="dl-side-box">
+                <div className="dl-side-title">作品类型</div>
+                <button
+                  type="button"
+                  className={`dl-camp-multi-trigger ${campTypeDropdownOpen ? 'open' : ''}`}
+                  onClick={() => setCampTypeDropdownOpen((v) => !v)}
+                >
+                  <span className="dl-camp-multi-trigger-text">{typeTriggerLabel}</span>
+                  <span className="dl-camp-multi-arrow">{campTypeDropdownOpen ? '▴' : '▾'}</span>
+                </button>
+                {campTypeDropdownOpen && (
+                  <div className="dl-camp-multi-panel">
+                    <label className="dl-camp-multi-row">
+                      <input
+                        type="checkbox"
+                        checked={campWorkTypes.length === 0}
+                        onChange={() => setCampWorkTypes([])}
+                      />
+                      <span className="dl-camp-multi-name">全部作品</span>
+                      {typeof allCount === 'number' && (
+                        <span className="dl-camp-type-count">{allCount.toLocaleString()}</span>
+                      )}
+                    </label>
+                    {typeOptions.map((opt) => {
+                      const checked = campWorkTypes.includes(opt.key);
+                      const serverCount = campServerTypeCounts?.[opt.key];
+                      const isFullyLoadedAll =
+                        campWorkTypes.length === 0 &&
+                        !campaignData?.hasMore &&
+                        !campCountsLoading &&
+                        !campServerTypeCounts;
+                      const countStr =
+                        typeof serverCount === 'number'
+                          ? serverCount.toLocaleString()
+                          : isFullyLoadedAll
+                            ? String(typeCounts[opt.key] || 0)
+                            : campCountsLoading
+                              ? '...'
+                              : '';
+                      return (
+                        <label key={opt.key} className="dl-camp-multi-row">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setCampWorkTypes((prev) =>
+                                prev.includes(opt.key)
+                                  ? prev.filter((k) => k !== opt.key)
+                                  : [...prev, opt.key]
+                              )
+                            }
+                          />
+                          <span className="dl-camp-multi-name">{opt.label}</span>
+                          {countStr && <span className="dl-camp-type-count">{countStr}</span>}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="dl-side-box">
+                <div className="dl-side-title">分类</div>
+                <button
+                  type="button"
+                  className="dl-side-action-btn"
+                  onClick={() => {
+                    setCampGenreDraft(campGenres);
+                    setCampGenreSearch('');
+                    setCampGenreModalOpen(true);
+                  }}
+                >
+                  <Plus size={13} />
+                  <span>
+                    {campGenres.length > 0 ? `选择分类 (${campGenres.length})` : '选择分类'}
+                  </span>
+                </button>
+                {campGenres.length > 0 && (
+                  <div className="dl-camp-wt-chips">
+                    {campGenres.map((gid) => (
+                      <button
+                        key={gid}
+                        type="button"
+                        className="dl-spec-selected-chip"
+                        onClick={() =>
+                          setCampGenres((prev) => prev.filter((g) => g !== gid))
+                        }
+                        title="点击移除"
+                      >
+                        {genreNameMap.get(gid) || gid} <X size={11} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="dl-side-box">
+                <div className="dl-side-title">折扣力度</div>
+                <select
+                  className="dl-camp-select"
+                  value={campMinDiscount}
+                  onChange={(e) => setCampMinDiscount(Number(e.target.value))}
+                >
+                  <option value={0}>不限折扣</option>
+                  <option value={30}>30% OFF 以上</option>
+                  <option value={50}>50% OFF 以上</option>
+                  <option value={70}>70% OFF 以上</option>
+                  <option value={80}>80% OFF 以上</option>
+                </select>
+              </div>
+
+              <div className="dl-side-box">
+                <div className="dl-side-title">价格上限</div>
+                <select
+                  className="dl-camp-select"
+                  value={campMaxPrice}
+                  onChange={(e) => setCampMaxPrice(Number(e.target.value))}
+                >
+                  <option value={0}>不限价格</option>
+                  <option value={500}>¥500 以下</option>
+                  <option value={1000}>¥1,000 以下</option>
+                  <option value={2000}>¥2,000 以下</option>
+                  <option value={3000}>¥3,000 以下</option>
+                </select>
+              </div>
+
+              <div className="dl-side-box">
+                <div className="dl-side-title">快捷条件</div>
+                <label className="dl-camp-check">
+                  <input
+                    type="checkbox"
+                    checked={campCnOnly}
+                    onChange={(e) => setCampCnOnly(e.target.checked)}
+                  />
+                  <span>仅看中文作品</span>
+                </label>
+                <label className="dl-camp-check">
+                  <input
+                    type="checkbox"
+                    checked={hideOwned}
+                    onChange={(e) => setHideOwned(e.target.checked)}
+                  />
+                  <span>隐藏已购买作品</span>
+                </label>
+                <label className="dl-camp-check">
+                  <input
+                    type="checkbox"
+                    checked={campWishedOnly}
+                    onChange={(e) => setCampWishedOnly(e.target.checked)}
+                  />
+                  <span>仅看已收藏作品</span>
+                </label>
+              </div>
+            </aside>
+          );
+        })()}
+
         <div className="dl-store-main" ref={mainRef}>
           {loading ? (
             <div className="dl-store-loading">
@@ -2946,18 +3382,41 @@ export default function StoreView({
                     )}
 
                   {(workDetail?.circleName || route.work.circleName) && (
-                    <button
-                      className="dl-detail-circle"
-                      onClick={() =>
-                        openCirclePage(
-                          workDetail?.makerId || route.work.makerId,
-                          workDetail?.circleName || route.work.circleName
-                        )
-                      }
-                      title="进入该社团主页"
-                    >
-                      社团：{workDetail?.circleName || route.work.circleName} →
-                    </button>
+                    <div className="dl-detail-circle-series-row">
+                      <button
+                        className="dl-detail-circle"
+                        onClick={() =>
+                          openCirclePage(
+                            workDetail?.makerId || route.work.makerId,
+                            workDetail?.circleName || route.work.circleName
+                          )
+                        }
+                        title="进入该社团主页"
+                      >
+                        社团：{workDetail?.circleName || route.work.circleName} →
+                      </button>
+                      {workDetail?.seriesId && (
+                        <button
+                          type="button"
+                          className="dl-detail-series-pill"
+                          title="查看系列全部作品（已购买 / 未购买补票）"
+                          onClick={() =>
+                            onNavigate({
+                              kind: 'series',
+                              floor: activeFloor,
+                              seriesId: workDetail.seriesId!,
+                              seriesName: workDetail.seriesName || workDetail.seriesId!,
+                              circleName: workDetail.circleName || route.work.circleName,
+                              makerId: workDetail.makerId || route.work.makerId,
+                              coverUrl: workDetail.coverUrl || route.work.coverUrl
+                            })
+                          }
+                        >
+                          <Layers size={13} />
+                          <span>系列 · {workDetail.seriesName || workDetail.seriesId}</span>
+                        </button>
+                      )}
+                    </div>
                   )}
 
                   {isAnnounceWork ? (
@@ -3282,6 +3741,26 @@ export default function StoreView({
                                   >
                                     {displayVal}
                                   </button>
+                                ) : origRow.linkType === 'series' && workDetail?.seriesId ? (
+                                  <button
+                                    type="button"
+                                    className="dl-spec-link"
+                                    onClick={() =>
+                                      onNavigate({
+                                        kind: 'series',
+                                        floor: activeFloor,
+                                        seriesId: workDetail.seriesId!,
+                                        seriesName:
+                                          workDetail.seriesName || origRow.items?.[0] || origRow.value,
+                                        circleName: workDetail.circleName || route.work.circleName,
+                                        makerId: workDetail.makerId || route.work.makerId,
+                                        coverUrl: workDetail.coverUrl || route.work.coverUrl
+                                      })
+                                    }
+                                    title="查看系列全部作品"
+                                  >
+                                    {displayVal}
+                                  </button>
                                 ) : origRow.linkType === 'search' &&
                                   origRow.items &&
                                   origRow.items.length > 0 ? (
@@ -3591,6 +4070,336 @@ export default function StoreView({
                 </div>
               )}
             </div>
+          ) : route.kind === 'series' ? (
+            /* Native Series Completion (系列补票) Page */
+            (() => {
+              const allWorks = filterVisibleWorks(seriesProfile?.works || []);
+              const isWorkOwned = (w: StoreWorkItem) =>
+                Boolean(w.isOwned || ownedWorkIds.has(w.workId) || ownedWorkIds.has(w.workId.toUpperCase()));
+              const ownedList = allWorks.filter(isWorkOwned);
+              const unownedList = allWorks.filter((w) => !isWorkOwned(w));
+              const baseList =
+                seriesTab === 'owned'
+                  ? ownedList
+                  : seriesTab === 'unowned'
+                    ? unownedList
+                    : allWorks;
+              const sortedList =
+                seriesSort === 'price_asc'
+                  ? [...baseList].sort((a, b) => (a.price || 0) - (b.price || 0))
+                  : seriesSort === 'discount'
+                    ? [...baseList].sort((a, b) => (b.discountRate || 0) - (a.discountRate || 0))
+                    : baseList;
+              const sCover = seriesProfile?.coverUrl || route.coverUrl || allWorks[0]?.coverUrl || '';
+              const sName = seriesProfile?.seriesName || route.seriesName || route.seriesId;
+              const sCircle = seriesProfile?.circleName || route.circleName || '';
+              const sMakerId = seriesProfile?.makerId || route.makerId;
+              const canLoadMore =
+                Boolean(seriesProfile) &&
+                (seriesProfile?.works.length || 0) < (seriesProfile?.totalWorks || 0);
+
+              const handleLoadMoreSeries = async () => {
+                if (!seriesProfile || seriesLoadingMore) return;
+                setSeriesLoadingMore(true);
+                try {
+                  const nextPage = seriesPage + 1;
+                  const more = await window.dlsiteApi.fetchSeriesProfile(
+                    seriesProfile.site,
+                    route.seriesId,
+                    sName,
+                    nextPage
+                  );
+                  const seen = new Set(seriesProfile.works.map((w) => w.workId.toUpperCase()));
+                  const appended = more.works.filter((w) => !seen.has(w.workId.toUpperCase()));
+                  setSeriesProfile((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          totalWorks: Math.max(prev.totalWorks, more.totalWorks),
+                          works: [...prev.works, ...appended]
+                        }
+                      : prev
+                  );
+                  setSeriesPage(nextPage);
+                } finally {
+                  setSeriesLoadingMore(false);
+                }
+              };
+
+              const totalCount = Math.max(seriesProfile?.totalWorks ?? allWorks.length, allWorks.length);
+              const ownedPct = totalCount > 0 ? Math.min(100, Math.round((ownedList.length / totalCount) * 100)) : 0;
+
+              return (
+                <div className="dl-circle-page dl-series-page">
+                  <div className="dl-series-breadcrumb">
+                    <button
+                      type="button"
+                      className="dl-series-crumb-btn"
+                      onClick={() => onNavigate({ kind: 'top', floor: activeFloor })}
+                    >
+                      商店首页
+                    </button>
+                    <ChevronRight size={13} className="dl-series-crumb-sep" />
+                    <span className="dl-series-crumb-muted">系列</span>
+                    <ChevronRight size={13} className="dl-series-crumb-sep" />
+                    <span className="dl-series-crumb-cur">{sName}</span>
+                  </div>
+
+                  <div className="dl-series-header-card">
+                    {sCover && (
+                      <div
+                        className="dl-series-header-bg"
+                        style={{ backgroundImage: `url(${sCover})` }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <div className="dl-series-header-inner">
+                      {sCover ? (
+                        <img className="dl-series-cover" src={sCover} alt={sName} />
+                      ) : (
+                        <div className="dl-series-cover is-empty">
+                          <Layers size={28} />
+                        </div>
+                      )}
+                      <div className="dl-series-header-info">
+                        <div className="dl-series-eyebrow">
+                          <Layers size={12} />
+                          <span>系列 · {route.seriesId}</span>
+                        </div>
+                        <h1 className="dl-series-title">{sName}</h1>
+                        {sCircle && (
+                          <button
+                            type="button"
+                            className="dl-series-circle-btn"
+                            onClick={() => openCirclePage(sMakerId, sCircle)}
+                          >
+                            <span>{sCircle}</span>
+                            <ChevronRight size={13} />
+                          </button>
+                        )}
+                        <div className="dl-series-progress-row">
+                          <div className="dl-series-progress-track">
+                            <div
+                              className="dl-series-progress-fill"
+                              style={{ width: `${ownedPct}%` }}
+                            />
+                          </div>
+                          <span className="dl-series-progress-text">
+                            已购 <strong>{ownedList.length}</strong> / {totalCount}
+                            {unownedList.length > 0 ? ` · 未购 ${unownedList.length}` : ' · 已集齐'}
+                          </span>
+                        </div>
+                      </div>
+                      {unownedList.length > 0 && seriesTab !== 'unowned' && (
+                        <button
+                          type="button"
+                          className="dl-series-unowned-cta"
+                          onClick={() => setSeriesTab('unowned')}
+                        >
+                          查看未购 ({unownedList.length})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="dl-series-bar">
+                    <div className="dl-series-tabs">
+                      <button
+                        type="button"
+                        className={`dl-series-tab ${seriesTab === 'all' ? 'active' : ''}`}
+                        onClick={() => setSeriesTab('all')}
+                      >
+                        <span>所有作品</span>
+                        <span className="dl-series-tab-num">{allWorks.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`dl-series-tab ${seriesTab === 'owned' ? 'active' : ''}`}
+                        onClick={() => setSeriesTab('owned')}
+                      >
+                        <span>已购买</span>
+                        <span className="dl-series-tab-num">{ownedList.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`dl-series-tab ${seriesTab === 'unowned' ? 'active' : ''}`}
+                        onClick={() => setSeriesTab('unowned')}
+                      >
+                        <span>未购买</span>
+                        <span className="dl-series-tab-num">{unownedList.length}</span>
+                      </button>
+                    </div>
+
+                    <div className="dl-circle-sort">
+                      <span>排序：</span>
+                      <select
+                        className="dl-filter-select"
+                        value={seriesSort}
+                        onChange={(e) =>
+                          setSeriesSort(e.target.value as 'default' | 'price_asc' | 'discount')
+                        }
+                      >
+                        <option value="default">系列默认</option>
+                        <option value="discount">折扣优先</option>
+                        <option value="price_asc">价格从低到高</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {sortedList.length > 0 ? (
+                    <>
+                      <div className="dl-grid">
+                        {sortedList.map((w) => {
+                          const owned = isWorkOwned(w);
+                          const upperId = w.workId.toUpperCase();
+                          const inCart = cartedIds.has(upperId);
+                          const inWish = wishedIds.has(upperId);
+                          const { current, original } = formatPrice(w, locale);
+                          return (
+                            <div
+                              key={w.workId}
+                              className={`dl-card dl-series-card ${owned ? 'is-owned' : 'is-unowned'}`}
+                              onClick={() => {
+                                if (owned) {
+                                  onOpenInLibrary(w.workId);
+                                } else {
+                                  onNavigate({ kind: 'work', floor: activeFloor, work: w });
+                                }
+                              }}
+                            >
+                              <div className="dl-card-cover-wrap">
+                                {w.coverUrl ? (
+                                  <img
+                                    className="dl-card-cover"
+                                    src={w.coverUrl}
+                                    alt={w.title}
+                                    loading="lazy"
+                                  />
+                                ) : (
+                                  <div className="dl-card-cover dl-card-cover-empty">
+                                    {w.workId}
+                                  </div>
+                                )}
+                                <span
+                                  className={`dl-series-own-pill ${owned ? 'owned' : 'unowned'}`}
+                                >
+                                  {owned ? '已购买' : '未购买'}
+                                </span>
+                              </div>
+
+                              <div className="dl-card-body">
+                                <div className="dl-card-title" title={w.title}>
+                                  {w.title}
+                                </div>
+                                <div className="dl-card-circle">{w.workId}</div>
+                                {!owned ? (
+                                  <>
+                                    <div className="dl-card-price-row">
+                                      <span className="dl-card-price-red">{current}</span>
+                                      {original && (
+                                        <span className="dl-card-old-price">{original}</span>
+                                      )}
+                                    </div>
+                                    {w.discountRate > 0 && (
+                                      <div className="dl-card-discount-bar">
+                                        {w.discountRate}%OFF
+                                      </div>
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="dl-series-owned-hint">点击在作品库打开</div>
+                                )}
+                              </div>
+
+                              <div
+                                className="dl-card-hover-actions"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {owned ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="dl-hover-cart-btn done"
+                                      onClick={() => onOpenInLibrary(w.workId)}
+                                    >
+                                      <Library size={13} />
+                                      <span>在库中打开</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="dl-hover-wish-btn"
+                                      title="查看商店详情"
+                                      onClick={() =>
+                                        onNavigate({ kind: 'work', floor: activeFloor, work: w })
+                                      }
+                                    >
+                                      <ExternalLink size={14} />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className={`dl-hover-cart-btn ${inCart ? 'done' : ''}`}
+                                      disabled={busyActionKey === `cart:${upperId}`}
+                                      onClick={(e) => void handleToggleCart(e, upperId)}
+                                    >
+                                      {busyActionKey === `cart:${upperId}` ? (
+                                        <Loader2 size={13} className="spin" />
+                                      ) : inCart ? (
+                                        <Check size={13} />
+                                      ) : (
+                                        <ShoppingCart size={13} />
+                                      )}
+                                      <span>{inCart ? '已加购物车' : '加入购物车'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`dl-hover-wish-btn ${inWish ? 'done' : ''}`}
+                                      disabled={busyActionKey === `wish:${upperId}`}
+                                      onClick={(e) => void handleToggleWishlist(e, upperId)}
+                                      title={inWish ? '取消收藏' : '加入收藏'}
+                                    >
+                                      <Star size={15} fill={inWish ? '#fbc600' : 'none'} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {canLoadMore && (
+                        <div className="dl-load-more-wrap">
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={seriesLoadingMore}
+                            onClick={() => void handleLoadMoreSeries()}
+                          >
+                            {seriesLoadingMore ? (
+                              <>
+                                <Loader2 size={14} className="spin" /> 正在加载更多...
+                              </>
+                            ) : (
+                              '加载更多系列作品'
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="dl-store-empty">
+                      {seriesTab === 'owned'
+                        ? '暂未购买该系列作品'
+                        : seriesTab === 'unowned'
+                          ? '该系列已全部集齐'
+                          : '未找到该系列作品'}
+                    </div>
+                  )}
+                </div>
+              );
+            })()
           ) : route.kind === 'circle' ? (
             /* Native Circle Profile Page (社团主页) */
             <div className="dl-circle-page">
@@ -3777,7 +4586,23 @@ export default function StoreView({
                 <div className="dl-list-title">
                   <span>对象作品</span>
                   <span className="dl-list-count">
-                    （已加载 {filterVisibleWorks(campaignData?.works || []).length} 部）
+                    {(() => {
+                      const baseLen = filterVisibleWorks(campaignData?.works || []).length;
+                      const filteredLen = applyCampaignFilters(
+                        filterVisibleWorks(campaignData?.works || [])
+                      ).length;
+                      const total = campaignData?.totalCount;
+                      const totalText =
+                        typeof total === 'number' && total > 0
+                          ? total > baseLen
+                            ? `共 ${total.toLocaleString()} 部 · 已加载 ${baseLen} 部`
+                            : `共 ${total.toLocaleString()} 部`
+                          : `已加载 ${baseLen} 部`;
+                      const hasLocalNarrow = filteredLen !== baseLen;
+                      return hasLocalNarrow
+                        ? `（筛选出 ${filteredLen} 部 · ${totalText}）`
+                        : `（${totalText}）`;
+                    })()}
                   </span>
                 </div>
                 <div className="dl-list-controls">
@@ -3795,12 +4620,17 @@ export default function StoreView({
                 </div>
               </div>
 
-              {campaignData && filterVisibleWorks(campaignData.works).length > 0 ? (
-                <>
-                  <div className="dl-grid">
-                    {filterVisibleWorks(campaignData.works).map((w) => renderCard(w))}
-                  </div>
-                  {campaignData.hasMore && (
+              {(() => {
+                const visibleCampWorks = applyCampaignFilters(
+                  filterVisibleWorks(campaignData?.works || [])
+                );
+                if (campaignData && visibleCampWorks.length > 0) {
+                  return (
+                    <>
+                      <div className="dl-grid">
+                        {visibleCampWorks.map((w) => renderCard(w))}
+                      </div>
+                      {campaignData.hasMore && (
                     <div className="dl-load-more-wrap">
                       <button
                         type="button"
@@ -3817,11 +4647,37 @@ export default function StoreView({
                         )}
                       </button>
                     </div>
-                  )}
-                </>
-              ) : (
-                <div className="dl-store-empty">暂无促销活动作品</div>
-              )}
+                      )}
+                    </>
+                  );
+                }
+                return (
+                  <div className="dl-store-empty">
+                    {hasCampFilter ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                        <span>当前已加载作品中没有符合筛选条件的结果</span>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={resetCampFilters}>
+                            重置筛选条件
+                          </button>
+                          {campaignData?.hasMore && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={campaignLoadingMore}
+                              onClick={() => void handleLoadMoreCampaign()}
+                            >
+                              {campaignLoadingMore ? '加载中...' : '加载更多活动作品'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      '暂无促销活动作品'
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           ) : route.kind === 'top' ? (
             /* Native DLsite TOP Homepage */
@@ -5080,6 +5936,110 @@ export default function StoreView({
           )}
         </div>
       </div>
+
+      {campGenreModalOpen && (
+        <div
+          className="dl-camp-wt-overlay"
+          onClick={() => setCampGenreModalOpen(false)}
+        >
+          <div
+            className="dl-camp-wt-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="dl-camp-wt-head">
+              <h3>选择分类</h3>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setCampGenreModalOpen(false)}
+                aria-label="关闭"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="dl-camp-genre-search-wrap">
+              <Search size={14} />
+              <input
+                type="text"
+                className="dl-camp-genre-search"
+                placeholder="请问您在找什么分类?"
+                value={campGenreSearch}
+                onChange={(e) => setCampGenreSearch(e.target.value)}
+              />
+            </div>
+            <div className="dl-camp-wt-body">
+              {genreLoading ? (
+                <div style={{ padding: 28, textAlign: 'center', color: 'var(--text-secondary)' }}>
+                  <Loader2 size={20} className="spin" /> 正在加载分类列表...
+                </div>
+              ) : (
+                <div className="dl-wt-groups">
+                  {genreGroups
+                    .map((grp) => {
+                      const q = campGenreSearch.trim().toLowerCase();
+                      const items = q
+                        ? grp.items.filter(
+                            (it) =>
+                              it.name.toLowerCase().includes(q) ||
+                              it.id.toLowerCase().includes(q)
+                          )
+                        : grp.items;
+                      return { ...grp, items };
+                    })
+                    .filter((grp) => grp.items.length > 0)
+                    .map((grp) => (
+                      <div key={grp.title} className="dl-wt-group-card">
+                        <div className="dl-wt-group-header" style={{ cursor: 'default' }}>
+                          <span>{grp.title}</span>
+                        </div>
+                        <div className="dl-wt-group-grid">
+                          {grp.items.map((item) => {
+                            const active = campGenreDraft.includes(item.id);
+                            return (
+                              <label key={item.id} className="dl-wt-item">
+                                <input
+                                  type="checkbox"
+                                  checked={active}
+                                  onChange={() =>
+                                    setCampGenreDraft((prev) =>
+                                      prev.includes(item.id)
+                                        ? prev.filter((id) => id !== item.id)
+                                        : [...prev, item.id]
+                                    )
+                                  }
+                                />
+                                <span>{item.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+            <div className="dl-camp-wt-foot">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setCampGenreDraft([])}
+              >
+                重置
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setCampGenres(campGenreDraft);
+                  setCampGenreModalOpen(false);
+                }}
+              >
+                指定
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

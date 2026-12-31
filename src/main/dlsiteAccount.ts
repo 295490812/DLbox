@@ -2,6 +2,9 @@ import { BrowserWindow, session } from 'electron';
 import type {
   CartItem,
   CartPageData,
+  FollowListData,
+  FollowListFolder,
+  FollowListItem,
   OwnedCoupon,
   StoreSite,
   StoreWorkItem,
@@ -1799,6 +1802,352 @@ export async function removeFromWishlist(
     return {
       ok: false,
       message: `取消收藏失败：${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
+function decodeHtmlEntitiesSimple(input: string): string {
+  return (input || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    });
+}
+
+function stripHtmlTags(input: string): string {
+  return decodeHtmlEntitiesSimple((input || '').replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseFollowListHtml(html: string, defaultSite: StoreSite): {
+  items: FollowListItem[];
+  folders: FollowListFolder[];
+  totalCount: number;
+} {
+  const items: FollowListItem[] = [];
+  const folders: FollowListFolder[] = [];
+  const seenKeys = new Set<string>();
+
+  let totalCount = 0;
+  const totalMatch =
+    html.match(/<strong[^>]*>\s*([0-9,]+)\s*<\/strong>\s*(?:件|items?)/i) ||
+    html.match(/([0-9,]+)\s*件(?:中|の)/i);
+  if (totalMatch?.[1]) {
+    const parsedTotal = Number(totalMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(parsedTotal) && parsedTotal > 0) totalCount = parsedTotal;
+  }
+
+  const folderRe =
+    /<a[^>]+href="[^"]*followlist[^"]*(?:folder_id[=/](\d+)|folder=(\d+))[^"]*"[^>]*>([\s\S]*?)<\/a>/gi;
+  let fm: RegExpExecArray | null;
+  const seenFolderIds = new Set<string>();
+  while ((fm = folderRe.exec(html)) !== null) {
+    const fid = fm[1] || fm[2] || '';
+    const rawLabel = stripHtmlTags(fm[3] || '');
+    if (!rawLabel) continue;
+    const countM = rawLabel.match(/\((\d+)\)\s*$/);
+    const name = rawLabel.replace(/\s*\(\d+\)\s*$/, '').trim() || '未分类';
+    const count = countM ? Number(countM[1]) : 0;
+    if (!seenFolderIds.has(fid || name)) {
+      seenFolderIds.add(fid || name);
+      folders.push({ id: fid || name, name, count });
+    }
+  }
+
+  const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch: RegExpExecArray | null;
+  while ((trMatch = trRe.exec(html)) !== null) {
+    const row = trMatch[1];
+
+    // Parse folder name first so we never mistake it for creatorName
+    const folderM = row.match(
+      /class="[^"]*(?:folder_name|follow_folder|icon_folder|folder)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|div|a|p|li)>/i
+    );
+    const folderName = stripHtmlTags(folderM?.[1] || '') || '未分类';
+    const isFolderLabel = (txt: string): boolean => {
+      const t = txt.trim();
+      if (!t) return true;
+      if (/^(?:未分类|未分類|Uncategorized|フォルダ|文件夹)$/i.test(t)) return true;
+      if (folderName && t === folderName) return true;
+      return false;
+    };
+
+    // Inspect all <a> tags in the row to find the real creator/circle profile link & display name
+    // (skipping cover image links <a><img/></a> and folder links)
+    const anchorRe = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
+    let am: RegExpExecArray | null;
+    let profileUrl = '';
+    let siteRaw = defaultSite as string;
+    let creatorName = '';
+    let fallbackProfileUrl = '';
+    let fallbackTitleAttr = '';
+
+    while ((am = anchorRe.exec(row)) !== null) {
+      const attrs = am[1] || '';
+      const inner = am[2] || '';
+      const hrefM = attrs.match(/\bhref="([^"]+)"/i);
+      const rawHref = (hrefM?.[1] || '').replace(/&amp;/g, '&').trim();
+      if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
+      if (/followlist|folder_id|product_id|follow\/remove/i.test(rawHref)) continue;
+
+      const isProfileHref =
+        /\/(maniax|home|pro|books|girls|bl|ai|soft|appx)\/(?:circle\/profile|author\/|brand\/|fsr\/=)/i.test(
+          rawHref
+        ) || /(?:maker_id|author|brand|circle\/profile)/i.test(rawHref);
+      if (!isProfileHref) continue;
+
+      const fullUrl = rawHref.startsWith('/') ? `https://www.dlsite.com${rawHref}` : rawHref;
+      const siteM = fullUrl.match(/dlsite\.com\/(maniax|home|pro|books|girls|bl|ai|soft|appx)\//i);
+      if (!fallbackProfileUrl) {
+        fallbackProfileUrl = fullUrl;
+        if (siteM?.[1]) siteRaw = siteM[1].toLowerCase();
+      }
+
+      const titleAttrM = attrs.match(/\btitle="([^"]+)"/i);
+      const titleAttr = decodeHtmlEntitiesSimple(titleAttrM?.[1] || '').trim();
+      if (!fallbackTitleAttr && titleAttr && !isFolderLabel(titleAttr)) {
+        fallbackTitleAttr = titleAttr;
+      }
+
+      const text = stripHtmlTags(inner);
+      if (text && !isFolderLabel(text)) {
+        profileUrl = fullUrl;
+        if (siteM?.[1]) siteRaw = siteM[1].toLowerCase();
+        creatorName = text;
+        break;
+      }
+    }
+
+    if (!profileUrl) profileUrl = fallbackProfileUrl;
+
+    // Fallback: look for explicit maker/author name element that contains text (not folder)
+    if (!creatorName) {
+      const explicitNameM =
+        row.match(
+          /class="[^"]*(?:maker_name|author_name|creator_name|work_maker|follow_target_name)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|span|div|p|dd|dt)>/i
+        ) ||
+        row.match(/<strong[^>]*>([\s\S]*?)<\/strong>/i);
+      const candidate = stripHtmlTags(explicitNameM?.[1] || '');
+      if (candidate && !isFolderLabel(candidate)) {
+        creatorName = candidate;
+      }
+    }
+    if (!creatorName && fallbackTitleAttr) {
+      creatorName = fallbackTitleAttr;
+    }
+    if (!creatorName) {
+      const imgAltM = row.match(/<img[^>]+alt="([^"]+)"/i);
+      const altText = decodeHtmlEntitiesSimple(imgAltM?.[1] || '').trim();
+      if (altText && !isFolderLabel(altText)) {
+        creatorName = altText;
+      }
+    }
+
+    const followKeyM =
+      row.match(/data-follow[_-]key="([^"]+)"/i) ||
+      row.match(/name="follow_key[^"]*"[^>]*value="([^"]+)"/i) ||
+      row.match(/value="([A-Z]{2}\d{4,9}|[A-Za-z0-9_]+)"[^>]*name="follow_key/i) ||
+      row.match(/maker_id[=/]([A-Z]{2}\d{4,9})/i);
+
+    if (!profileUrl && !followKeyM) continue;
+
+    const siteId: StoreSite = siteRaw === 'home' ? 'home' : 'maniax';
+
+    const makerIdM =
+      profileUrl.match(/maker_id[=/]([A-Z]{2}\d{4,9})/i) ||
+      row.match(/maker_id[=/]([A-Z]{2}\d{4,9})/i);
+    const makerId = makerIdM?.[1]?.toUpperCase();
+
+    const followKey = (followKeyM?.[1] || makerId || profileUrl).trim();
+    if (!followKey || seenKeys.has(followKey.toUpperCase())) continue;
+
+    if (!creatorName && makerId) creatorName = makerId;
+    if (!creatorName || creatorName.length < 1) continue;
+
+    let roleLabel = makerId ? '社团' : '作者';
+    const roleM = row.match(
+      /class="[^"]*(?:icon_maker|icon_author|icon_brand|follow_type|type_label|label_type)[^"]*"[^>]*>([\s\S]*?)<\/(?:span|div|p)>/i
+    );
+    const rawRole = stripHtmlTags(roleM?.[1] || '');
+    if (rawRole) {
+      roleLabel = rawRole;
+    } else if (/作者|author/i.test(row) && !makerId) {
+      roleLabel = '作者';
+    } else if (/品牌|ブランド|brand/i.test(row)) {
+      roleLabel = '品牌';
+    } else if (/出版社|publisher/i.test(row)) {
+      roleLabel = '出版社';
+    }
+
+    const imgM = row.match(
+      /(?:data-src|src)="((?:https?:)?\/\/img\.dlsite\.jp\/(?:modpub|resize)\/images2\/[^"]+)"/i
+    );
+    let coverUrl = imgM?.[1] || '';
+    if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+    if (/no_?img|noimage|spacer|blank\./i.test(coverUrl)) coverUrl = '';
+
+    const hasSale =
+      /有正在打折的作品|割引作品あり|セール中|正在打折|discount|on_sale|sale_badge|icon_sale/i.test(
+        row
+      );
+
+    const workM = row.match(
+      /<a[^>]+href="[^"]*product_id[=/]([RVB]J\d{6,9})[^"]*"[^>]*>([\s\S]*?)<\/a>/i
+    );
+    const latestWorkId = workM?.[1]?.toUpperCase();
+    const latestWorkTitle = stripHtmlTags(workM?.[2] || '') || undefined;
+
+    seenKeys.add(followKey.toUpperCase());
+    items.push({
+      followKey,
+      makerId,
+      creatorName,
+      roleLabel,
+      siteId,
+      profileUrl:
+        profileUrl ||
+        (makerId
+          ? `https://www.dlsite.com/${siteId}/circle/profile/=/maker_id/${makerId}.html`
+          : `https://www.dlsite.com/${siteId}/mypage/followlist`),
+      coverUrl: coverUrl || undefined,
+      folderName,
+      hasSale,
+      latestWorkId,
+      latestWorkTitle
+    });
+  }
+
+  if (folders.length === 0 && items.length > 0) {
+    const counts = new Map<string, number>();
+    for (const it of items) {
+      counts.set(it.folderName, (counts.get(it.folderName) || 0) + 1);
+    }
+    for (const [name, count] of counts.entries()) {
+      folders.push({ id: name, name, count });
+    }
+  }
+
+  return {
+    items,
+    folders,
+    totalCount: Math.max(totalCount, items.length)
+  };
+}
+
+export async function fetchFollowList(): Promise<FollowListData> {
+  const status = await getLoginStatus();
+  if (!status.loggedIn) {
+    return { items: [], folders: [], totalCount: 0 };
+  }
+  await ensureAdultCookie();
+
+  const allItems: FollowListItem[] = [];
+  const seen = new Set<string>();
+  let folders: FollowListFolder[] = [];
+  let reportedTotal = 0;
+
+  for (let page = 1; page <= 5; page += 1) {
+    const url =
+      page === 1
+        ? 'https://www.dlsite.com/maniax/mypage/followlist/=/per_page/100/page/1'
+        : `https://www.dlsite.com/maniax/mypage/followlist/=/per_page/100/page/${page}`;
+    const html = await fetchAuthedHtml(url).catch(() => '');
+    if (!html) break;
+
+    const parsed = parseFollowListHtml(html, 'maniax');
+    if (page === 1) {
+      folders = parsed.folders;
+      reportedTotal = parsed.totalCount;
+    }
+    let addedOnPage = 0;
+    for (const it of parsed.items) {
+      const k = it.followKey.toUpperCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        allItems.push(it);
+        addedOnPage += 1;
+      }
+    }
+    if (addedOnPage === 0 || allItems.length >= reportedTotal || parsed.items.length < 30) {
+      break;
+    }
+  }
+
+  if (allItems.length === 0) {
+    const homeHtml = await fetchAuthedHtml(
+      'https://www.dlsite.com/home/mypage/followlist/=/per_page/100/page/1'
+    ).catch(() => '');
+    if (homeHtml) {
+      const parsed = parseFollowListHtml(homeHtml, 'home');
+      folders = parsed.folders;
+      reportedTotal = parsed.totalCount;
+      for (const it of parsed.items) {
+        const k = it.followKey.toUpperCase();
+        if (!seen.has(k)) {
+          seen.add(k);
+          allItems.push(it);
+        }
+      }
+    }
+  }
+
+  return {
+    items: allItems,
+    folders,
+    totalCount: Math.max(reportedTotal, allItems.length)
+  };
+}
+
+export async function unfollowCreator(
+  followKey: string,
+  site: StoreSite = 'maniax'
+): Promise<{ ok: boolean; message: string }> {
+  const status = await getLoginStatus();
+  if (!status.loggedIn) {
+    return { ok: false, message: '请先登录 DLsite 账号后再取消关注' };
+  }
+  await ensureAdultCookie();
+  try {
+    const res = await session.defaultSession.fetch(`https://www.dlsite.com/${site}/follow/remove`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://www.dlsite.com',
+        Referer: `https://www.dlsite.com/${site}/mypage/followlist`
+      },
+      body: new URLSearchParams({ follow_key: followKey }).toString()
+    });
+    if (res.ok) {
+      const text = await res.text().catch(() => '');
+      try {
+        const json = JSON.parse(text) as { result?: boolean; msg?: string };
+        if (json.result === false) {
+          return { ok: false, message: json.msg || '取消关注失败' };
+        }
+      } catch {
+        // Non-JSON 200 OK response
+      }
+      return { ok: true, message: '已取消关注' };
+    }
+    return { ok: false, message: `取消关注失败 (HTTP ${res.status})` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `取消关注失败：${err instanceof Error ? err.message : String(err)}`
     };
   }
 }

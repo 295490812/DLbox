@@ -32,6 +32,8 @@ import type {
   StoreSearchFilters,
   StoreSite,
   StoreSortOrder,
+  SubtitleActionsRect,
+  SubtitleAudioAction,
   SubtitleOverlayState,
   SubtitlePrefs,
   WorkRecord
@@ -42,6 +44,7 @@ import {
   getDiscoveredDlcs,
   getDownloadHistory,
   getLibraryCollections,
+  getPlayPlaylists,
   getSavedLoginCredentials,
   getSettings,
   getWork,
@@ -54,7 +57,8 @@ import {
 } from './db';
 import { fetchCienFeed } from './cien';
 import {
-  fetchPlayCdnResponse,
+  clearPlayRuntimeCaches,
+  fetchPlayCdnWithAutoRetry,
   fetchPlayWorkContent,
   registerLocalVideoSession,
   serveLocalPlayFile,
@@ -93,6 +97,7 @@ import {
   addToWishlist,
   fetchCart,
   fetchCartData,
+  fetchFollowList,
   fetchUpgradeNotifications,
   fetchWishlist,
   fetchWishlistData,
@@ -100,24 +105,35 @@ import {
   getUserProfile,
   removeFromCart,
   removeFromWishlist,
-  setCartItemSelected
+  setCartItemSelected,
+  unfollowCreator
 } from './dlsiteAccount';
 import {
+  addTrackToPlayPlaylist,
   checkAllInstalledUpdates,
   checkWorkUpdate,
+  createPlayPlaylist,
+  deletePlayPlaylist,
   fetchWorkMetadata,
   getLoginStatus,
   loginWithPassword,
   logoutDlsite,
-  syncOwnedLibrary
+  removeTrackFromPlayPlaylist,
+  renamePlayMylist,
+  renamePlayPlaylist,
+  syncDlsitePlayLists,
+  syncOwnedLibrary,
+  updatePlayMylistWork
 } from './dlsite';
 import {
   clearStoreCache,
   fetchCircleProfile,
   fetchGenreList,
+  fetchSeriesProfile,
   fetchSingleProduct,
   fetchStoreAnnounce,
   fetchStoreCampaign,
+  fetchStoreCampaignTypeCounts,
   fetchStoreCategoryRanking,
   fetchStoreFeed,
   fetchStoreHome,
@@ -192,6 +208,9 @@ let subtitleLocked = false;
 let subtitleHoverTimer: NodeJS.Timeout | null = null;
 let subtitleLastHoverZone: 'none' | 'window' | 'actions' = 'none';
 let subtitleIgnoreMouseActive = false;
+let subtitleDragOrigin: { cursorX: number; cursorY: number; winX: number; winY: number } | null = null;
+let subtitleActionsRect: SubtitleActionsRect | null = null;
+let subtitleInteracting = false;
 
 function stopSubtitleHoverPolling(): void {
   if (subtitleHoverTimer) {
@@ -200,6 +219,7 @@ function stopSubtitleHoverPolling(): void {
   }
   subtitleLastHoverZone = 'none';
   subtitleIgnoreMouseActive = false;
+  subtitleInteracting = false;
 }
 
 function syncSubtitleHoverZone(): void {
@@ -211,9 +231,23 @@ function syncSubtitleHoverZone(): void {
   const pt = screen.getCursorScreenPoint();
   const inWindow =
     pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height;
-  const centerX = b.x + b.width / 2;
-  const inActions =
-    pt.x >= centerX - 64 && pt.x <= centerX + 64 && pt.y >= b.y - 4 && pt.y <= b.y + 42;
+  let inActions = subtitleInteracting;
+  if (!inActions) {
+    if (subtitleActionsRect && subtitleActionsRect.width > 0 && subtitleActionsRect.height > 0) {
+      const pad = 10;
+      const ax = b.x + subtitleActionsRect.x;
+      const ay = b.y + subtitleActionsRect.y;
+      inActions =
+        pt.x >= ax - pad &&
+        pt.x <= ax + subtitleActionsRect.width + pad &&
+        pt.y >= ay - pad &&
+        pt.y <= ay + subtitleActionsRect.height + pad;
+    } else {
+      const centerX = b.x + b.width / 2;
+      inActions =
+        pt.x >= centerX - 140 && pt.x <= centerX + 140 && pt.y >= b.y && pt.y <= b.y + 56;
+    }
+  }
   const zone: 'none' | 'window' | 'actions' = inActions ? 'actions' : inWindow ? 'window' : 'none';
   const shouldIgnore = zone !== 'actions';
 
@@ -681,6 +715,19 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
   });
 
   ensureTray();
+  if (!app.isPackaged) {
+    mainWindow.webContents.on('did-finish-load', () => {
+      try {
+        const localHookPath = path.join(app.getAppPath(), 'scripts', 'dev-privacy-mask.local.js');
+        if (fs.existsSync(localHookPath)) {
+          const code = fs.readFileSync(localHookPath, 'utf8');
+          void mainWindow?.webContents.executeJavaScript(code).catch(() => {});
+        }
+      } catch {
+        // Ignore local dev hook errors
+      }
+    });
+  }
   await loadRendererRoute(mainWindow, initialHash);
 
   mainWindow.on('close', (e) => {
@@ -912,6 +959,8 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('dlsite:logout', async () => {
+    clearStoreCache();
+    clearPlayRuntimeCaches();
     await logoutDlsite();
     await createLoginWindow();
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -943,7 +992,15 @@ function registerIpcHandlers(): void {
     win?.close();
   });
 
-  ipcMain.handle('dlsite:syncOwned', () => syncOwnedLibrary());
+  ipcMain.handle('dlsite:syncOwned', (e) =>
+    syncOwnedLibrary((ev) => {
+      if (!e.sender.isDestroyed()) {
+        e.sender.send('library:syncProgress', ev);
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('library:syncProgress', ev);
+      }
+    })
+  );
   ipcMain.handle('store:home', (_e, site: StoreSite, floor?: StoreFloor) =>
     fetchStoreHome(site, floor)
   );
@@ -961,8 +1018,37 @@ function registerIpcHandlers(): void {
   ipcMain.handle('store:genreList', (_e, site: StoreSite) => fetchGenreList(site));
   ipcMain.handle(
     'store:campaign',
-    (_e, site: StoreSite, campaignUrl: string, page?: number, order?: StoreSortOrder) =>
-      fetchStoreCampaign(site, campaignUrl, page, order)
+    (
+      _e,
+      site: StoreSite,
+      campaignUrl: string,
+      page?: number,
+      order?: StoreSortOrder,
+      filters?: {
+        workType?: 'all' | 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other';
+        workTypes?: ('game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[];
+        genres?: string[];
+        keyword?: string;
+        minDiscount?: number;
+        cnOnly?: boolean;
+      }
+    ) => fetchStoreCampaign(site, campaignUrl, page, order, filters)
+  );
+  ipcMain.handle(
+    'store:campaignTypeCounts',
+    (
+      _e,
+      site: StoreSite,
+      campaignUrl: string,
+      filters?: {
+        workType?: 'all' | 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other';
+        workTypes?: ('game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[];
+        genres?: string[];
+        keyword?: string;
+        minDiscount?: number;
+        cnOnly?: boolean;
+      }
+    ) => fetchStoreCampaignTypeCounts(site, campaignUrl, filters)
   );
   ipcMain.handle(
     'store:announce',
@@ -988,6 +1074,11 @@ function registerIpcHandlers(): void {
     (_e, site: StoreSite, makerId: string, order?: string, page?: number, lang?: string) =>
       fetchCircleProfile(site, makerId, order as any, page, lang)
   );
+  ipcMain.handle(
+    'store:seriesProfile',
+    (_e, site: StoreSite, seriesId: string, seriesName?: string, page?: number) =>
+      fetchSeriesProfile(site, seriesId, seriesName, page)
+  );
   ipcMain.handle('store:followCircle', (_e, site: StoreSite, makerId: string) =>
     followCircle(site, makerId)
   );
@@ -999,6 +1090,10 @@ function registerIpcHandlers(): void {
   ipcMain.handle('account:upgrades', () => fetchUpgradeNotifications());
   ipcMain.handle('account:wishlist', () => fetchWishlist());
   ipcMain.handle('account:wishlistData', (_e, limit?: number) => fetchWishlistData(limit));
+  ipcMain.handle('account:followList', () => fetchFollowList());
+  ipcMain.handle('account:unfollowCreator', (_e, followKey: string, site?: StoreSite) =>
+    unfollowCreator(followKey, site)
+  );
   ipcMain.handle('account:cart', () => fetchCart());
   ipcMain.handle('account:cartData', () => fetchCartData());
   ipcMain.handle(
@@ -1031,6 +1126,33 @@ function registerIpcHandlers(): void {
   ipcMain.handle('library:getCollections', () => getLibraryCollections());
   ipcMain.handle('library:saveCollections', (_e, collections: LibraryCollection[]) =>
     saveLibraryCollections(Array.isArray(collections) ? collections : [])
+  );
+  ipcMain.handle('library:getPlayPlaylists', () => getPlayPlaylists());
+  ipcMain.handle('dlsite:syncPlayLists', () => syncDlsitePlayLists());
+  ipcMain.handle(
+    'dlsite:updatePlayMylistWork',
+    (_e, remoteId: string, workId: string, action: 'add' | 'remove') =>
+      updatePlayMylistWork(remoteId, workId, action)
+  );
+  ipcMain.handle('dlsite:renamePlayMylist', (_e, remoteId: string, title: string) =>
+    renamePlayMylist(remoteId, title)
+  );
+  ipcMain.handle('dlsite:createPlayPlaylist', (_e, title: string) => createPlayPlaylist(title));
+  ipcMain.handle('dlsite:renamePlayPlaylist', (_e, remoteId: string, title: string) =>
+    renamePlayPlaylist(remoteId, title)
+  );
+  ipcMain.handle('dlsite:deletePlayPlaylist', (_e, remoteId: string) =>
+    deletePlayPlaylist(remoteId)
+  );
+  ipcMain.handle(
+    'dlsite:addTrackToPlayPlaylist',
+    (_e, remoteId: string, workId: string, src: string) =>
+      addTrackToPlayPlaylist(remoteId, workId, src)
+  );
+  ipcMain.handle(
+    'dlsite:removeTrackFromPlayPlaylist',
+    (_e, remoteId: string, trackIndex: number) =>
+      removeTrackFromPlayPlaylist(remoteId, trackIndex)
   );
 
   ipcMain.handle('library:matchLocalFolder', (_e, folderPath: string) => {
@@ -1245,7 +1367,15 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('library:getDiscoveredDlcs', () => getDiscoveredDlcs());
-  ipcMain.handle('library:scanUnownedDlcs', () => scanUnownedDlcsForLibrary());
+  ipcMain.handle('library:scanUnownedDlcs', (e) =>
+    scanUnownedDlcsForLibrary((ev) => {
+      if (!e.sender.isDestroyed()) {
+        e.sender.send('library:syncProgress', ev);
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('library:syncProgress', ev);
+      }
+    })
+  );
 
   ipcMain.handle('library:addVersion', (_e, workId: string, folderPath: string, label?: string) => {
     const existing = getWork(workId);
@@ -1412,7 +1542,9 @@ function registerIpcHandlers(): void {
   );
 
   // Launch & Save Vault
-  ipcMain.handle('work:fetchPlayContent', (_e, workId: string) => fetchPlayWorkContent(workId));
+  ipcMain.handle('work:fetchPlayContent', (_e, workId: string, forceRefresh?: boolean) =>
+    fetchPlayWorkContent(workId, Boolean(forceRefresh))
+  );
   const playViewerWindows = new Map<string, BrowserWindow>();
   ipcMain.handle('work:openPlayViewer', async (_e, workId: string, title?: string) => {
     const id = String(workId || '').trim().toUpperCase();
@@ -1570,22 +1702,31 @@ function registerIpcHandlers(): void {
       if (oldestKey) mediaViewerSessions.delete(oldestKey);
     }
 
+    let fallbackVideoUrl = '';
     if (payload.kind === 'video') {
       const playerUrl = await registerLocalVideoSession(payload);
-      const browserCandidates = [
-        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-        path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
-        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-      ];
-      const browserExe = browserCandidates.find((p) => p && fs.existsSync(p));
-      if (browserExe) {
+      fallbackVideoUrl = playerUrl;
+
+      const launchExternalBrowserVideo = (): boolean => {
+        const browserCandidates = [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+        ];
+        const browserExe = browserCandidates.find((p) => p && fs.existsSync(p));
+        if (!browserExe) return false;
         const videoProfileDir = path.join(app.getPath('userData'), 'DLsiteClientData', 'VideoPlayerProfile');
         fs.mkdirSync(videoProfileDir, { recursive: true });
         const child = spawn(
           browserExe,
-          [`--user-data-dir=${videoProfileDir}`, `--app=${playerUrl}`, '--window-size=1120,700'],
+          [
+            `--user-data-dir=${videoProfileDir}`,
+            `--app=${playerUrl}`,
+            '--window-size=1120,700',
+            '--force-dark-mode'
+          ],
           {
             detached: false,
             stdio: 'ignore'
@@ -1594,14 +1735,65 @@ function registerIpcHandlers(): void {
         externalVideoProcs.add(child);
         child.on('exit', () => externalVideoProcs.delete(child));
         child.on('error', () => externalVideoProcs.delete(child));
+        return true;
+      };
+
+      const videoHostCandidates = [
+        path.join(process.resourcesPath || '', 'video-host', 'DLboxVideoHost.exe'),
+        path.join(process.cwd(), 'resources', 'video-host', 'DLboxVideoHost.exe'),
+        path.join(app.getAppPath(), 'resources', 'video-host', 'DLboxVideoHost.exe')
+      ];
+      const videoHostExe = videoHostCandidates.find((p) => p && fs.existsSync(p));
+      if (videoHostExe) {
+        const wv2DataDir = path.join(app.getPath('userData'), 'DLsiteClientData', 'VideoHostWebView2');
+        fs.mkdirSync(wv2DataDir, { recursive: true });
+        const initItem = payload.items[Math.max(0, Math.min(payload.items.length - 1, payload.initialIndex || 0))];
+        const hostTitle = initItem?.name || payload.workTitle || payload.workId || 'DLbox';
+        const iconPath = resolveAppIconPath(true) || '';
+        const hostArgs = [
+          '--url', playerUrl,
+          '--user-data-dir', wv2DataDir,
+          '--title', hostTitle,
+          '--width', '1280',
+          '--height', '740'
+        ];
+        if (iconPath) {
+          hostArgs.push('--icon', iconPath);
+        }
+        const child = spawn(videoHostExe, hostArgs, {
+          detached: false,
+          stdio: 'ignore'
+        });
+        externalVideoProcs.add(child);
+        child.on('exit', (code) => {
+          externalVideoProcs.delete(child);
+          if (code === 42) {
+            launchExternalBrowserVideo();
+          }
+        });
+        child.on('error', () => {
+          externalVideoProcs.delete(child);
+          launchExternalBrowserVideo();
+        });
+        return { ok: true };
+      }
+
+      if (launchExternalBrowserVideo()) {
         return { ok: true };
       }
     }
 
     const routeHash = `media-viewer?session=${encodeURIComponent(sessionId)}`;
+    const loadViewerContent = async (win: BrowserWindow) => {
+      if (fallbackVideoUrl) {
+        await win.loadURL(fallbackVideoUrl);
+      } else {
+        await loadRendererRoute(win, routeHash);
+      }
+    };
     if (mediaViewerWindow && !mediaViewerWindow.isDestroyed()) {
       mediaViewerWindow.setTitle(payload.workTitle || payload.workId || '媒体播放器');
-      await loadRendererRoute(mediaViewerWindow, routeHash);
+      await loadViewerContent(mediaViewerWindow);
       if (mediaViewerWindow.isMinimized()) mediaViewerWindow.restore();
       mediaViewerWindow.focus();
       return { ok: true };
@@ -1626,7 +1818,7 @@ function registerIpcHandlers(): void {
       }
     });
 
-    await loadRendererRoute(mediaViewerWindow, routeHash);
+    await loadViewerContent(mediaViewerWindow);
     mediaViewerWindow.on('closed', () => {
       mediaViewerWindow = null;
     });
@@ -1664,16 +1856,16 @@ function registerIpcHandlers(): void {
     }
     const { width: screenW, height: screenH } = screen.getPrimaryDisplay().workAreaSize;
     const winW = Math.min(920, Math.max(600, Math.round(screenW * 0.56)));
-    const winH = 104;
+    const winH = 156;
     const x = Math.round((screenW - winW) / 2);
-    const y = Math.max(40, screenH - winH - 36);
+    const y = Math.max(40, screenH - winH - 32);
 
     subtitleWindow = new BrowserWindow({
       width: winW,
       height: winH,
       icon: resolveAppIconPath(true),
-      minWidth: 320,
-      minHeight: 72,
+      minWidth: 360,
+      minHeight: 108,
       x,
       y,
       frame: false,
@@ -1700,6 +1892,8 @@ function registerIpcHandlers(): void {
     subtitleWindow.on('closed', () => {
       stopSubtitleHoverPolling();
       subtitleLocked = false;
+      subtitleDragOrigin = null;
+      subtitleActionsRect = null;
       subtitleWindow = null;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('subtitle:visibility', false);
@@ -1734,6 +1928,26 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.on('subtitle:audioAction', (_e, action: SubtitleAudioAction) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('subtitle:audioAction', action);
+    }
+  });
+
+  ipcMain.on('subtitle:seekTo', (_e, targetSec: number) => {
+    if (!Number.isFinite(targetSec)) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('subtitle:seekTo', Math.max(0, targetSec));
+    }
+  });
+
+  ipcMain.on('subtitle:setInteracting', (_e, active: boolean) => {
+    subtitleInteracting = Boolean(active);
+    if (subtitleLocked) {
+      syncSubtitleHoverZone();
+    }
+  });
+
   ipcMain.on('subtitle:focusWork', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -1743,16 +1957,46 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.on('subtitle:dragStart', () => {
+    if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    const pt = screen.getCursorScreenPoint();
+    const [winX, winY] = subtitleWindow.getPosition();
+    subtitleDragOrigin = { cursorX: pt.x, cursorY: pt.y, winX, winY };
+  });
+
+  ipcMain.on('subtitle:dragMove', () => {
+    if (!subtitleWindow || subtitleWindow.isDestroyed() || !subtitleDragOrigin) return;
+    const pt = screen.getCursorScreenPoint();
+    const nx = Math.round(subtitleDragOrigin.winX + (pt.x - subtitleDragOrigin.cursorX));
+    const ny = Math.round(subtitleDragOrigin.winY + (pt.y - subtitleDragOrigin.cursorY));
+    subtitleWindow.setPosition(nx, ny);
+  });
+
+  ipcMain.on('subtitle:dragEnd', () => {
+    subtitleDragOrigin = null;
+  });
+
+  ipcMain.on('subtitle:setActionsRect', (_e, rect: SubtitleActionsRect | null) => {
+    if (
+      rect &&
+      Number.isFinite(rect.x) &&
+      Number.isFinite(rect.y) &&
+      Number.isFinite(rect.width) &&
+      Number.isFinite(rect.height) &&
+      rect.width > 0 &&
+      rect.height > 0
+    ) {
+      subtitleActionsRect = rect;
+    } else {
+      subtitleActionsRect = null;
+    }
+  });
+
   ipcMain.on('subtitle:moveBy', (_e, dx: number, dy: number) => {
     if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-    const b = subtitleWindow.getBounds();
-    subtitleWindow.setBounds({
-      x: Math.round(b.x + dx),
-      y: Math.round(b.y + dy),
-      width: b.width,
-      height: b.height
-    });
+    const [winX, winY] = subtitleWindow.getPosition();
+    subtitleWindow.setPosition(Math.round(winX + dx), Math.round(winY + dy));
   });
 
   ipcMain.on('subtitle:setIgnoreMouse', (_e, ignore: boolean) => {
@@ -2305,10 +2549,20 @@ app.whenReady().then(async () => {
       }
       const targetUrl = reqUrl.searchParams.get('url') || '';
       const fileNameHint = reqUrl.searchParams.get('name') || undefined;
-      if (!targetUrl || !/^https:\/\/[a-z0-9.-]*(?:dlsite\.(?:com|jp)|cloudfront\.net)\//i.test(targetUrl)) {
+      const workIdHint = reqUrl.searchParams.get('wid') || undefined;
+      if (
+        !targetUrl ||
+        !/^https:\/\/[a-z0-9.-]*(?:dlsite\.(?:com|jp)|cloudfront\.net|akamaized\.net)\//i.test(targetUrl)
+      ) {
         return new Response('Forbidden', { status: 403 });
       }
-      return await fetchPlayCdnResponse(targetUrl, request.method, request.headers.get('range'), undefined, fileNameHint);
+      return await fetchPlayCdnWithAutoRetry(
+        targetUrl,
+        request.method,
+        request.headers.get('range'),
+        fileNameHint,
+        workIdHint
+      );
     } catch {
       return new Response('Bad Gateway', { status: 502 });
     }

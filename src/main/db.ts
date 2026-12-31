@@ -2,22 +2,71 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app, safeStorage } from 'electron';
 import initSqlJs, { Database } from 'sql.js';
-import type { AppSettings, SavedLoginCredentials, WorkRecord } from '../shared/types';
+import type { AppLocale, AppSettings, SavedLoginCredentials, WorkRecord } from '../shared/types';
 
 let db: Database | null = null;
 let dbFilePath = '';
 
+interface InstallerPrefs {
+  downloadDir?: string;
+  locale?: AppLocale;
+  mtimeMs: number;
+}
+
+function readInstallerPrefs(): InstallerPrefs | null {
+  try {
+    if (!app.isPackaged) return null;
+    const iniPath = path.join(path.dirname(app.getPath('exe')), 'installer-prefs.ini');
+    if (!fs.existsSync(iniPath)) return null;
+    const stat = fs.statSync(iniPath);
+    const rawBuf = fs.readFileSync(iniPath);
+    let text = '';
+    if (rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe) {
+      text = rawBuf.slice(2).toString('utf16le');
+    } else if (rawBuf.includes(0x00)) {
+      text = rawBuf.toString('utf16le');
+    } else {
+      text = rawBuf.toString('utf8');
+    }
+    const prefs: InstallerPrefs = { mtimeMs: Math.floor(stat.mtimeMs) };
+    const dlMatch = text.match(/^\s*DownloadDir\s*=\s*(.+?)\s*$/im);
+    if (dlMatch?.[1]) {
+      const dir = dlMatch[1].trim().replace(/^["']|["']$/g, '');
+      if (dir) prefs.downloadDir = dir;
+    }
+    const langMatch = text.match(/^\s*LanguageId\s*=\s*(\d+)\s*$/im);
+    if (langMatch?.[1]) {
+      const langMap: Record<string, AppLocale> = {
+        '2052': 'zh-cn',
+        '1028': 'zh-tw',
+        '1041': 'ja-jp',
+        '1033': 'en-us'
+      };
+      if (langMap[langMatch[1]]) {
+        prefs.locale = langMap[langMatch[1]];
+      }
+    }
+    return prefs.downloadDir || prefs.locale ? prefs : null;
+  } catch {
+    return null;
+  }
+}
+
 function getDefaultSettings(): AppSettings {
   const baseDataDir = path.join(app.getPath('userData'), 'DLsiteClientData');
+  const installerPrefs = readInstallerPrefs();
   return {
     proxyEnabled: false,
     proxyUrl: 'http://127.0.0.1:7890',
     r18Enabled: true,
-    locale: 'zh-cn',
-    gamesDir: path.join(baseDataDir, 'Games'),
+    locale: installerPrefs?.locale || 'zh-cn',
+    gamesDir: installerPrefs?.downloadDir || path.join(baseDataDir, 'Games'),
     savesDir: path.join(baseDataDir, 'Saves'),
     localeEmulatorPath: '',
-    sevenZipPath: ''
+    sevenZipPath: '',
+    videoQualityPref: 'highest',
+    videoVolume: 1,
+    videoUpscalePref: 'off'
   };
 }
 
@@ -113,6 +162,30 @@ export async function initDatabase(): Promise<void> {
   }
 
   const defaults = getDefaultSettings();
+  const installerPrefs = readInstallerPrefs();
+  if (installerPrefs) {
+    const appliedStmt = db.prepare("SELECT value FROM settings WHERE key = 'installer_prefs_mtime'");
+    let prevMtime = 0;
+    if (appliedStmt.step()) {
+      prevMtime = Number(appliedStmt.getAsObject().value || 0);
+    }
+    appliedStmt.free();
+    if (installerPrefs.mtimeMs > prevMtime) {
+      if (installerPrefs.downloadDir) {
+        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('gamesDir', ?)", [
+          JSON.stringify(installerPrefs.downloadDir)
+        ]);
+      }
+      if (installerPrefs.locale) {
+        db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('locale', ?)", [
+          JSON.stringify(installerPrefs.locale)
+        ]);
+      }
+      db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('installer_prefs_mtime', ?)", [
+        String(installerPrefs.mtimeMs)
+      ]);
+    }
+  }
   const current = getSettings();
   fs.mkdirSync(current.gamesDir, { recursive: true });
   fs.mkdirSync(current.savesDir, { recursive: true });
@@ -396,6 +469,30 @@ export function saveLibraryCollections(
   ]);
   persistDb();
   return collections;
+}
+
+export function getPlayPlaylists(): import('../shared/types').PlaySyncedPlaylist[] {
+  const row = queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', [
+    'play_synced_playlists'
+  ]);
+  if (!row?.value) return [];
+  try {
+    const parsed = JSON.parse(row.value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePlayPlaylists(
+  playlists: import('../shared/types').PlaySyncedPlaylist[]
+): import('../shared/types').PlaySyncedPlaylist[] {
+  requireDb().run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [
+    'play_synced_playlists',
+    JSON.stringify(playlists)
+  ]);
+  persistDb();
+  return playlists;
 }
 
 export function getDownloadHistory(): import('../shared/types').DownloadHistoryItem[] {

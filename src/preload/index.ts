@@ -3,6 +3,8 @@ import type {
   AppLocale,
   DlsiteClientApi,
   DownloadProgressEvent,
+  LibrarySyncProgressEvent,
+  SubtitleAudioAction,
   SubtitleOverlayState,
   SubtitlePrefs,
   WorkRecord
@@ -37,8 +39,10 @@ const api: DlsiteClientApi = {
   fetchStoreWorkDetail: (site, workId) => ipcRenderer.invoke('store:workDetail', site, workId),
   fetchSingleStoreWork: (site, workId) => ipcRenderer.invoke('store:singleWork', site, workId),
   fetchGenreList: (site) => ipcRenderer.invoke('store:genreList', site),
-  fetchStoreCampaign: (site, campaignUrl, page, order) =>
-    ipcRenderer.invoke('store:campaign', site, campaignUrl, page, order),
+  fetchStoreCampaign: (site, campaignUrl, page, order, filters) =>
+    ipcRenderer.invoke('store:campaign', site, campaignUrl, page, order, filters),
+  fetchStoreCampaignTypeCounts: (site, campaignUrl, filters) =>
+    ipcRenderer.invoke('store:campaignTypeCounts', site, campaignUrl, filters),
   fetchStoreAnnounce: (site, mode, pageUrl) =>
     ipcRenderer.invoke('store:announce', site, mode, pageUrl),
   fetchStoreReleaseCalendar: (site, date, category) =>
@@ -47,6 +51,8 @@ const api: DlsiteClientApi = {
     ipcRenderer.invoke('store:categoryRanking', site, category, limit),
   fetchCircleProfile: (site, makerId, order, page, lang) =>
     ipcRenderer.invoke('store:circleProfile', site, makerId, order, page, lang),
+  fetchSeriesProfile: (site, seriesId, seriesName, page) =>
+    ipcRenderer.invoke('store:seriesProfile', site, seriesId, seriesName, page),
   followCircle: (site, makerId) => ipcRenderer.invoke('store:followCircle', site, makerId),
   translateTexts: (texts, targetLocale) =>
     ipcRenderer.invoke('translate:texts', texts, targetLocale),
@@ -55,6 +61,8 @@ const api: DlsiteClientApi = {
   fetchUpgradeNotifications: () => ipcRenderer.invoke('account:upgrades'),
   fetchWishlist: () => ipcRenderer.invoke('account:wishlist'),
   fetchWishlistData: (limit) => ipcRenderer.invoke('account:wishlistData', limit),
+  fetchFollowList: () => ipcRenderer.invoke('account:followList'),
+  unfollowCreator: (followKey, site) => ipcRenderer.invoke('account:unfollowCreator', followKey, site),
   fetchCart: () => ipcRenderer.invoke('account:cart'),
   fetchCartData: () => ipcRenderer.invoke('account:cartData'),
   setCartItemSelected: (workId, selected, site, actionUrl) =>
@@ -84,6 +92,20 @@ const api: DlsiteClientApi = {
   applyPatchToWork: (baseWorkId, sourcePath) => ipcRenderer.invoke('work:applyPatch', baseWorkId, sourcePath),
   getCollections: () => ipcRenderer.invoke('library:getCollections'),
   saveCollections: (collections) => ipcRenderer.invoke('library:saveCollections', collections),
+  getPlayPlaylists: () => ipcRenderer.invoke('library:getPlayPlaylists'),
+  syncPlayLists: () => ipcRenderer.invoke('dlsite:syncPlayLists'),
+  updatePlayMylistWork: (remoteId, workId, action) =>
+    ipcRenderer.invoke('dlsite:updatePlayMylistWork', remoteId, workId, action),
+  renamePlayMylist: (remoteId, title) =>
+    ipcRenderer.invoke('dlsite:renamePlayMylist', remoteId, title),
+  createPlayPlaylist: (title) => ipcRenderer.invoke('dlsite:createPlayPlaylist', title),
+  renamePlayPlaylist: (remoteId, title) =>
+    ipcRenderer.invoke('dlsite:renamePlayPlaylist', remoteId, title),
+  deletePlayPlaylist: (remoteId) => ipcRenderer.invoke('dlsite:deletePlayPlaylist', remoteId),
+  addTrackToPlayPlaylist: (remoteId, workId, src) =>
+    ipcRenderer.invoke('dlsite:addTrackToPlayPlaylist', remoteId, workId, src),
+  removeTrackFromPlayPlaylist: (remoteId, trackIndex) =>
+    ipcRenderer.invoke('dlsite:removeTrackFromPlayPlaylist', remoteId, trackIndex),
   updateWorkConfig: (workId, patch) => ipcRenderer.invoke('library:updateConfig', workId, patch),
   removeWorkFromLibrary: (workId, deleteFiles, deleteSaves) =>
     ipcRenderer.invoke('library:remove', workId, deleteFiles, deleteSaves),
@@ -102,7 +124,8 @@ const api: DlsiteClientApi = {
   checkAllUpdates: () => ipcRenderer.invoke('work:checkAllUpdates'),
   uninstallWork: (workId, deleteSaves) => ipcRenderer.invoke('work:uninstall', workId, deleteSaves),
 
-  fetchPlayWorkContent: (workId) => ipcRenderer.invoke('work:fetchPlayContent', workId),
+  fetchPlayWorkContent: (workId, forceRefresh) =>
+    ipcRenderer.invoke('work:fetchPlayContent', workId, forceRefresh),
   openPlayViewer: (workId, title) => ipcRenderer.invoke('work:openPlayViewer', workId, title),
   openMediaWindow: (payload) => ipcRenderer.invoke('work:openMediaWindow', payload),
   getMediaViewerPayload: (sessionId) => ipcRenderer.invoke('mediaViewer:getPayload', sessionId),
@@ -114,8 +137,15 @@ const api: DlsiteClientApi = {
   updateSubtitleState: (state) => ipcRenderer.send('subtitle:update', state),
   getSubtitleState: () => ipcRenderer.invoke('subtitle:getState'),
   toggleAudioFromSubtitle: () => ipcRenderer.send('subtitle:togglePlay'),
+  sendSubtitleAudioAction: (action) => ipcRenderer.send('subtitle:audioAction', action),
+  seekAudioFromSubtitle: (targetSec) => ipcRenderer.send('subtitle:seekTo', targetSec),
   focusSubtitleWork: () => ipcRenderer.send('subtitle:focusWork'),
   moveSubtitleWindow: (dx, dy) => ipcRenderer.send('subtitle:moveBy', dx, dy),
+  startSubtitleDrag: () => ipcRenderer.send('subtitle:dragStart'),
+  updateSubtitleDrag: () => ipcRenderer.send('subtitle:dragMove'),
+  endSubtitleDrag: () => ipcRenderer.send('subtitle:dragEnd'),
+  reportSubtitleActionsRect: (rect) => ipcRenderer.send('subtitle:setActionsRect', rect),
+  setSubtitleInteracting: (active) => ipcRenderer.send('subtitle:setInteracting', active),
   showSubtitleContextMenu: (prefs) => ipcRenderer.send('subtitle:contextMenu', prefs),
   setSubtitleIgnoreMouse: (ignore) => ipcRenderer.send('subtitle:setIgnoreMouse', ignore),
   setSubtitleLocked: (locked) => ipcRenderer.send('subtitle:setLocked', locked),
@@ -134,6 +164,12 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, event: DownloadProgressEvent) => cb(event);
     ipcRenderer.on('download:progress', listener);
     return () => ipcRenderer.removeListener('download:progress', listener);
+  },
+
+  onLibrarySyncProgress: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, event: LibrarySyncProgressEvent) => cb(event);
+    ipcRenderer.on('library:syncProgress', listener);
+    return () => ipcRenderer.removeListener('library:syncProgress', listener);
   },
 
   onWorkUpdated: (cb) => {
@@ -161,6 +197,18 @@ const api: DlsiteClientApi = {
     const listener = () => cb();
     ipcRenderer.on('subtitle:togglePlay', listener);
     return () => ipcRenderer.removeListener('subtitle:togglePlay', listener);
+  },
+
+  onSubtitleAudioAction: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, action: SubtitleAudioAction) => cb(action);
+    ipcRenderer.on('subtitle:audioAction', listener);
+    return () => ipcRenderer.removeListener('subtitle:audioAction', listener);
+  },
+
+  onSeekAudioFromSubtitle: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, targetSec: number) => cb(targetSec);
+    ipcRenderer.on('subtitle:seekTo', listener);
+    return () => ipcRenderer.removeListener('subtitle:seekTo', listener);
   },
 
   onFocusSubtitleWork: (cb) => {

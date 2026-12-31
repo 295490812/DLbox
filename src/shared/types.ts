@@ -87,6 +87,31 @@ export interface LibraryCollection {
   name: string;
   workIds: string[];
   createdAt: string;
+  source?: 'local' | 'dlsite_play';
+  remoteId?: string;
+}
+
+export interface PlaySyncedPlaylistTrack {
+  workId: string;
+  src: string;
+  title: string;
+}
+
+export interface PlaySyncedPlaylist {
+  id: string;
+  remoteId: string;
+  title: string;
+  tracks: PlaySyncedPlaylistTrack[];
+  createdAt: string;
+}
+
+export interface SyncPlayListsResult {
+  ok: boolean;
+  mylistsCount: number;
+  playlistsCount: number;
+  collections: LibraryCollection[];
+  playlists: PlaySyncedPlaylist[];
+  message: string;
 }
 
 export interface DownloadHistoryItem {
@@ -140,6 +165,9 @@ export interface AppSettings {
   savesDir: string;
   localeEmulatorPath: string;
   sevenZipPath: string;
+  videoQualityPref?: string;
+  videoVolume?: number;
+  videoUpscalePref?: string;
 }
 
 export interface DownloadProgressEvent {
@@ -150,6 +178,14 @@ export interface DownloadProgressEvent {
   totalBytes?: number;
   message: string;
   paused?: boolean;
+}
+
+export interface LibrarySyncProgressEvent {
+  phase: 'auth' | 'list' | 'meta_play' | 'meta_store' | 'saving' | 'dlc_scan' | 'done' | 'error';
+  percent: number;
+  message: string;
+  current?: number;
+  total?: number;
 }
 
 export interface GameScreenshotItem {
@@ -349,8 +385,24 @@ export interface StoreWorkContentSection {
 export interface StoreWorkSpecRow {
   label: string;
   value: string;
-  linkType?: 'circle' | 'search';
+  linkType?: 'circle' | 'search' | 'series';
   items?: string[];
+}
+
+export interface StoreWorkTag {
+  id?: string;
+  name: string;
+}
+
+export interface StoreSeriesProfile {
+  seriesId: string;
+  seriesName: string;
+  site: StoreSite;
+  circleName?: string;
+  makerId?: string;
+  coverUrl?: string;
+  totalWorks: number;
+  works: StoreWorkItem[];
 }
 
 export interface StoreWorkReview {
@@ -392,6 +444,9 @@ export interface StoreWorkDetail {
   sampleImages: string[];
   specs: StoreWorkSpecRow[];
   creators?: { role: string; names: string[] }[];
+  tags?: StoreWorkTag[];
+  seriesId?: string;
+  seriesName?: string;
   sections: StoreWorkContentSection[];
   updates?: StoreWorkUpdateEntry[];
   reviews?: StoreWorkReview[];
@@ -429,6 +484,16 @@ export interface StoreCampaignPageData {
   campaign: StoreCampaignBanner;
   works: StoreWorkItem[];
   hasMore: boolean;
+  totalCount?: number;
+}
+
+export interface StoreCampaignFilters {
+  workType?: 'all' | 'game' | 'voice' | 'comic' | 'cg' | 'video' | 'other';
+  workTypes?: ('game' | 'voice' | 'comic' | 'cg' | 'video' | 'other')[];
+  genres?: string[];
+  keyword?: string;
+  minDiscount?: number;
+  cnOnly?: boolean;
 }
 
 export interface StoreAnnounceDateOption {
@@ -546,6 +611,32 @@ export interface WishlistData {
   coupons: OwnedCoupon[];
 }
 
+export interface FollowListFolder {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface FollowListItem {
+  followKey: string;
+  makerId?: string;
+  creatorName: string;
+  roleLabel: string;
+  siteId: StoreSite;
+  profileUrl: string;
+  coverUrl?: string;
+  folderName: string;
+  hasSale: boolean;
+  latestWorkTitle?: string;
+  latestWorkId?: string;
+}
+
+export interface FollowListData {
+  items: FollowListItem[];
+  folders: FollowListFolder[];
+  totalCount: number;
+}
+
 export interface CartItem extends StoreWorkItem {
   selectedForCheckout: boolean;
   moveLaterUrl?: string;
@@ -622,6 +713,20 @@ export interface SubtitlePrefs {
   disableSweep?: boolean;
 }
 
+export type SubtitleAudioAction =
+  | 'togglePlay'
+  | 'prev'
+  | 'next'
+  | 'seekBack15'
+  | 'seekForward15';
+
+export interface SubtitleActionsRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface SubtitleOverlayState {
   workId?: string;
   text: string;
@@ -630,6 +735,7 @@ export interface SubtitleOverlayState {
   lineStartSec?: number;
   lineEndSec?: number;
   audioTimeSec?: number;
+  trackDurationSec?: number;
   playbackRate?: number;
   updatedAtMs?: number;
 }
@@ -674,8 +780,14 @@ export interface DlsiteClientApi {
     site: StoreSite,
     campaignUrl: string,
     page?: number,
-    order?: StoreSortOrder
+    order?: StoreSortOrder,
+    filters?: StoreCampaignFilters
   ) => Promise<StoreCampaignPageData>;
+  fetchStoreCampaignTypeCounts: (
+    site: StoreSite,
+    campaignUrl: string,
+    filters?: StoreCampaignFilters
+  ) => Promise<Record<string, number>>;
   fetchStoreAnnounce: (
     site: StoreSite,
     mode?: 'day' | 'release',
@@ -698,6 +810,12 @@ export interface DlsiteClientApi {
     page?: number,
     lang?: string
   ) => Promise<StoreCircleProfile>;
+  fetchSeriesProfile: (
+    site: StoreSite,
+    seriesId: string,
+    seriesName?: string,
+    page?: number
+  ) => Promise<StoreSeriesProfile>;
   followCircle: (site: StoreSite, makerId: string) => Promise<{ ok: boolean; message: string }>;
   translateTexts: (texts: string[], targetLocale: AppLocale) => Promise<string[]>;
   fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
@@ -705,6 +823,8 @@ export interface DlsiteClientApi {
   fetchUpgradeNotifications: () => Promise<UpgradeNotification[]>;
   fetchWishlist: () => Promise<StoreWorkItem[]>;
   fetchWishlistData: (limit?: number) => Promise<WishlistData>;
+  fetchFollowList: () => Promise<FollowListData>;
+  unfollowCreator: (followKey: string, site?: StoreSite) => Promise<{ ok: boolean; message: string }>;
   fetchCart: () => Promise<StoreWorkItem[]>;
   fetchCartData: () => Promise<CartPageData>;
   setCartItemSelected: (
@@ -747,6 +867,33 @@ export interface DlsiteClientApi {
   ) => Promise<{ ok: boolean; message: string }>;
   getCollections: () => Promise<LibraryCollection[]>;
   saveCollections: (collections: LibraryCollection[]) => Promise<LibraryCollection[]>;
+  getPlayPlaylists: () => Promise<PlaySyncedPlaylist[]>;
+  syncPlayLists: () => Promise<SyncPlayListsResult>;
+  updatePlayMylistWork: (
+    remoteId: string,
+    workId: string,
+    action: 'add' | 'remove'
+  ) => Promise<{ ok: boolean; message?: string }>;
+  renamePlayMylist: (remoteId: string, title: string) => Promise<{ ok: boolean; message?: string }>;
+  createPlayPlaylist: (
+    title: string
+  ) => Promise<{ ok: boolean; playlistId?: string; playlists: PlaySyncedPlaylist[]; message?: string }>;
+  renamePlayPlaylist: (
+    remoteId: string,
+    title: string
+  ) => Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }>;
+  deletePlayPlaylist: (
+    remoteId: string
+  ) => Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }>;
+  addTrackToPlayPlaylist: (
+    remoteId: string,
+    workId: string,
+    src: string
+  ) => Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }>;
+  removeTrackFromPlayPlaylist: (
+    remoteId: string,
+    trackIndex: number
+  ) => Promise<{ ok: boolean; playlists: PlaySyncedPlaylist[]; message?: string }>;
   updateWorkConfig: (
     workId: string,
     patch: Partial<
@@ -773,7 +920,7 @@ export interface DlsiteClientApi {
   uninstallWork: (workId: string, deleteSaves: boolean) => Promise<{ ok: boolean; message: string }>;
 
   // Launch & Save Vault
-  fetchPlayWorkContent: (workId: string) => Promise<PlayWorkContentResult>;
+  fetchPlayWorkContent: (workId: string, forceRefresh?: boolean) => Promise<PlayWorkContentResult>;
   openPlayViewer: (workId: string, title?: string) => Promise<{ ok: boolean; message?: string }>;
   openMediaWindow: (payload: MediaViewerPayload) => Promise<{ ok: boolean }>;
   getMediaViewerPayload: (sessionId: string) => Promise<MediaViewerPayload | null>;
@@ -785,8 +932,15 @@ export interface DlsiteClientApi {
   updateSubtitleState: (state: SubtitleOverlayState) => void;
   getSubtitleState: () => Promise<SubtitleOverlayState>;
   toggleAudioFromSubtitle: () => void;
+  sendSubtitleAudioAction: (action: SubtitleAudioAction) => void;
+  seekAudioFromSubtitle: (targetSec: number) => void;
   focusSubtitleWork: () => void;
   moveSubtitleWindow: (dx: number, dy: number) => void;
+  startSubtitleDrag: () => void;
+  updateSubtitleDrag: () => void;
+  endSubtitleDrag: () => void;
+  reportSubtitleActionsRect: (rect: SubtitleActionsRect | null) => void;
+  setSubtitleInteracting: (active: boolean) => void;
   showSubtitleContextMenu: (prefs: SubtitlePrefs) => void;
   setSubtitleIgnoreMouse: (ignore: boolean) => void;
   setSubtitleLocked: (locked: boolean) => void;
@@ -805,10 +959,13 @@ export interface DlsiteClientApi {
 
   // Events
   onDownloadProgress: (cb: (event: DownloadProgressEvent) => void) => () => void;
+  onLibrarySyncProgress: (cb: (event: LibrarySyncProgressEvent) => void) => () => void;
   onWorkUpdated: (cb: (work: WorkRecord) => void) => () => void;
   onOpenStoreWorkById: (cb: (payload: { workId: string; site?: StoreSite }) => void) => () => void;
   onSubtitleState: (cb: (state: SubtitleOverlayState) => void) => () => void;
   onToggleAudioFromSubtitle: (cb: () => void) => () => void;
+  onSubtitleAudioAction: (cb: (action: SubtitleAudioAction) => void) => () => void;
+  onSeekAudioFromSubtitle: (cb: (targetSec: number) => void) => () => void;
   onFocusSubtitleWork: (cb: (workId: string) => void) => () => void;
   onSubtitlePrefsChange: (cb: (patch: Partial<SubtitlePrefs>) => void) => () => void;
   onSubtitleVisibilityChange: (cb: (open: boolean) => void) => () => void;

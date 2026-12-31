@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   Check,
   ExternalLink,
+  Folder,
+  Heart,
   Loader2,
   RefreshCw,
   Search,
@@ -10,17 +12,30 @@ import {
   Star,
   Tag,
   Ticket,
-  Trash2
+  Trash2,
+  UserMinus
 } from 'lucide-react';
-import type { AppLocale, CartItem, OwnedCoupon, StoreWorkItem } from '../shared/types';
+import type {
+  AppLocale,
+  CartItem,
+  FollowListFolder,
+  FollowListItem,
+  OwnedCoupon,
+  StoreWorkItem
+} from '../shared/types';
 
 interface CollectionViewProps {
   kind: 'wishlist' | 'cart';
+  isActive?: boolean;
+  subTab?: 'works' | 'follow';
+  onChangeSubTab?: (tab: 'works' | 'follow') => void;
   locale?: AppLocale;
   r18Enabled?: boolean;
   syncToken?: number;
   onOpenLibraryWork: (workId: string) => void;
   onOpenStoreWork?: (work: StoreWorkItem) => void;
+  onOpenStoreCircle?: (makerId: string, circleName: string) => void;
+  onOpenStoreSearch?: (query: string) => void;
   onNotify?: (msg: string) => void;
   onCheckoutComplete?: () => void;
   onWishlistSaleCountChange?: (count: number) => void;
@@ -92,11 +107,16 @@ function doesCouponApplyToWork(coupon: OwnedCoupon, work: StoreWorkItem): boolea
 
 export default function CollectionView({
   kind,
+  isActive = true,
+  subTab,
+  onChangeSubTab,
   locale = 'zh-cn',
   r18Enabled = true,
   syncToken = 0,
   onOpenLibraryWork,
   onOpenStoreWork,
+  onOpenStoreCircle,
+  onOpenStoreSearch,
   onNotify,
   onCheckoutComplete,
   onWishlistSaleCountChange,
@@ -111,6 +131,93 @@ export default function CollectionView({
   const [coupons, setCoupons] = useState<OwnedCoupon[]>([]);
   const [loading, setLoading] = useState(false);
   const [hasLoadedWishlist, setHasLoadedWishlist] = useState(false);
+
+  // Wishlist sub-tab: 'works' (收藏作品) | 'follow' (关注列表)
+  const [internalWishlistSubTab, setInternalWishlistSubTab] = useState<'works' | 'follow'>(
+    subTab || 'works'
+  );
+  const wishlistSubTab = subTab ?? internalWishlistSubTab;
+  const setWishlistSubTab = (next: 'works' | 'follow') => {
+    setInternalWishlistSubTab(next);
+    onChangeSubTab?.(next);
+  };
+  const [followItems, setFollowItems] = useState<FollowListItem[]>([]);
+  const [brokenFollowCovers, setBrokenFollowCovers] = useState<Set<string>>(() => new Set());
+  const [followFolders, setFollowFolders] = useState<FollowListFolder[]>([]);
+  const [followTotalCount, setFollowTotalCount] = useState(0);
+  const [followLoading, setFollowLoading] = useState(false);
+  const [followLoaded, setFollowLoaded] = useState(false);
+  const [followFolder, setFollowFolder] = useState('all');
+  const [followKeywordInput, setFollowKeywordInput] = useState('');
+  const [followAppliedKeyword, setFollowAppliedKeyword] = useState('');
+  const [followSaleOnly, setFollowSaleOnly] = useState(false);
+  const [followSort, setFollowSort] = useState<'default' | 'sale_first' | 'name_a'>('default');
+  const [unfollowingKey, setUnfollowingKey] = useState('');
+
+  const loadFollowList = async () => {
+    setFollowLoading(true);
+    try {
+      const res = await window.dlsiteApi.fetchFollowList();
+      setFollowItems(res.items || []);
+      setFollowFolders(res.folders || []);
+      setFollowTotalCount(res.totalCount || res.items?.length || 0);
+      setFollowLoaded(true);
+    } catch (err) {
+      onNotify?.(`加载关注列表失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setFollowLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (kind === 'wishlist' && wishlistSubTab === 'follow' && !followLoaded && !followLoading) {
+      void loadFollowList();
+    }
+  }, [kind, wishlistSubTab, followLoaded, followLoading]);
+
+  const handleUnfollowCreator = async (item: FollowListItem) => {
+    if (!item.followKey || unfollowingKey) return;
+    setUnfollowingKey(item.followKey);
+    try {
+      const res = await window.dlsiteApi.unfollowCreator(item.followKey, item.siteId);
+      if (res.ok) {
+        setFollowItems((prev) => prev.filter((x) => x.followKey !== item.followKey));
+        setFollowTotalCount((prev) => Math.max(0, prev - 1));
+        setFollowFolders((prev) =>
+          prev.map((f) =>
+            f.name === item.folderName ? { ...f, count: Math.max(0, f.count - 1) } : f
+          )
+        );
+        onNotify?.(`已取消关注「${item.creatorName}」`);
+      } else {
+        onNotify?.(res.message || '取消关注失败');
+      }
+    } catch (err) {
+      onNotify?.(`取消关注失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setUnfollowingKey('');
+    }
+  };
+
+  const filteredFollowItems = useMemo(() => {
+    const kw = followAppliedKeyword.trim().toLowerCase();
+    const list = followItems.filter((item) => {
+      if (followFolder !== 'all' && item.folderName !== followFolder) return false;
+      if (followSaleOnly && !item.hasSale) return false;
+      if (kw) {
+        const hay = `${item.creatorName} ${item.roleLabel} ${item.folderName} ${item.latestWorkTitle || ''}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+    if (followSort === 'sale_first') {
+      return [...list].sort((a, b) => Number(b.hasSale) - Number(a.hasSale));
+    }
+    if (followSort === 'name_a') {
+      return [...list].sort((a, b) => a.creatorName.localeCompare(b.creatorName, 'ja'));
+    }
+    return list;
+  }, [followItems, followFolder, followSaleOnly, followAppliedKeyword, followSort]);
 
   useEffect(() => {
     if (kind !== 'wishlist' || !hasLoadedWishlist || !onWishlistSaleCountChange) return;
@@ -202,6 +309,16 @@ export default function CollectionView({
     setCheckoutLoading(false);
     void load();
   };
+
+  // Exit checkout webview when switching away from the cart tab so Chromium
+  // does not detach/reload the hidden <webview> back to the official cart page.
+  useEffect(() => {
+    if (kind === 'cart' && !isActive && checkoutMode) {
+      setCheckoutMode(false);
+      setCheckoutLoading(false);
+      autoSubmittedRef.current = false;
+    }
+  }, [kind, isActive, checkoutMode]);
 
   useEffect(() => {
     if (!checkoutMode || kind !== 'cart') return;
@@ -583,7 +700,9 @@ export default function CollectionView({
 
   const externalUrl =
     kind === 'wishlist'
-      ? 'https://www.dlsite.com/maniax/mypage/wishlist'
+      ? wishlistSubTab === 'follow'
+        ? 'https://www.dlsite.com/maniax/mypage/followlist'
+        : 'https://www.dlsite.com/maniax/mypage/wishlist'
       : r18Enabled
         ? 'https://www.dlsite.com/maniax/cart'
         : 'https://www.dlsite.com/home/cart';
@@ -649,17 +768,38 @@ export default function CollectionView({
     <div className="native-feed-page">
       <div className="native-subbar">
         <div className="native-subbar-left">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 14 }}>
-            {kind === 'wishlist' ? (
-              <Star size={16} color="#e5a93c" />
-            ) : (
+          {kind === 'wishlist' ? (
+            <div className="wl-subtabs">
+              <button
+                type="button"
+                className={`wl-subtab-btn ${wishlistSubTab === 'works' ? 'active' : ''}`}
+                onClick={() => setWishlistSubTab('works')}
+              >
+                <Star size={14} color={wishlistSubTab === 'works' ? '#e5a93c' : 'currentColor'} />
+                <span>收藏作品</span>
+                <span className="wl-subtab-count">{totalCount || items.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`wl-subtab-btn ${wishlistSubTab === 'follow' ? 'active' : ''}`}
+                onClick={() => setWishlistSubTab('follow')}
+              >
+                <Heart size={14} color={wishlistSubTab === 'follow' ? '#f97316' : 'currentColor'} />
+                <span>关注列表</span>
+                {followLoaded && (
+                  <span className="wl-subtab-count">{followTotalCount || followItems.length}</span>
+                )}
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 14 }}>
               <ShoppingCart size={16} color="#66c0f4" />
-            )}
-            <span>{kind === 'wishlist' ? '收藏夹' : '购物车'}</span>
-            <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
-              ({kind === 'wishlist' ? totalCount || items.length : items.length})
-            </span>
-          </div>
+              <span>购物车</span>
+              <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+                ({items.length})
+              </span>
+            </div>
+          )}
           {kind === 'cart' && cartItems.length > 0 && (
             <span style={{ fontSize: 13, color: '#d92d20', fontWeight: 700 }}>
               已选 {cartSummary.count} 作 · 合计：{cartSummary.currentText}
@@ -670,23 +810,240 @@ export default function CollectionView({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <button
             className="btn btn-secondary btn-sm"
-            disabled={loading}
-            onClick={() => void load()}
+            disabled={kind === 'wishlist' && wishlistSubTab === 'follow' ? followLoading : loading}
+            onClick={() => {
+              if (kind === 'wishlist' && wishlistSubTab === 'follow') {
+                void loadFollowList();
+              } else {
+                void load();
+              }
+            }}
           >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} /> 刷新
+            <RefreshCw
+              size={13}
+              className={
+                (kind === 'wishlist' && wishlistSubTab === 'follow' ? followLoading : loading)
+                  ? 'spin'
+                  : ''
+              }
+            />{' '}
+            刷新
           </button>
           {kind === 'wishlist' && (
             <button
               className="btn btn-primary btn-sm"
               onClick={() => window.dlsiteApi.openExternal(externalUrl)}
             >
-              <ExternalLink size={13} /> 打开官方收藏夹
+              <ExternalLink size={13} />{' '}
+              {wishlistSubTab === 'follow' ? '打开官方关注列表' : '打开官方收藏夹'}
             </button>
           )}
         </div>
       </div>
 
       <div className="native-feed-content">
+        {kind === 'wishlist' && wishlistSubTab === 'follow' ? (
+          <div className="follow-list-wrap">
+            {/* Folder Pills */}
+            {followFolders.length > 0 && (
+              <div className="follow-folder-bar">
+                <button
+                  type="button"
+                  className={`follow-folder-pill ${followFolder === 'all' ? 'active' : ''}`}
+                  onClick={() => setFollowFolder('all')}
+                >
+                  <Folder size={13} />
+                  <span>全部 ({followTotalCount || followItems.length})</span>
+                </button>
+                {followFolders.map((folder) => (
+                  <button
+                    key={folder.id}
+                    type="button"
+                    className={`follow-folder-pill ${followFolder === folder.name ? 'active' : ''}`}
+                    onClick={() => setFollowFolder(folder.name)}
+                  >
+                    <Folder size={13} />
+                    <span>
+                      {folder.name} ({folder.count})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Filter Bar */}
+            <div className="wl-filter-box">
+              <form
+                className="wl-filter-row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setFollowAppliedKeyword(followKeywordInput);
+                }}
+              >
+                <span className="wl-filter-label">筛选：</span>
+                <div className="wl-keyword-wrap">
+                  <input
+                    type="text"
+                    className="wl-keyword-input"
+                    placeholder="搜索社团 / 作者 / 品牌名..."
+                    value={followKeywordInput}
+                    onChange={(e) => {
+                      setFollowKeywordInput(e.target.value);
+                      if (!e.target.value.trim()) setFollowAppliedKeyword('');
+                    }}
+                  />
+                  <button type="submit" className="wl-keyword-btn">
+                    <Search size={13} /> 筛选
+                  </button>
+                </div>
+              </form>
+              <div className="wl-filter-row">
+                <span className="wl-filter-label">选项：</span>
+                <label className="wl-check-item">
+                  <input
+                    type="checkbox"
+                    checked={followSaleOnly}
+                    onChange={(e) => setFollowSaleOnly(e.target.checked)}
+                  />
+                  <span>有正在打折的作品</span>
+                </label>
+                <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <select
+                    className="wl-sort-select"
+                    value={followSort}
+                    onChange={(e) =>
+                      setFollowSort(e.target.value as 'default' | 'sale_first' | 'name_a')
+                    }
+                  >
+                    <option value="default">新作发售日期最新</option>
+                    <option value="sale_first">打折优先</option>
+                    <option value="name_a">名称排序</option>
+                  </select>
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    共 {filteredFollowItems.length} 位关注
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {followLoading && followItems.length === 0 ? (
+              <div className="native-empty-state">
+                <Loader2 size={28} className="spin" />
+                <p>正在从 DLsite 同步关注列表...</p>
+              </div>
+            ) : filteredFollowItems.length === 0 ? (
+              <div className="native-empty-state">
+                <Heart size={36} strokeWidth={1.5} />
+                <p>
+                  {followItems.length === 0
+                    ? '暂无关注的社团或创作者'
+                    : '没有符合当前筛选条件的关注对象'}
+                </p>
+              </div>
+            ) : (
+              <div className="follow-list-grid">
+                {filteredFollowItems.map((item) => (
+                  <div key={item.followKey} className="follow-card">
+                    <div
+                      className="follow-card-cover"
+                      onClick={() => {
+                        if (item.makerId && onOpenStoreCircle) {
+                          onOpenStoreCircle(item.makerId, item.creatorName);
+                        } else if (onOpenStoreSearch) {
+                          onOpenStoreSearch(item.creatorName);
+                        } else if (item.profileUrl) {
+                          window.dlsiteApi.openExternal(item.profileUrl);
+                        }
+                      }}
+                    >
+                      {item.coverUrl && !brokenFollowCovers.has(item.followKey) ? (
+                        <img
+                          src={item.coverUrl}
+                          alt={item.creatorName}
+                          loading="lazy"
+                          onError={() =>
+                            setBrokenFollowCovers((prev) => {
+                              const next = new Set(prev);
+                              next.add(item.followKey);
+                              return next;
+                            })
+                          }
+                        />
+                      ) : (
+                        <div className="follow-card-cover-placeholder">
+                          <Heart size={20} />
+                        </div>
+                      )}
+                    </div>
+                    <div className="follow-card-body">
+                      <div className="follow-card-badges">
+                        <span className="follow-folder-tag">
+                          <Folder size={11} /> {item.folderName}
+                        </span>
+                        <span className="follow-role-badge">{item.roleLabel}</span>
+                        {item.hasSale && (
+                          <span className="follow-sale-badge">有正在打折的作品</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="follow-card-name"
+                        onClick={() => {
+                          if (item.makerId && onOpenStoreCircle) {
+                            onOpenStoreCircle(item.makerId, item.creatorName);
+                          } else if (onOpenStoreSearch) {
+                            onOpenStoreSearch(item.creatorName);
+                          } else if (item.profileUrl) {
+                            window.dlsiteApi.openExternal(item.profileUrl);
+                          }
+                        }}
+                      >
+                        {item.creatorName}
+                      </button>
+                      {item.latestWorkTitle && (
+                        <div className="follow-card-latest" title={item.latestWorkTitle}>
+                          最新作：{item.latestWorkTitle}
+                        </div>
+                      )}
+                    </div>
+                    <div className="follow-card-actions">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          if (item.makerId && onOpenStoreCircle) {
+                            onOpenStoreCircle(item.makerId, item.creatorName);
+                          } else if (onOpenStoreSearch) {
+                            onOpenStoreSearch(item.creatorName);
+                          } else if (item.profileUrl) {
+                            window.dlsiteApi.openExternal(item.profileUrl);
+                          }
+                        }}
+                      >
+                        查看作品
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={unfollowingKey === item.followKey}
+                        onClick={() => void handleUnfollowCreator(item)}
+                        title="取消关注"
+                      >
+                        {unfollowingKey === item.followKey ? (
+                          <Loader2 size={13} className="spin" />
+                        ) : (
+                          <UserMinus size={13} />
+                        )}
+                        <span>取消关注</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
         {/* Clean DLsite-Style Wishlist Filter Panel */}
         {kind === 'wishlist' && (
           <div className="wl-filter-box">
@@ -1188,6 +1545,8 @@ export default function CollectionView({
               </button>
             </div>
           )}
+          </>
+        )}
           </>
         )}
       </div>

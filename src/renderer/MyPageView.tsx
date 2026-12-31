@@ -34,6 +34,7 @@ interface MyPageViewProps {
   onOpenLibrary: () => void;
   onOpenLibraryWork: (workId: string) => void;
   onOpenWishlist: () => void;
+  onOpenFollowList: () => void;
   onOpenUpgrades: () => void;
   onOpenPointsPage: (url?: string) => void;
   onRefreshProfile: () => void;
@@ -59,6 +60,7 @@ export default function MyPageView({
   onOpenLibrary,
   onOpenLibraryWork,
   onOpenWishlist,
+  onOpenFollowList,
   onOpenUpgrades,
   onOpenPointsPage,
   onRefreshProfile
@@ -122,8 +124,7 @@ export default function MyPageView({
           desc: '查看已关注的社团与创作者动态',
           tone: 'rose',
           icon: <Heart size={20} />,
-          isWeb: true,
-          onClick: () => onOpenPointsPage('https://www.dlsite.com/home/mypage/followlist')
+          onClick: onOpenFollowList
         },
         {
           title: '邮件与更新通知',

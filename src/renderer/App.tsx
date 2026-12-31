@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Cloud,
   Coins,
   Download,
   ExternalLink,
@@ -17,7 +18,9 @@ import {
   Globe,
   HardDrive,
   Heart,
+  Layers,
   LayoutGrid,
+  ListMusic,
   ListPlus,
   Lock,
   LogIn,
@@ -26,6 +29,7 @@ import {
   Minimize2,
   Minus,
   Pause,
+  Pencil,
   Play,
   PlayCircle,
   Plus,
@@ -54,11 +58,15 @@ import type {
   DownloadProgressEvent,
   LibraryCategory,
   LibraryCollection,
+  LibrarySyncProgressEvent,
   LocalFolderMatchResult,
   LoginStatus,
   GameScreenshotItem,
+  PlaySyncedPlaylist,
   SaveVaultInfo,
   StoreSite,
+  StoreWorkDetail,
+  StoreWorkTag,
   StoreWorkUpdateEntry,
   StoreWorkItem,
   UnownedDlcRecord,
@@ -73,6 +81,7 @@ import { useI18n } from './i18n';
 import LoginGate from './LoginGate';
 import MyPageView from './MyPageView';
 import { PlayMediaBrowser } from './PlayMediaBrowser';
+import { PlaylistPopover } from './PlaylistPopover';
 import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
 
 type TabKey = 'store' | 'cien' | 'downloads' | 'library' | 'wishlist' | 'cart' | 'mypage' | 'points' | 'settings';
@@ -191,7 +200,7 @@ function isMediaBrowserWork(work: WorkRecord): boolean {
 }
 
 const DLC_TITLE_RE =
-  /\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)|追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)パッチ|(?:^|[\s_\-[（(【])パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁/i;
+  /\b(?:dlc|append|expansion|fandisc|patch|after\s*story)(?:\b|\d)|追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|追加(?:h|ｈ|エッチ|エロ)?シーン|追加cg|追加ボイス|追加イベント|追加ルート|アペンド|拡張パック|拡張データ|ファンディスク|サイドストーリー|ミニシナリオ|アフター(?:ストーリー|シナリオ|エピソード)?(?:$|[\s!！?？~～\-_()（）[\]【】])|パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁/i;
 
 function normalizeDlcKey(raw: string): string {
   return (raw || '')
@@ -211,7 +220,7 @@ function extractPrimaryTitle(title: string): string {
 
 function extractDlcBasePrefix(title: string): string {
   const m = (title || '').match(
-    /^([\s\S]+?)(?:[\s_\-[（(【]+(?:\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)|追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)|(?:追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁))/i
+    /^([\s\S]+?)(?:[\s_\-[（(【]+(?:\b(?:dlc|append|expansion|fandisc|patch|after\s*story)(?:\b|\d)|追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|追加(?:h|ｈ|エッチ|エロ)?シーン|追加cg|追加ボイス|追加イベント|追加ルート|アペンド|拡張パック|拡張データ|ファンディスク|サイドストーリー|ミニシナリオ|アフター(?:ストーリー|シナリオ|エピソード)?|パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)|(?:追加\s*dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|追加(?:h|ｈ|エッチ|エロ)?シーン|追加cg|追加ボイス|追加イベント|追加ルート|アペンド|拡張パック|拡張データ|ファンディスク|サイドストーリー|ミニシナリオ|アフター(?:ストーリー|シナリオ|エピソード)?|パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁))/i
   );
   return m?.[1]?.trim() || '';
 }
@@ -229,7 +238,7 @@ function extractDlcBaseKeys(title: string): string[] {
   // 2. Prefix DLC: "【DLC】Base Title ...", "[DLC] Base Title", "DLC: Base Title"
   const withoutLeadingDlc = raw
     .replace(
-      /^\s*(?:[\s_\-[（(【]*(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|append|拡張パック|拡張データ|expansion|ファンディスク|fandisc|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁|patch)(?:[.\s#＃-]?\d+)?[\s_\-\]）)】:：]*)+/i,
+      /^\s*(?:[\s_\-[（(【]*(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:dlc|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|追加(?:h|ｈ|エッチ|エロ)?シーン|追加cg|追加ボイス|追加イベント|追加ルート|アペンド|append|拡張パック|拡張データ|expansion|ファンディスク|fandisc|サイドストーリー|ミニシナリオ|アフター(?:ストーリー|シナリオ|エピソード)?|パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁|patch)(?:[.\s#＃-]?\d+)?[\s_\-\]）)】:：]*)+/i,
       ''
     )
     .trim();
@@ -241,7 +250,7 @@ function extractDlcBaseKeys(title: string): string[] {
   const strippedAll = raw
     .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
     .replace(
-      /(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:\b(?:dlc|append|expansion|fandisc|patch)(?:\b|\d)(?:[.\s#＃-]?\d+)?|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|アペンド|拡張パック|拡張データ|ファンディスク|(?:翻訳|日本語化|中国語化|英語化|ローカライズ|追加|修正|差分|更新|無修正|r18|18禁|エロ|アペンド)?パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)/gi,
+      /(?:追加\s*|中国語|日本語|英語|簡体字|繁体字|中文)?(?:\b(?:dlc|append|expansion|fandisc|patch|after\s*story)(?:\b|\d)(?:[.\s#＃-]?\d+)?|追加コンテンツ|追加シナリオ|追加エピソード|追加データ|追加パック|追加衣装|追加キャラ|追加ストーリー|追加(?:h|ｈ|エッチ|エロ)?シーン|追加cg|追加ボイス|追加イベント|追加ルート|アペンド|拡張パック|拡張データ|ファンディスク|サイドストーリー|ミニシナリオ|アフター(?:ストーリー|シナリオ|エピソード)?|パッチ|翻译补丁|翻譯補丁|汉化补丁|漢化補丁|中文补丁|中文補丁|语言补丁|語言補丁|补丁|補丁)/gi,
       ' '
     )
     .trim();
@@ -341,12 +350,17 @@ function MainApp() {
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>([]);
   const [vaultInfo, setVaultInfo] = useState<SaveVaultInfo | null>(null);
   const [gameRecentUpdates, setGameRecentUpdates] = useState<StoreWorkUpdateEntry[]>([]);
+  const [selectedWorkDetail, setSelectedWorkDetail] = useState<StoreWorkDetail | null>(null);
   const [gameScreenshots, setGameScreenshots] = useState<GameScreenshotItem[]>([]);
   const [lightboxShotIdx, setLightboxShotIdx] = useState<number | null>(null);
   const [gameManageOpen, setGameManageOpen] = useState(false);
   const gameManageRef = useRef<HTMLDivElement | null>(null);
   const gameUpdatesCacheRef = useRef<Map<string, StoreWorkUpdateEntry[]>>(new Map());
+  const workDetailCacheRef = useRef<Map<string, StoreWorkDetail>>(new Map());
   const [toast, setToast] = useState<string>('');
+  const [syncProgress, setSyncProgress] = useState<LibrarySyncProgressEvent | null>(null);
+  const syncProgressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unifiedSyncFlowRef = useRef(false);
   const [userProfile, setUserProfile] = useState<UserProfile>({
     loggedIn: false,
     displayName: '未登录',
@@ -358,6 +372,7 @@ function MainApp() {
     cart: false
   });
   const [wishlistSyncToken, setWishlistSyncToken] = useState(0);
+  const [wishlistSubTab, setWishlistSubTab] = useState<'works' | 'follow'>('works');
   const [cartSyncToken, setCartSyncToken] = useState(0);
   const [storeFlagsSyncToken, setStoreFlagsSyncToken] = useState(0);
   const [upgrades, setUpgrades] = useState<UpgradeNotification[]>([]);
@@ -368,7 +383,22 @@ function MainApp() {
   const [loadingUpgrades, setLoadingUpgrades] = useState(false);
 
   // Library Steam-style view & filters
-  const [libraryViewMode, setLibraryViewMode] = useState<'home' | 'detail'>('home');
+  const [libraryViewMode, setLibraryViewMode] = useState<'home' | 'collections' | 'detail'>('home');
+  const [overviewSelected, setOverviewSelected] = useState<
+    { kind: 'collection'; id: string } | { kind: 'playlist'; id: string } | null
+  >(null);
+  const [renamingCollectionId, setRenamingCollectionId] = useState<string | null>(null);
+  const [renamingCollectionText, setRenamingCollectionText] = useState('');
+  const [dragWork, setDragWork] = useState<{
+    workId: string;
+    title: string;
+    coverUrl: string;
+    sourceCollectionId: string | null;
+  } | null>(null);
+  const [dropZone, setDropZone] = useState<
+    { kind: 'collection'; id: string } | { kind: 'remove' } | { kind: 'overview' } | null
+  >(null);
+  const overviewHoverTimerRef = useRef<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTypes, setSelectedTypes] = useState<LibraryFilterType[]>(['game']);
   const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
@@ -383,7 +413,14 @@ function MainApp() {
   const [onlyInstalled, setOnlyInstalled] = useState(false);
   const [collections, setCollections] = useState<LibraryCollection[]>([]);
   const [collapsedCollections, setCollapsedCollections] = useState<Record<string, boolean>>({});
-  const [activeHomeCollectionId, setActiveHomeCollectionId] = useState<string>('');
+  const [playPlaylists, setPlayPlaylists] = useState<PlaySyncedPlaylist[]>([]);
+  const [playlistPopoverOpen, setPlaylistPopoverOpen] = useState(false);
+  const [playlistExternalPick, setPlaylistExternalPick] = useState<{
+    playlistId: string;
+    work: WorkRecord;
+  } | null>(null);
+  const [ctxPlaylistSubOpen, setCtxPlaylistSubOpen] = useState(false);
+  const [syncingPlayLists, setSyncingPlayLists] = useState(false);
   const [newCollectionModal, setNewCollectionModal] = useState<{ open: boolean; attachWorkId?: string }>({
     open: false
   });
@@ -401,6 +438,41 @@ function MainApp() {
     trial_cien: false,
     local: false
   });
+  type HomeShelfKey = 'collections' | 'play_playlists' | 'dlsite' | 'trial_cien' | 'local';
+  const [collapsedHomeShelves, setCollapsedHomeShelves] = useState<Record<HomeShelfKey, boolean>>(() => {
+    const fallback: Record<HomeShelfKey, boolean> = {
+      collections: false,
+      play_playlists: false,
+      dlsite: false,
+      trial_cien: false,
+      local: false
+    };
+    try {
+      const raw = window.localStorage.getItem('dlbox_lib_shelf_collapsed_v1');
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw) as Partial<Record<HomeShelfKey, unknown>>;
+      return {
+        collections: Boolean(parsed.collections),
+        play_playlists: Boolean(parsed.play_playlists),
+        dlsite: Boolean(parsed.dlsite),
+        trial_cien: Boolean(parsed.trial_cien),
+        local: Boolean(parsed.local)
+      };
+    } catch {
+      return fallback;
+    }
+  });
+  const toggleHomeShelf = useCallback((key: HomeShelfKey) => {
+    setCollapsedHomeShelves((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        window.localStorage.setItem('dlbox_lib_shelf_collapsed_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [addIdInput, setAddIdInput] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -557,24 +629,56 @@ function MainApp() {
   };
 
   const refreshLibrary = async () => {
-    const [list, discDlcs] = await Promise.all([
+    const [list, discDlcs, savedCols, savedPls] = await Promise.all([
       window.dlsiteApi.listWorks(),
-      window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>))
+      window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>)),
+      window.dlsiteApi.getCollections().catch(() => [] as LibraryCollection[]),
+      window.dlsiteApi.getPlayPlaylists().catch(() => [] as PlaySyncedPlaylist[])
     ]);
     setWorks(list);
     setDiscoveredDlcsByParent(discDlcs);
+    setCollections(savedCols);
+    setPlayPlaylists(savedPls);
     if (!selectedWorkId && list.length > 0) {
       setSelectedWorkId(list[0].workId);
     }
   };
 
+  const handleSyncPlayLists = async () => {
+    if (syncingPlayLists) return;
+    setSyncingPlayLists(true);
+    try {
+      const res = await window.dlsiteApi.syncPlayLists();
+      if (res.ok) {
+        setCollections(res.collections);
+        setPlayPlaylists(res.playlists);
+        showToast(res.message);
+      } else {
+        showToast(res.message || '同步 DLsite Play 列表失败');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '同步 DLsite Play 列表失败');
+    } finally {
+      setSyncingPlayLists(false);
+    }
+  };
+
+  const worksById = useMemo(() => {
+    const map = new Map<string, WorkRecord>();
+    for (const w of works) {
+      map.set(w.workId.toUpperCase(), w);
+    }
+    return map;
+  }, [works]);
+
   useEffect(() => {
     (async () => {
-      const [s, list, login, savedCols, dlHist, discDlcs, ver] = await Promise.all([
+      const [s, list, login, savedCols, savedPls, dlHist, discDlcs, ver] = await Promise.all([
         window.dlsiteApi.getSettings(),
         window.dlsiteApi.listWorks(),
         window.dlsiteApi.getLoginStatus(),
         window.dlsiteApi.getCollections().catch(() => [] as LibraryCollection[]),
+        window.dlsiteApi.getPlayPlaylists().catch(() => [] as PlaySyncedPlaylist[]),
         window.dlsiteApi.getDownloadHistory().catch(() => [] as DownloadHistoryItem[]),
         window.dlsiteApi.getDiscoveredDlcs().catch(() => ({} as Record<string, UnownedDlcRecord[]>)),
         window.dlsiteApi.getAppVersion().catch(() => '')
@@ -582,6 +686,7 @@ function MainApp() {
       setSettings(s);
       if (ver) setAppVersion(ver);
       setCollections(savedCols);
+      setPlayPlaylists(savedPls);
       setDownloadHistory(dlHist);
       setDiscoveredDlcsByParent(discDlcs);
       setCachedR18(s.r18Enabled);
@@ -649,6 +754,43 @@ function MainApp() {
       }
     });
 
+    const offSyncProgress = window.dlsiteApi.onLibrarySyncProgress((ev) => {
+      if (syncProgressTimerRef.current) {
+        clearTimeout(syncProgressTimerRef.current);
+        syncProgressTimerRef.current = null;
+      }
+      if (unifiedSyncFlowRef.current) {
+        if (ev.phase === 'done') {
+          // Library sync finished; keep progress bar open for the upcoming DLC scan phase
+          setSyncProgress({
+            phase: 'dlc_scan',
+            percent: 72,
+            message: '已购作品同步完成，正在检测未拥有 DLC...'
+          });
+          return;
+        }
+        if (ev.phase === 'error') {
+          setSyncProgress(ev);
+          return;
+        }
+        if (ev.phase === 'dlc_scan') {
+          const scaled = Math.min(98, Math.round(72 + (ev.percent / 100) * 26));
+          setSyncProgress({ ...ev, percent: scaled });
+          return;
+        }
+        const scaled = Math.min(70, Math.round((ev.percent / 100) * 70));
+        setSyncProgress({ ...ev, percent: scaled });
+        return;
+      }
+      setSyncProgress(ev);
+      if (ev.phase === 'done' || ev.phase === 'error') {
+        syncProgressTimerRef.current = setTimeout(() => {
+          setSyncProgress(null);
+          syncProgressTimerRef.current = null;
+        }, 2200);
+      }
+    });
+
     const offWork = window.dlsiteApi.onWorkUpdated((updated) => {
       setWorks((prev) => {
         const exists = prev.some((w) => w.workId === updated.workId);
@@ -686,8 +828,13 @@ function MainApp() {
 
     return () => {
       offProgress();
+      offSyncProgress();
       offWork();
       offOpenStoreWork();
+      if (syncProgressTimerRef.current) {
+        clearTimeout(syncProgressTimerRef.current);
+        syncProgressTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -800,6 +947,21 @@ function MainApp() {
           }
           if (best) parent = best.work;
         }
+      } else if ((w.dlsiteTypeCode || '').toUpperCase() === 'ETC' && w.circleName) {
+        // DLsite ETC items from the same circle whose title strictly extends an owned base game
+        const wNorm = normalizeDlcKey(w.title || '');
+        let bestEtc: { work: WorkRecord; len: number } | null = null;
+        for (const cand of baseCandidates) {
+          if (cand.work.workId === w.workId) continue;
+          if ((cand.work.dlsiteTypeCode || '').toUpperCase() === 'ETC') continue;
+          if (cand.work.circleName !== w.circleName) continue;
+          if (cand.norm.length >= 4 && wNorm.length > cand.norm.length && wNorm.startsWith(cand.norm)) {
+            if (!bestEtc || cand.norm.length > bestEtc.len) {
+              bestEtc = { work: cand.work, len: cand.norm.length };
+            }
+          }
+        }
+        if (bestEtc) parent = bestEtc.work;
       }
 
       if (parent) {
@@ -1060,21 +1222,181 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     }
   };
 
+  const clearOverviewHoverTimer = useCallback(() => {
+    if (overviewHoverTimerRef.current !== null) {
+      window.clearTimeout(overviewHoverTimerRef.current);
+      overviewHoverTimerRef.current = null;
+    }
+  }, []);
+
+  const clearDragState = useCallback(() => {
+    clearOverviewHoverTimer();
+    setDragWork(null);
+    setDropZone(null);
+  }, [clearOverviewHoverTimer]);
+
+  useEffect(() => {
+    if (!dragWork) return;
+    const onGlobalDragEnd = () => clearDragState();
+    window.addEventListener('dragend', onGlobalDragEnd);
+    return () => window.removeEventListener('dragend', onGlobalDragEnd);
+  }, [dragWork, clearDragState]);
+
+  const addWorkToCollection = async (collectionId: string, workId: string, silent = false) => {
+    const upper = workId.toUpperCase();
+    const targetCol = collections.find((c) => c.id === collectionId);
+    if (!targetCol) return false;
+    if (targetCol.workIds.some((id) => id.toUpperCase() === upper)) {
+      if (!silent) showToast(`该作品已在「${targetCol.name}」中`);
+      return true;
+    }
+    const prevCols = collections;
+    const next = collections.map((c) =>
+      c.id !== collectionId ? c : { ...c, workIds: [...c.workIds, upper] }
+    );
+    await persistCollections(next);
+    if (targetCol.source === 'dlsite_play' && targetCol.remoteId) {
+      const res = await window.dlsiteApi.updatePlayMylistWork(targetCol.remoteId, upper, 'add');
+      if (!res.ok) {
+        await persistCollections(prevCols);
+        showToast(res.message || '同步添加到 DLsite Play 失败');
+        return false;
+      }
+    }
+    if (!silent) showToast(`已加入「${targetCol.name}」`);
+    return true;
+  };
+
+  const removeWorkFromCollection = async (collectionId: string, workId: string, silent = false) => {
+    const upper = workId.toUpperCase();
+    const targetCol = collections.find((c) => c.id === collectionId);
+    if (!targetCol) return false;
+    if (!targetCol.workIds.some((id) => id.toUpperCase() === upper)) return true;
+    const prevCols = collections;
+    const next = collections.map((c) =>
+      c.id !== collectionId
+        ? c
+        : { ...c, workIds: c.workIds.filter((id) => id.toUpperCase() !== upper) }
+    );
+    await persistCollections(next);
+    if (targetCol.source === 'dlsite_play' && targetCol.remoteId) {
+      const res = await window.dlsiteApi.updatePlayMylistWork(targetCol.remoteId, upper, 'remove');
+      if (!res.ok) {
+        await persistCollections(prevCols);
+        showToast(res.message || '从 DLsite Play 移出失败');
+        return false;
+      }
+    }
+    if (!silent) showToast(`已从「${targetCol.name}」移除`);
+    return true;
+  };
+
+  const moveWorkBetweenCollections = async (
+    sourceColId: string,
+    targetColId: string,
+    workId: string
+  ) => {
+    if (sourceColId === targetColId) return;
+    const upper = workId.toUpperCase();
+    const srcCol = collections.find((c) => c.id === sourceColId);
+    const dstCol = collections.find((c) => c.id === targetColId);
+    if (!srcCol || !dstCol) return;
+
+    const prevCols = collections;
+    const next = collections.map((c) => {
+      if (c.id === sourceColId) {
+        return { ...c, workIds: c.workIds.filter((id) => id.toUpperCase() !== upper) };
+      }
+      if (c.id === targetColId) {
+        const has = c.workIds.some((id) => id.toUpperCase() === upper);
+        return has ? c : { ...c, workIds: [...c.workIds, upper] };
+      }
+      return c;
+    });
+    await persistCollections(next);
+
+    if (dstCol.source === 'dlsite_play' && dstCol.remoteId) {
+      const alreadyInDst = dstCol.workIds.some((id) => id.toUpperCase() === upper);
+      if (!alreadyInDst) {
+        const r = await window.dlsiteApi.updatePlayMylistWork(dstCol.remoteId, upper, 'add');
+        if (!r.ok) {
+          await persistCollections(prevCols);
+          showToast(r.message || '同步到目标 Play 列表失败');
+          return;
+        }
+      }
+    }
+    if (srcCol.source === 'dlsite_play' && srcCol.remoteId) {
+      const r = await window.dlsiteApi.updatePlayMylistWork(srcCol.remoteId, upper, 'remove');
+      if (!r.ok) {
+        await persistCollections(prevCols);
+        showToast(r.message || '从原 Play 列表移除失败');
+        return;
+      }
+    }
+    showToast(`已从「${srcCol.name}」移动至「${dstCol.name}」`);
+  };
+
+  const handleDropWorkIntoCollection = (targetColId: string) => {
+    if (!dragWork) return;
+    const { workId, sourceCollectionId } = dragWork;
+    clearDragState();
+    if (sourceCollectionId && sourceCollectionId !== targetColId) {
+      void moveWorkBetweenCollections(sourceCollectionId, targetColId, workId);
+    } else if (!sourceCollectionId) {
+      void addWorkToCollection(targetColId, workId);
+    }
+  };
+
+  const handleCommitRenameCollection = async (colId: string) => {
+    const col = collections.find((c) => c.id === colId);
+    const trimmed = renamingCollectionText.trim();
+    setRenamingCollectionId(null);
+    if (!col || !trimmed || trimmed === col.name) return;
+    const prevCols = collections;
+    const next = collections.map((c) => (c.id === colId ? { ...c, name: trimmed } : c));
+    await persistCollections(next);
+    if (col.source === 'dlsite_play' && col.remoteId) {
+      const r = await window.dlsiteApi.renamePlayMylist(col.remoteId, trimmed);
+      if (!r.ok) {
+        await persistCollections(prevCols);
+        showToast(r.message || '重命名 Play 列表失败');
+        return;
+      }
+    }
+    showToast(`已重命名为「${trimmed}」`);
+  };
+
+  const startWorkDrag = (
+    e: React.DragEvent,
+    work: WorkRecord,
+    sourceCollectionId: string | null
+  ) => {
+    e.stopPropagation();
+    e.dataTransfer.effectAllowed = 'copyMove';
+    try {
+      e.dataTransfer.setData('text/plain', work.workId);
+    } catch {
+      // ignore
+    }
+    setDragWork({
+      workId: work.workId,
+      title: work.title,
+      coverUrl: work.coverUrl || '',
+      sourceCollectionId
+    });
+  };
+
   const toggleWorkInCollection = (collectionId: string, workId: string) => {
     const upper = workId.toUpperCase();
     const targetCol = collections.find((c) => c.id === collectionId);
     if (!targetCol) return;
-    const exists = targetCol.workIds.includes(upper);
-    const next = collections.map((c) =>
-      c.id !== collectionId
-        ? c
-        : {
-            ...c,
-            workIds: exists ? c.workIds.filter((id) => id !== upper) : [...c.workIds, upper]
-          }
-    );
-    void persistCollections(next);
-    showToast(exists ? `已从「${targetCol.name}」移出` : `已加入收藏夹「${targetCol.name}」`);
+    const exists = targetCol.workIds.some((id) => id.toUpperCase() === upper);
+    if (exists) {
+      void removeWorkFromCollection(collectionId, upper);
+    } else {
+      void addWorkToCollection(collectionId, upper);
+    }
   };
 
   const handleCreateCollection = () => {
@@ -1092,7 +1414,8 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     };
     const next = [...collections, created];
     void persistCollections(next);
-    setActiveHomeCollectionId(created.id);
+    setLibraryViewMode('collections');
+    setOverviewSelected({ kind: 'collection', id: created.id });
     setNewCollectionName('');
     setNewCollectionModal({ open: false });
     showToast(attach ? `已创建收藏夹「${name}」并加入该作品` : `已创建分类收藏夹「${name}」`);
@@ -1102,17 +1425,83 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     const col = collections.find((c) => c.id === collectionId);
     const next = collections.filter((c) => c.id !== collectionId);
     void persistCollections(next);
-    if (activeHomeCollectionId === collectionId) setActiveHomeCollectionId('');
+    if (overviewSelected?.kind === 'collection' && overviewSelected.id === collectionId) {
+      setOverviewSelected(null);
+    }
     if (col) showToast(`已删除分类收藏夹「${col.name}」`);
+  };
+
+  const handleAddWorkToPlaylistFromCtx = async (pl: PlaySyncedPlaylist, work: WorkRecord) => {
+    setCtxMenu(null);
+    setCtxPlaylistSubOpen(false);
+    try {
+      const res = await window.dlsiteApi.fetchPlayWorkContent(work.workId);
+      if (res.ok) {
+        const audios: string[] = [];
+        const walk = (nodes: typeof res.tree) => {
+          for (const n of nodes) {
+            if (n.type === 'file' && n.mediaKind === 'audio') {
+              audios.push(n.path);
+            } else if (n.type === 'folder' && n.children) {
+              walk(n.children);
+            }
+          }
+        };
+        walk(res.tree);
+        if (audios.length === 1) {
+          const added = await window.dlsiteApi.addTrackToPlayPlaylist(
+            pl.remoteId,
+            work.workId,
+            audios[0]
+          );
+          if (added.ok) {
+            setPlayPlaylists(added.playlists);
+            showToast(`已添加到「${pl.title}」`);
+          } else {
+            showToast(added.message || '添加失败');
+          }
+          return;
+        }
+      }
+    } catch {
+      // Fallback to picker modal
+    }
+    setPlaylistExternalPick({ playlistId: pl.id, work });
+  };
+
+  const handleCreatePlaylistAndAddWork = async (work: WorkRecord) => {
+    setCtxMenu(null);
+    setCtxPlaylistSubOpen(false);
+    const usedNames = new Set(playPlaylists.map((p) => p.title.trim()));
+    let autoTitle = `播放列表 ${playPlaylists.length + 1}`;
+    for (let n = 1; n <= 9999; n++) {
+      const cand = `播放列表 ${n}`;
+      if (!usedNames.has(cand)) {
+        autoTitle = cand;
+        break;
+      }
+    }
+    const res = await window.dlsiteApi.createPlayPlaylist(autoTitle);
+    if (!res.ok) {
+      showToast(res.message || '创建播放列表失败');
+      return;
+    }
+    setPlayPlaylists(res.playlists);
+    const created = res.playlists.find((p) => p.id === res.playlistId) || res.playlists[res.playlists.length - 1];
+    if (created) {
+      await handleAddWorkToPlaylistFromCtx(created, work);
+    }
   };
 
   const openWorkContextMenu = (e: React.MouseEvent, work: WorkRecord) => {
     e.preventDefault();
     e.stopPropagation();
     const menuW = 236;
-    const menuH = 260 + Math.min(collections.length, 6) * 30;
+    const colListH = Math.min(collections.length * 32, 160);
+    const menuH = Math.min(window.innerHeight - 24, 340 + colListH);
     const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 12));
-    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 12));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 12));
+    setCtxPlaylistSubOpen(false);
     setCtxMenu({ x, y, work });
   };
 
@@ -1189,17 +1578,37 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     if (scanningUnownedDlcs) return;
     setScanningUnownedDlcs(true);
     if (!silentStart) {
+      if (syncProgressTimerRef.current) {
+        clearTimeout(syncProgressTimerRef.current);
+        syncProgressTimerRef.current = null;
+      }
+      setSyncProgress({ phase: 'dlc_scan', percent: 5, message: '正在按社团检索未拥有的 DLC...' });
       showToast('正在按社团检索未拥有的 DLC...');
     }
     try {
       const dlcRes = await window.dlsiteApi.scanUnownedDlcs();
       await refreshLibrary();
       setDiscoveredDlcsByParent(dlcRes.itemsByParent || {});
-      showToast(dlcRes.message);
+      if (!silentStart) {
+        setSyncProgress({ phase: 'done', percent: 100, message: dlcRes.message });
+        syncProgressTimerRef.current = setTimeout(() => {
+          setSyncProgress(null);
+          syncProgressTimerRef.current = null;
+        }, 2200);
+        showToast(dlcRes.message);
+      }
+      return dlcRes;
     } catch (err) {
       if (!silentStart) {
-        showToast(err instanceof Error ? err.message : '检索未拥有 DLC 失败');
+        const msg = err instanceof Error ? err.message : '检索未拥有 DLC 失败';
+        setSyncProgress({ phase: 'error', percent: 100, message: msg });
+        syncProgressTimerRef.current = setTimeout(() => {
+          setSyncProgress(null);
+          syncProgressTimerRef.current = null;
+        }, 2500);
+        showToast(msg);
       }
+      return null;
     } finally {
       setScanningUnownedDlcs(false);
     }
@@ -1233,11 +1642,31 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
   const handleSyncOwned = async () => {
     setBusy(true);
+    unifiedSyncFlowRef.current = false;
+    if (syncProgressTimerRef.current) {
+      clearTimeout(syncProgressTimerRef.current);
+      syncProgressTimerRef.current = null;
+    }
+    setSyncProgress({ phase: 'auth', percent: 2, message: '正在准备同步作品库...' });
     try {
       const res = await window.dlsiteApi.syncOwnedLibrary();
       await refreshLibrary();
-      showToast(`${res.message}，正在后台检测未拥有 DLC...`);
-      void handleScanUnownedDlcs(true);
+      setSyncProgress({ phase: 'done', percent: 100, message: res.message });
+      showToast(res.message);
+      syncProgressTimerRef.current = setTimeout(() => {
+        setSyncProgress(null);
+        syncProgressTimerRef.current = null;
+      }, 2400);
+    } catch (err) {
+      setSyncProgress({
+        phase: 'error',
+        percent: 100,
+        message: err instanceof Error ? err.message : '同步失败'
+      });
+      syncProgressTimerRef.current = setTimeout(() => {
+        setSyncProgress(null);
+        syncProgressTimerRef.current = null;
+      }, 2500);
     } finally {
       setBusy(false);
     }
@@ -1263,7 +1692,8 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
   useEffect(() => {
     setGameManageOpen(false);
     setLightboxShotIdx(null);
-    if (!selectedWork || isMediaBrowserWork(selectedWork)) {
+    if (!selectedWork) {
+      setSelectedWorkDetail(null);
       setGameRecentUpdates([]);
       setGameScreenshots([]);
       return;
@@ -1271,23 +1701,34 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     let cancelled = false;
     const wid = selectedWork.workId;
 
-    // 1) Load local / vault game screenshots
-    window.dlsiteApi
-      .listGameScreenshots(wid)
-      .then((res) => {
-        if (!cancelled && res.ok) setGameScreenshots(res.items || []);
-      })
-      .catch(() => {
-        if (!cancelled) setGameScreenshots([]);
-      });
+    // 1) Load local / vault game screenshots (games only)
+    if (!isMediaBrowserWork(selectedWork)) {
+      window.dlsiteApi
+        .listGameScreenshots(wid)
+        .then((res) => {
+          if (!cancelled && res.ok) setGameScreenshots(res.items || []);
+        })
+        .catch(() => {
+          if (!cancelled) setGameScreenshots([]);
+        });
+    } else {
+      setGameScreenshots([]);
+    }
 
-    // 2) Load up to 3 recent updates from store detail (cached per workId)
+    // 2) Load & cache full store detail (creators, tags, series, updates) for all DLsite works
     if (/^[RVB]J\d{6,9}$/i.test(wid)) {
-      const cached = gameUpdatesCacheRef.current.get(wid);
-      if (cached) {
-        setGameRecentUpdates(cached);
+      const cachedDetail = workDetailCacheRef.current.get(wid);
+      if (cachedDetail) {
+        setSelectedWorkDetail(cachedDetail);
+        setGameRecentUpdates(
+          !isMediaBrowserWork(selectedWork) && Array.isArray(cachedDetail.updates)
+            ? cachedDetail.updates.slice(0, 3)
+            : []
+        );
       } else {
-        setGameRecentUpdates([]);
+        setSelectedWorkDetail(null);
+        const cachedUpd = gameUpdatesCacheRef.current.get(wid);
+        setGameRecentUpdates(!isMediaBrowserWork(selectedWork) && cachedUpd ? cachedUpd : []);
         const targetSite: StoreSite = selectedWork.productUrl?.includes('/home/')
           ? 'home'
           : effectiveR18
@@ -1296,15 +1737,24 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
         window.dlsiteApi
           .fetchStoreWorkDetail(targetSite, wid)
           .then((detail) => {
-            const recent = Array.isArray(detail?.updates) ? detail.updates.slice(0, 3) : [];
+            if (!detail) return;
+            workDetailCacheRef.current.set(wid, detail);
+            const recent = Array.isArray(detail.updates) ? detail.updates.slice(0, 3) : [];
             gameUpdatesCacheRef.current.set(wid, recent);
-            if (!cancelled) setGameRecentUpdates(recent);
+            if (!cancelled) {
+              setSelectedWorkDetail(detail);
+              setGameRecentUpdates(!isMediaBrowserWork(selectedWork) ? recent : []);
+            }
           })
           .catch(() => {
-            if (!cancelled) setGameRecentUpdates([]);
+            if (!cancelled) {
+              setSelectedWorkDetail(null);
+              setGameRecentUpdates([]);
+            }
           });
       }
     } else {
+      setSelectedWorkDetail(null);
       setGameRecentUpdates([]);
     }
 
@@ -1902,18 +2352,6 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               主页
             </button>
             <button
-              className={`steam-tab ${activeTab === 'downloads' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveTab('downloads');
-                void window.dlsiteApi.getDownloadHistory().then(setDownloadHistory).catch(() => {});
-              }}
-            >
-              下载
-              {activeDownloads.length > 0 && (
-                <span className="steam-tab-count active-dl">{activeDownloads.length}</span>
-              )}
-            </button>
-            <button
               className={`steam-tab ${activeTab === 'library' ? 'active' : ''}`}
               onClick={() => setActiveTab('library')}
             >
@@ -2099,7 +2537,14 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             onRefreshUpgrades={() => void refreshUpgrades()}
             onOpenLibrary={() => setActiveTab('library')}
             onOpenLibraryWork={(id) => setActiveTab('library', id)}
-            onOpenWishlist={() => setActiveTab('wishlist')}
+            onOpenWishlist={() => {
+              setWishlistSubTab('works');
+              setActiveTab('wishlist');
+            }}
+            onOpenFollowList={() => {
+              setWishlistSubTab('follow');
+              setActiveTab('wishlist');
+            }}
             onOpenUpgrades={() => {
               setMyPageSubView('upgrade');
               void refreshUpgrades();
@@ -2335,6 +2780,41 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           <section className="library-wrap">
             <aside className="library-sidebar">
               <div className="sidebar-controls steam-lib-controls">
+                {dragWork && dragWork.sourceCollectionId && (() => {
+                  const srcCol = collections.find((c) => c.id === dragWork.sourceCollectionId);
+                  return (
+                    <div
+                      className={`lib-drag-remove-zone ${dropZone?.kind === 'remove' ? 'is-over' : ''}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dropZone?.kind !== 'remove') setDropZone({ kind: 'remove' });
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                          setDropZone((prev) => (prev?.kind === 'remove' ? null : prev));
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const srcId = dragWork.sourceCollectionId;
+                        const wid = dragWork.workId;
+                        clearDragState();
+                        if (srcId) {
+                          void removeWorkFromCollection(srcId, wid);
+                        }
+                      }}
+                    >
+                      <div className="lib-drag-remove-title">
+                        拖放至此处，从「{srcCol?.name || '收藏夹'}」中移除
+                      </div>
+                      <div className="lib-drag-remove-item">
+                        {dragWork.coverUrl && <img src={dragWork.coverUrl} alt="" />}
+                        <span>{dragWork.title}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
                 {/* Row 1: Steam-style 主页 + Grid Button */}
                 <div className="lib-home-row">
                   <button
@@ -2346,11 +2826,11 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   </button>
                   <button
                     type="button"
-                    className={`lib-grid-btn ${libraryViewMode === 'home' ? 'active' : ''}`}
-                    title="三区总览"
+                    className={`lib-grid-btn ${libraryViewMode === 'collections' ? 'active' : ''}`}
+                    title="收藏夹与我的列表"
                     onClick={() => {
-                      setLibraryViewMode('home');
-                      setExpandedHomeSections({ dlsite: true, trial_cien: true, local: true });
+                      setLibraryViewMode('collections');
+                      setOverviewSelected(null);
                     }}
                   >
                     <LayoutGrid size={16} />
@@ -2443,19 +2923,11 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   >
                     <RefreshCw size={14} className={busy ? 'spin' : ''} />
                   </button>
-                  <button
-                    type="button"
-                    className="lib-mini-action"
-                    title="导入本地作品"
-                    onClick={() => openImportModal('local')}
-                  >
-                    <Plus size={15} />
-                  </button>
                 </div>
               </div>
 
               <div className="work-list">
-                {filteredWorks.length === 0 ? (
+                {filteredWorks.length === 0 && !(groupByCollections && collections.length > 0) ? (
                   <div className="empty-state" style={{ padding: 20 }}>
                     <div style={{ fontSize: 13 }}>没有符合条件的作品</div>
                     <div style={{ fontSize: 12 }}>
@@ -2466,28 +2938,88 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   <>
                     {groupByCollections && collections.length > 0 && (
                       <>
-                        {collections.map((col) => {
-                          const idSet = new Set(col.workIds);
-                          const list = filteredWorks.filter((w) => idSet.has(w.workId.toUpperCase()));
+                        {(() => {
+                          const filteredById = new Map(
+                            filteredWorks.map((w) => [w.workId.toUpperCase(), w] as const)
+                          );
+                          return collections.map((col) => {
+                            const list = col.workIds
+                              .map((id) => filteredById.get(id.toUpperCase()))
+                              .filter((w): w is WorkRecord => Boolean(w));
                           const collapsed = Boolean(collapsedCollections[col.id]);
+                          const isCloud = col.source === 'dlsite_play';
+                          const isActiveCol =
+                            libraryViewMode === 'collections' &&
+                            overviewSelected?.kind === 'collection' &&
+                            overviewSelected.id === col.id;
+                          const canDropHere = Boolean(
+                            dragWork && dragWork.sourceCollectionId !== col.id
+                          );
+                          const isDropOver =
+                            canDropHere &&
+                            dropZone?.kind === 'collection' &&
+                            dropZone.id === col.id;
                           return (
-                            <div key={col.id} className="lib-group">
-                              <button
-                                type="button"
-                                className="lib-group-header lib-group-collection"
-                                onClick={() =>
-                                  setCollapsedCollections((prev) => ({ ...prev, [col.id]: !prev[col.id] }))
+                            <div
+                              key={col.id}
+                              className={`lib-group is-collection-group ${canDropHere ? 'is-drop-ready' : ''} ${isDropOver ? 'is-drop-over' : ''}`}
+                              onDragOver={(e) => {
+                                if (!canDropHere) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = dragWork?.sourceCollectionId ? 'move' : 'copy';
+                                if (dropZone?.kind !== 'collection' || dropZone.id !== col.id) {
+                                  setDropZone({ kind: 'collection', id: col.id });
                                 }
+                              }}
+                              onDragLeave={(e) => {
+                                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                                  setDropZone((prev) =>
+                                    prev?.kind === 'collection' && prev.id === col.id ? null : prev
+                                  );
+                                }
+                              }}
+                              onDrop={(e) => {
+                                if (!canDropHere) return;
+                                e.preventDefault();
+                                handleDropWorkIntoCollection(col.id);
+                              }}
+                            >
+                              <div
+                                className={`lib-group-header lib-group-collection ${isCloud ? 'is-cloud' : ''} ${isActiveCol ? 'is-active-col' : ''}`}
+                                onClick={() => {
+                                  setLibraryViewMode('collections');
+                                  setOverviewSelected({ kind: 'collection', id: col.id });
+                                }}
                               >
-                                {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                                <Star size={12} color="#d48806" fill="#d48806" />
+                                <button
+                                  type="button"
+                                  className="lib-group-collapse-btn"
+                                  title={collapsed ? '展开列表' : '收起列表'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCollapsedCollections((prev) => ({
+                                      ...prev,
+                                      [col.id]: !prev[col.id]
+                                    }));
+                                  }}
+                                >
+                                  {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                </button>
+                                {isCloud ? (
+                                  <Cloud size={12} color="#0284c7" />
+                                ) : (
+                                  <Star size={12} color="#d48806" fill="#d48806" />
+                                )}
                                 <span className="lib-group-name">{col.name}</span>
                                 <span className="lib-group-count">({list.length})</span>
-                              </button>
+                              </div>
                               {!collapsed &&
                                 list.map((w) => (
                                   <div
                                     key={`${col.id}-${w.workId}`}
+                                    draggable
+                                    onDragStart={(e) => startWorkDrag(e, w, col.id)}
+                                    onDragEnd={clearDragState}
                                     className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
                                     onClick={() => {
                                       setSelectedWorkId(w.workId);
@@ -2496,7 +3028,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                     onContextMenu={(e) => openWorkContextMenu(e, w)}
                                   >
                                     {w.coverUrl ? (
-                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
+                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} draggable={false} />
                                     ) : (
                                       <div className="work-item-thumb" />
                                     )}
@@ -2515,7 +3047,8 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                 ))}
                             </div>
                           );
-                        })}
+                        });
+                        })()}
                       </>
                     )}
 
@@ -2546,6 +3079,9 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                 list.map((w) => (
                                   <div
                                     key={w.workId}
+                                    draggable
+                                    onDragStart={(e) => startWorkDrag(e, w, null)}
+                                    onDragEnd={clearDragState}
                                     className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
                                     onClick={() => {
                                       setSelectedWorkId(w.workId);
@@ -2554,7 +3090,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                     onContextMenu={(e) => openWorkContextMenu(e, w)}
                                   >
                                     {w.coverUrl ? (
-                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
+                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} draggable={false} />
                                     ) : (
                                       <div className="work-item-thumb" />
                                     )}
@@ -2577,6 +3113,9 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       : filteredWorks.map((w) => (
                           <div
                             key={w.workId}
+                            draggable
+                            onDragStart={(e) => startWorkDrag(e, w, null)}
+                            onDragEnd={clearDragState}
                             className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
                             onClick={() => {
                               setSelectedWorkId(w.workId);
@@ -2585,7 +3124,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                             onContextMenu={(e) => openWorkContextMenu(e, w)}
                           >
                             {w.coverUrl ? (
-                              <img className="work-item-thumb" src={w.coverUrl} alt={w.title} />
+                              <img className="work-item-thumb" src={w.coverUrl} alt={w.title} draggable={false} />
                             ) : (
                               <div className="work-item-thumb" />
                             )}
@@ -2608,117 +3147,94 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             </aside>
 
             <div className="detail-pane">
+              {dragWork && !(libraryViewMode === 'collections' && overviewSelected === null) && (
+                <div
+                  className={`lib-drag-overview-zone ${dropZone?.kind === 'overview' ? 'is-over' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropZone?.kind !== 'overview') {
+                      setDropZone({ kind: 'overview' });
+                    }
+                    if (overviewHoverTimerRef.current === null) {
+                      overviewHoverTimerRef.current = window.setTimeout(() => {
+                        overviewHoverTimerRef.current = null;
+                        setLibraryViewMode('collections');
+                        setOverviewSelected(null);
+                        setDropZone(null);
+                      }, 420);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      clearOverviewHoverTimer();
+                      setDropZone((prev) => (prev?.kind === 'overview' ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    clearOverviewHoverTimer();
+                    setLibraryViewMode('collections');
+                    setOverviewSelected(null);
+                    setDropZone(null);
+                  }}
+                >
+                  拖放至此处悬停，查看所有收藏
+                </div>
+              )}
+              {syncProgress && (
+                <div
+                  className={`lib-sync-progress-banner ${
+                    syncProgress.phase === 'done'
+                      ? 'is-done'
+                      : syncProgress.phase === 'error'
+                        ? 'is-error'
+                        : ''
+                  }`}
+                >
+                  <div className="lib-sync-progress-head">
+                    <div className="lib-sync-progress-label">
+                      <RefreshCw
+                        size={13}
+                        className={
+                          syncProgress.phase !== 'done' && syncProgress.phase !== 'error'
+                            ? 'spin'
+                            : ''
+                        }
+                      />
+                      <span>{syncProgress.message}</span>
+                    </div>
+                    <span className="lib-sync-progress-pct">{syncProgress.percent}%</span>
+                  </div>
+                  <div className="lib-sync-progress-track">
+                    <div
+                      className="lib-sync-progress-fill"
+                      style={{ width: `${syncProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
               {libraryViewMode === 'home' ? (
                 <div className="lib-home-view">
-                  {/* Custom Collections Strip */}
-                  <div className="lib-shelf-section lib-collections-section">
-                    <div className="lib-shelf-header">
-                      <div className="lib-shelf-title-wrap">
-                        <Star size={16} color="#d48806" fill="#d48806" />
-                        <h2 className="lib-shelf-title">自定义分类收藏夹</h2>
-                        <span className="lib-shelf-badge">{collections.length}</span>
-                      </div>
-                      <div className="lib-shelf-actions">
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => {
-                            setNewCollectionName('');
-                            setNewCollectionModal({ open: true });
-                          }}
-                        >
-                          <Plus size={13} /> 新建分类收藏夹
-                        </button>
-                      </div>
-                    </div>
-
-                    {collections.length === 0 ? (
-                      <div className="lib-shelf-empty">
-                        <span>创建自定义分类收藏夹后，在任意作品上点击右键即可快速归类管理。</span>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="lib-col-pills">
-                          {collections.map((col) => {
-                            const active = activeHomeCollectionId === col.id;
-                            return (
-                              <div
-                                key={col.id}
-                                className={`lib-col-pill ${active ? 'active' : ''}`}
-                                onClick={() => setActiveHomeCollectionId(active ? '' : col.id)}
-                              >
-                                <span className="lib-col-pill-name">{col.name}</span>
-                                <span className="lib-col-pill-count">{col.workIds.length}</span>
-                                <button
-                                  type="button"
-                                  className="lib-col-pill-del"
-                                  title={`删除收藏夹「${col.name}」`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDeleteCollection(col.id);
-                                  }}
-                                >
-                                  <X size={11} />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-
-                        {activeHomeCollectionId && (() => {
-                          const activeCol = collections.find((c) => c.id === activeHomeCollectionId);
-                          if (!activeCol) return null;
-                          const idSet = new Set(activeCol.workIds);
-                          const colWorks = filteredWorks.filter((w) => idSet.has(w.workId.toUpperCase()));
-                          return colWorks.length === 0 ? (
-                            <div className="lib-shelf-empty">
-                              <span>收藏夹「{activeCol.name}」中暂时没有符合当前筛选的作品，右键任意作品即可添加进来。</span>
-                            </div>
-                          ) : (
-                            <div className="lib-shelf-grid">
-                              {colWorks.map((w) => (
-                                <div
-                                  key={`col-card-${w.workId}`}
-                                  className="lib-shelf-card"
-                                  onClick={() => {
-                                    setSelectedWorkId(w.workId);
-                                    setLibraryViewMode('detail');
-                                  }}
-                                  onContextMenu={(e) => openWorkContextMenu(e, w)}
-                                >
-                                  <div className="lib-shelf-cover-wrap">
-                                    {w.coverUrl ? (
-                                      <img className="lib-shelf-cover" src={w.coverUrl} alt={w.title} loading="lazy" />
-                                    ) : (
-                                      <div className="lib-shelf-cover lib-shelf-cover-empty">{w.workId}</div>
-                                    )}
-                                    {w.status === 'installed' && (
-                                      <span className="lib-shelf-pill installed">已安装</span>
-                                    )}
-                                  </div>
-                                  <div className="lib-shelf-card-title" title={w.title}>
-                                    {w.title}
-                                  </div>
-                                  <div className="lib-shelf-card-meta">
-                                    <span>{WORK_TYPE_LABELS[w.workType]}</span>
-                                    <span>· {w.workId}</span>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
-                      </>
-                    )}
-                  </div>
-
                   {/* Section 1: DLsite 库存 */}
-                  <div className="lib-shelf-section">
+                  <div className={`lib-shelf-section ${collapsedHomeShelves.dlsite ? 'collapsed' : ''}`}>
                     <div className="lib-shelf-header">
-                      <div className="lib-shelf-title-wrap">
+                      <button
+                        type="button"
+                        className="lib-shelf-title-toggle"
+                        aria-expanded={!collapsedHomeShelves.dlsite}
+                        title={collapsedHomeShelves.dlsite ? '展开分区' : '收起分区'}
+                        onClick={() => toggleHomeShelf('dlsite')}
+                      >
                         <h2 className="lib-shelf-title">DLsite 库存</h2>
                         <span className="lib-shelf-badge">{groupedFilteredWorks.dlsite.length}</span>
-                      </div>
+                        <span
+                          className={`lib-shelf-chevron ${collapsedHomeShelves.dlsite ? 'collapsed' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <ChevronDown size={16} />
+                        </span>
+                      </button>
                       <div className="lib-shelf-actions">
                         <div className="lib-inline-add">
                           <input
@@ -2751,10 +3267,17 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                         >
                           <Download size={13} /> 查全部更新
                         </button>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          disabled={scanningUnownedDlcs || busy}
+                          onClick={() => void handleScanUnownedDlcs(false)}
+                        >
+                          <Search size={13} className={scanningUnownedDlcs ? 'spin' : ''} /> 检测 DLC
+                        </button>
                       </div>
                     </div>
 
-                    {groupedFilteredWorks.dlsite.length === 0 ? (
+                    {!collapsedHomeShelves.dlsite && (groupedFilteredWorks.dlsite.length === 0 ? (
                       <div className="lib-shelf-empty">
                         当前筛选下没有 DLsite 库存作品，可点击右上角「同步已购」或调整左侧筛选条件。
                       </div>
@@ -2813,16 +3336,28 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           </div>
                         )}
                       </>
-                    )}
+                    ))}
                   </div>
 
                   {/* Section 2: 体验版 & Ci-en 支援者版 */}
-                  <div className="lib-shelf-section">
+                  <div className={`lib-shelf-section ${collapsedHomeShelves.trial_cien ? 'collapsed' : ''}`}>
                     <div className="lib-shelf-header">
-                      <div className="lib-shelf-title-wrap">
+                      <button
+                        type="button"
+                        className="lib-shelf-title-toggle"
+                        aria-expanded={!collapsedHomeShelves.trial_cien}
+                        title={collapsedHomeShelves.trial_cien ? '展开分区' : '收起分区'}
+                        onClick={() => toggleHomeShelf('trial_cien')}
+                      >
                         <h2 className="lib-shelf-title">体验版 / Ci-en 支援者版</h2>
                         <span className="lib-shelf-badge">{groupedFilteredWorks.trial_cien.length}</span>
-                      </div>
+                        <span
+                          className={`lib-shelf-chevron ${collapsedHomeShelves.trial_cien ? 'collapsed' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <ChevronDown size={16} />
+                        </span>
+                      </button>
                       <div className="lib-shelf-actions">
                         <button
                           type="button"
@@ -2834,7 +3369,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       </div>
                     </div>
 
-                    {groupedFilteredWorks.trial_cien.length === 0 ? (
+                    {!collapsedHomeShelves.trial_cien && (groupedFilteredWorks.trial_cien.length === 0 ? (
                       <div className="lib-shelf-empty">
                         <span>这里用来管理下载的免费体验版以及从 Ci-en 下载的支援者版内容。</span>
                         <button
@@ -2883,16 +3418,28 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           </div>
                         ))}
                       </div>
-                    )}
+                    ))}
                   </div>
 
                   {/* Section 3: 本地导入的非库中内容 */}
-                  <div className="lib-shelf-section">
+                  <div className={`lib-shelf-section ${collapsedHomeShelves.local ? 'collapsed' : ''}`}>
                     <div className="lib-shelf-header">
-                      <div className="lib-shelf-title-wrap">
+                      <button
+                        type="button"
+                        className="lib-shelf-title-toggle"
+                        aria-expanded={!collapsedHomeShelves.local}
+                        title={collapsedHomeShelves.local ? '展开分区' : '收起分区'}
+                        onClick={() => toggleHomeShelf('local')}
+                      >
                         <h2 className="lib-shelf-title">本地导入作品</h2>
                         <span className="lib-shelf-badge">{groupedFilteredWorks.local.length}</span>
-                      </div>
+                        <span
+                          className={`lib-shelf-chevron ${collapsedHomeShelves.local ? 'collapsed' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <ChevronDown size={16} />
+                        </span>
+                      </button>
                       <div className="lib-shelf-actions">
                         <button
                           type="button"
@@ -2904,7 +3451,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       </div>
                     </div>
 
-                    {groupedFilteredWorks.local.length === 0 ? (
+                    {!collapsedHomeShelves.local && (groupedFilteredWorks.local.length === 0 ? (
                       <div className="lib-shelf-empty">
                         <span>这里用来收纳本地导入、不在 DLsite 库存中的游戏、音声或其他作品。</span>
                         <button
@@ -2945,8 +3492,420 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           </div>
                         ))}
                       </div>
-                    )}
+                    ))}
                   </div>
+                </div>
+              ) : libraryViewMode === 'collections' ? (
+                <div className="lib-home-view lib-overview-view">
+                  {overviewSelected === null ? (
+                    <>
+                      <div className="lib-ov-topbar">
+                        <div className="lib-ov-topbar-left">
+                          <LayoutGrid size={18} color="#0284c7" />
+                          <h2 className="lib-ov-heading">列表总览</h2>
+                        </div>
+                        <div className="lib-shelf-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={syncingPlayLists || busy}
+                            onClick={handleSyncPlayLists}
+                          >
+                            <RefreshCw size={13} className={syncingPlayLists ? 'spin' : ''} /> 同步 Play 列表
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => {
+                              setNewCollectionName('');
+                              setNewCollectionModal({ open: true });
+                            }}
+                          >
+                            <Plus size={13} /> 新建分类收藏夹
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Overview Block 1: Mylists & Custom Collections */}
+                      <div className="lib-shelf-section">
+                        <div className="lib-shelf-header">
+                          <div className="lib-shelf-title-wrap">
+                            <Star size={16} color="#d48806" fill="#d48806" />
+                            <h3 className="lib-shelf-title">我的列表与收藏夹</h3>
+                            <span className="lib-shelf-badge">{collections.length}</span>
+                          </div>
+                        </div>
+                        {collections.length === 0 ? (
+                          <div className="lib-shelf-empty">
+                            <span>暂无列表，可点击右上角「同步 Play 列表」或「新建分类收藏夹」。</span>
+                          </div>
+                        ) : (
+                          <div className="lib-ov-grid">
+                            {collections.map((col) => {
+                              const isCloud = col.source === 'dlsite_play';
+                              const covers: string[] = [];
+                              for (const wid of col.workIds) {
+                                const w = worksById.get(wid.toUpperCase());
+                                if (w?.coverUrl && !covers.includes(w.coverUrl)) {
+                                  covers.push(w.coverUrl);
+                                  if (covers.length >= 4) break;
+                                }
+                              }
+                              const canDropCard = Boolean(
+                                dragWork && dragWork.sourceCollectionId !== col.id
+                              );
+                              const isCardDropOver =
+                                canDropCard &&
+                                dropZone?.kind === 'collection' &&
+                                dropZone.id === col.id;
+                              return (
+                                <div
+                                  key={`ov-col-${col.id}`}
+                                  className={`lib-ov-card ${isCloud ? 'is-cloud' : ''} ${canDropCard ? 'is-drop-ready' : ''} ${isCardDropOver ? 'is-drop-over' : ''}`}
+                                  onClick={() => setOverviewSelected({ kind: 'collection', id: col.id })}
+                                  onDragOver={(e) => {
+                                    if (!canDropCard) return;
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = dragWork?.sourceCollectionId ? 'move' : 'copy';
+                                    if (dropZone?.kind !== 'collection' || dropZone.id !== col.id) {
+                                      setDropZone({ kind: 'collection', id: col.id });
+                                    }
+                                  }}
+                                  onDragLeave={(e) => {
+                                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                                      setDropZone((prev) =>
+                                        prev?.kind === 'collection' && prev.id === col.id ? null : prev
+                                      );
+                                    }
+                                  }}
+                                  onDrop={(e) => {
+                                    if (!canDropCard) return;
+                                    e.preventDefault();
+                                    handleDropWorkIntoCollection(col.id);
+                                  }}
+                                >
+                                  <div
+                                    className={`lib-ov-collage count-${covers.length}`}
+                                  >
+                                    {covers.length === 0 ? (
+                                      <div className="lib-ov-collage-empty">
+                                        {isCloud ? (
+                                          <Cloud size={28} />
+                                        ) : (
+                                          <Star size={28} />
+                                        )}
+                                      </div>
+                                    ) : (
+                                      covers.map((src, i) => (
+                                        <img
+                                          key={`${col.id}-cv-${i}`}
+                                          src={src}
+                                          alt=""
+                                          loading="lazy"
+                                          className={`lib-ov-collage-img item-${i}`}
+                                        />
+                                      ))
+                                    )}
+                                    {isCloud && (
+                                      <span className="lib-ov-badge-cloud" title="同步自 DLsite Play">
+                                        <Cloud size={12} />
+                                      </span>
+                                    )}
+                                    {!isCloud && (
+                                      <button
+                                        type="button"
+                                        className="lib-ov-del-btn"
+                                        title={`删除收藏夹「${col.name}」`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleDeleteCollection(col.id);
+                                        }}
+                                      >
+                                        <X size={13} />
+                                      </button>
+                                    )}
+                                  </div>
+                                  <div className="lib-ov-card-body">
+                                    <div className="lib-ov-card-title" title={col.name}>
+                                      {col.name}
+                                    </div>
+                                    <div className="lib-ov-card-meta">
+                                      {col.workIds.length} 部作品
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : overviewSelected.kind === 'collection' ? (
+                    (() => {
+                      const col = collections.find((c) => c.id === overviewSelected.id);
+                      if (!col) {
+                        return (
+                          <div className="lib-shelf-empty">
+                            <span>列表不存在</span>
+                          </div>
+                        );
+                      }
+                      const isCloud = col.source === 'dlsite_play';
+                      const colWorks = col.workIds
+                        .map((wid) => worksById.get(wid.toUpperCase()))
+                        .filter((w): w is WorkRecord => Boolean(w));
+                      const canDropPane = Boolean(
+                        dragWork && dragWork.sourceCollectionId !== col.id
+                      );
+                      const isPaneDropOver =
+                        canDropPane &&
+                        dropZone?.kind === 'collection' &&
+                        dropZone.id === col.id;
+                      const isRenaming = renamingCollectionId === col.id;
+                      return (
+                        <div
+                          className={`lib-shelf-section lib-col-stage ${canDropPane ? 'is-drop-ready' : ''} ${isPaneDropOver ? 'is-drop-over' : ''}`}
+                          onDragOver={(e) => {
+                            if (!canDropPane) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = dragWork?.sourceCollectionId ? 'move' : 'copy';
+                            if (dropZone?.kind !== 'collection' || dropZone.id !== col.id) {
+                              setDropZone({ kind: 'collection', id: col.id });
+                            }
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                              setDropZone((prev) =>
+                                prev?.kind === 'collection' && prev.id === col.id ? null : prev
+                              );
+                            }
+                          }}
+                          onDrop={(e) => {
+                            if (!canDropPane) return;
+                            e.preventDefault();
+                            handleDropWorkIntoCollection(col.id);
+                          }}
+                        >
+                          <div className="lib-ov-detail-head">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => setOverviewSelected(null)}
+                            >
+                              <ChevronLeft size={14} /> 返回列表总览
+                            </button>
+                            <div className="lib-ov-detail-title-wrap">
+                              {isCloud ? (
+                                <Cloud size={16} color="#0284c7" />
+                              ) : (
+                                <Star size={16} color="#d48806" fill="#d48806" />
+                              )}
+                              {isRenaming ? (
+                                <input
+                                  className="lib-ov-rename-input"
+                                  value={renamingCollectionText}
+                                  autoFocus
+                                  onChange={(e) => setRenamingCollectionText(e.target.value)}
+                                  onBlur={() => void handleCommitRenameCollection(col.id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      void handleCommitRenameCollection(col.id);
+                                    } else if (e.key === 'Escape') {
+                                      setRenamingCollectionId(null);
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <>
+                                  <h2 className="lib-ov-heading">{col.name}</h2>
+                                  <button
+                                    type="button"
+                                    className="lib-ov-rename-btn"
+                                    title="重命名"
+                                    onClick={() => {
+                                      setRenamingCollectionId(col.id);
+                                      setRenamingCollectionText(col.name);
+                                    }}
+                                  >
+                                    <Pencil size={13} />
+                                  </button>
+                                </>
+                              )}
+                              <span className="lib-shelf-badge">{colWorks.length}</span>
+                            </div>
+                            {!isCloud && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => handleDeleteCollection(col.id)}
+                              >
+                                <Trash2 size={13} /> 删除收藏夹
+                              </button>
+                            )}
+                          </div>
+                          {colWorks.length === 0 ? (
+                            <div className="lib-shelf-empty lib-col-empty-drop">
+                              <span>从左侧拖动作品放进此处，即可添加到「{col.name}」。</span>
+                            </div>
+                          ) : (
+                            <div className="lib-shelf-grid">
+                              {colWorks.map((w) => (
+                                <div
+                                  key={`ov-work-${w.workId}`}
+                                  draggable
+                                  onDragStart={(e) => startWorkDrag(e, w, col.id)}
+                                  onDragEnd={clearDragState}
+                                  className="lib-shelf-card"
+                                  onClick={() => {
+                                    setSelectedWorkId(w.workId);
+                                    setLibraryViewMode('detail');
+                                  }}
+                                  onContextMenu={(e) => openWorkContextMenu(e, w)}
+                                >
+                                  <div className="lib-shelf-cover-wrap">
+                                    {w.coverUrl ? (
+                                      <img
+                                        className="lib-shelf-cover"
+                                        src={w.coverUrl}
+                                        alt={w.title}
+                                        loading="lazy"
+                                        draggable={false}
+                                      />
+                                    ) : (
+                                      <div className="lib-shelf-cover lib-shelf-cover-empty">
+                                        {w.workId}
+                                      </div>
+                                    )}
+                                    {w.status === 'installed' && (
+                                      <span className="lib-shelf-pill installed">已安装</span>
+                                    )}
+                                  </div>
+                                  <div className="lib-shelf-card-title" title={w.title}>
+                                    {w.title}
+                                  </div>
+                                  <div className="lib-shelf-card-meta">
+                                    <span>{WORK_TYPE_LABELS[w.workType]}</span>
+                                    <span>· {w.workId}</span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    (() => {
+                      const pl = playPlaylists.find((p) => p.id === overviewSelected.id);
+                      if (!pl) {
+                        return (
+                          <div className="lib-shelf-empty">
+                            <span>播放列表不存在</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="lib-shelf-section">
+                          <div className="lib-ov-detail-head">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => setOverviewSelected(null)}
+                            >
+                              <ChevronLeft size={14} /> 返回列表总览
+                            </button>
+                            <div className="lib-ov-detail-title-wrap">
+                              <ListMusic size={16} color="#0284c7" />
+                              <h2 className="lib-ov-heading">{pl.title}</h2>
+                              <span className="lib-shelf-badge">{pl.tracks.length} 首</span>
+                            </div>
+                            {pl.tracks.length > 0 && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={globalAudio.syncedPlaylistLoading}
+                                onClick={() =>
+                                  void globalAudio.playSyncedPlaylistTrack(pl, 0, worksById)
+                                }
+                              >
+                                <Play size={13} /> 全部播放
+                              </button>
+                            )}
+                          </div>
+                          {pl.tracks.length === 0 ? (
+                            <div className="lib-shelf-empty">
+                              <span>该播放列表暂无曲目。</span>
+                            </div>
+                          ) : (
+                            <div className="lib-playlist-panel lib-ov-playlist-full">
+                              <div className="lib-playlist-tracks">
+                                {pl.tracks.map((tr, idx) => {
+                                  const trackWork = worksById.get(tr.workId.toUpperCase());
+                                  const isCur =
+                                    globalAudio.activeSyncedPlaylist?.playlistId === pl.id &&
+                                    globalAudio.activeSyncedPlaylist.currentIndex === idx;
+                                  return (
+                                    <div
+                                      key={`ov-pltr-${pl.id}-${idx}-${tr.workId}-${tr.src}`}
+                                      className={`lib-playlist-track ${isCur ? 'active' : ''}`}
+                                      onClick={() =>
+                                        void globalAudio.playSyncedPlaylistTrack(pl, idx, worksById)
+                                      }
+                                    >
+                                      <span className="lib-playlist-track-num">
+                                        {isCur && globalAudio.isPlaying ? (
+                                          <Volume2 size={13} />
+                                        ) : (
+                                          String(idx + 1).padStart(2, '0')
+                                        )}
+                                      </span>
+                                      {trackWork?.coverUrl ? (
+                                        <img
+                                          className="lib-playlist-track-cover"
+                                          src={trackWork.coverUrl}
+                                          alt=""
+                                          loading="lazy"
+                                        />
+                                      ) : (
+                                        <div className="lib-playlist-track-cover is-empty">
+                                          <ListMusic size={13} />
+                                        </div>
+                                      )}
+                                      <div className="lib-playlist-track-meta">
+                                        <div className="lib-playlist-track-name" title={tr.title}>
+                                          {tr.title}
+                                        </div>
+                                        <div
+                                          className="lib-playlist-track-work"
+                                          title={trackWork?.title || tr.workId}
+                                        >
+                                          {trackWork?.title || tr.workId}
+                                        </div>
+                                      </div>
+                                      {trackWork && (
+                                        <button
+                                          type="button"
+                                          className="lib-playlist-track-jump"
+                                          title="打开所属作品"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setSelectedWorkId(trackWork.workId);
+                                            setLibraryViewMode('detail');
+                                          }}
+                                        >
+                                          <ExternalLink size={12} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
+                  )}
                 </div>
               ) : !selectedWork ? (
                 <div className="empty-state">
@@ -3016,14 +3975,101 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                           ) : (
                             <span>{selectedWork.circleName || '未知社团'}</span>
                           )}
+                          {selectedWorkDetail?.seriesId && (
+                            <button
+                              type="button"
+                              className="hero-series-btn"
+                              title="查看系列全部作品与未购买补票"
+                              onClick={() =>
+                                pushNav({
+                                  tab: 'store',
+                                  storeRoute: {
+                                    kind: 'series',
+                                    seriesId: selectedWorkDetail.seriesId!,
+                                    seriesName:
+                                      selectedWorkDetail.seriesName || selectedWorkDetail.seriesId!,
+                                    circleName:
+                                      selectedWorkDetail.circleName || selectedWork.circleName,
+                                    makerId: selectedWorkDetail.makerId,
+                                    coverUrl: selectedWork.coverUrl || selectedWorkDetail.coverUrl
+                                  }
+                                })
+                              }
+                            >
+                              <Layers size={13} />
+                              <span>
+                                系列 · {selectedWorkDetail.seriesName || selectedWorkDetail.seriesId}
+                              </span>
+                            </button>
+                          )}
                         </div>
-                        <div className="tag-list">
-                          {selectedWork.tags.slice(0, 10).map((tag) => (
-                            <span className="tag" key={tag}>
-                              {tag}
-                            </span>
-                          ))}
-                        </div>
+
+                        {selectedWorkDetail?.creators && selectedWorkDetail.creators.length > 0 && (
+                          <div className="hero-creators">
+                            {selectedWorkDetail.creators.map((grp) => (
+                              <div key={grp.role} className="hero-creator-row">
+                                <span className="hero-creator-role">{grp.role}：</span>
+                                <span className="hero-creator-names">
+                                  {grp.names.map((name, idx) => (
+                                    <React.Fragment key={`${grp.role}-${name}`}>
+                                      {idx > 0 && <span className="hero-creator-sep">、</span>}
+                                      <button
+                                        type="button"
+                                        className="hero-creator-link"
+                                        title={`搜索「${name}」的作品`}
+                                        onClick={() =>
+                                          pushNav({
+                                            tab: 'store',
+                                            storeRoute: { kind: 'search', query: name }
+                                          })
+                                        }
+                                      >
+                                        {name}
+                                      </button>
+                                    </React.Fragment>
+                                  ))}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {(() => {
+                          const resolvedTags: StoreWorkTag[] =
+                            selectedWorkDetail?.tags && selectedWorkDetail.tags.length > 0
+                              ? selectedWorkDetail.tags
+                              : selectedWork.tags.map((t) => ({ name: t }));
+                          if (resolvedTags.length === 0) return null;
+                          return (
+                            <div className="tag-list">
+                              {resolvedTags.slice(0, 14).map((tag) => (
+                                <button
+                                  type="button"
+                                  className="tag tag-clickable"
+                                  key={`${tag.id || ''}-${tag.name}`}
+                                  title={`在商店查看「${tag.name}」分类作品`}
+                                  onClick={() =>
+                                    pushNav({
+                                      tab: 'store',
+                                      storeRoute: tag.id
+                                        ? {
+                                            kind: 'search',
+                                            query: '',
+                                            filters: { genres: [tag.id] }
+                                          }
+                                        : {
+                                            kind: 'search',
+                                            query: tag.name
+                                          }
+                                    })
+                                  }
+                                >
+                                  {tag.name}
+                                </button>
+                              ))}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -3447,6 +4493,8 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                     <div className="detail-body detail-body-media">
                       <PlayMediaBrowser
                         work={selectedWork}
+                        playPlaylists={playPlaylists}
+                        worksById={worksById}
                         onSelectWork={(wid) => {
                           setSelectedWorkId(wid);
                           setLibraryViewMode('detail');
@@ -3806,6 +4854,8 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           >
             <CollectionView
               kind="wishlist"
+              subTab={wishlistSubTab}
+              onChangeSubTab={setWishlistSubTab}
               locale={settings?.locale}
               syncToken={wishlistSyncToken}
               onOpenLibraryWork={(id) => {
@@ -3813,6 +4863,12 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               }}
               onOpenStoreWork={(work) => {
                 navigateStore({ kind: 'work', work });
+              }}
+              onOpenStoreCircle={(makerId, circleName) => {
+                navigateStore({ kind: 'circle', makerId, circleName });
+              }}
+              onOpenStoreSearch={(query) => {
+                navigateStore({ kind: 'search', query });
               }}
               onNotify={showToast}
               onWishlistSaleCountChange={setWishlistSaleCount}
@@ -3833,6 +4889,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           >
             <CollectionView
               kind="cart"
+              isActive={activeTab === 'cart'}
               locale={settings?.locale}
               r18Enabled={effectiveR18}
               syncToken={cartSyncToken}
@@ -4113,6 +5170,84 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           </section>
         )}
       </main>
+
+      {/* Steam-style Footer Bar (Library only) */}
+      {activeTab === 'library' && (
+        <footer className="steam-footer-bar">
+          <div className="steam-footer-left">
+            <button
+              type="button"
+              className="steam-footer-btn"
+              title="导入本地作品或游戏"
+              onClick={() => openImportModal('local')}
+            >
+              <span className="steam-footer-plus-box">
+                <Plus size={12} />
+              </span>
+              <span>导入游戏</span>
+            </button>
+          </div>
+
+          <div className="steam-footer-center">
+            <button
+              type="button"
+              className="steam-footer-btn steam-footer-dl-btn"
+              onClick={() => {
+                setPlaylistPopoverOpen(false);
+                setActiveTab('downloads');
+                void window.dlsiteApi.getDownloadHistory().then(setDownloadHistory).catch(() => {});
+              }}
+            >
+              <span className="steam-footer-dl-icon-wrap">
+                <Download size={14} />
+                {activeDownloads.length > 0 && (
+                  <span className="steam-footer-dl-badge">{activeDownloads.length}</span>
+                )}
+              </span>
+              <span>管理下载</span>
+            </button>
+          </div>
+
+          <div className="steam-footer-right">
+            <button
+              type="button"
+              className={`steam-footer-btn steam-footer-pl-btn ${playlistPopoverOpen ? 'active' : ''}`}
+              onClick={() => setPlaylistPopoverOpen((v) => !v)}
+            >
+              <span>播放列表</span>
+              <span className="steam-footer-pl-icon-wrap">
+                {globalAudio.activeSyncedPlaylist && globalAudio.isPlaying ? (
+                  <Volume2 size={14} />
+                ) : (
+                  <ListMusic size={14} />
+                )}
+                {playPlaylists.length > 0 && (
+                  <span className="steam-footer-pl-count">{playPlaylists.length}</span>
+                )}
+              </span>
+            </button>
+          </div>
+        </footer>
+      )}
+
+      <PlaylistPopover
+        open={activeTab === 'library' && playlistPopoverOpen}
+        onClose={() => setPlaylistPopoverOpen(false)}
+        playlists={playPlaylists}
+        onPlaylistsChange={setPlayPlaylists}
+        works={works}
+        worksById={worksById}
+        syncing={syncingPlayLists}
+        onSync={handleSyncPlayLists}
+        externalPickRequest={playlistExternalPick}
+        onClearExternalPick={() => setPlaylistExternalPick(null)}
+        onJumpToWork={(wid) => {
+          setSelectedWorkId(wid);
+          setLibraryViewMode('detail');
+          setActiveTab('library');
+        }}
+        showToast={showToast}
+      />
 
       {/* Uninstall Confirmation Modal */}
       {uninstallTarget && (
@@ -4519,25 +5654,76 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
           {(ctxMenu.work.workType === 'voice' || (ctxMenu.work.dlsiteTypeCode || '').toUpperCase() === 'SOU') && (() => {
             const inQueue = globalAudio.workQueue.some((w) => w.workId === ctxMenu.work.workId);
+            const flipSubLeft = ctxMenu.x + 236 + 216 > window.innerWidth;
+            const estSubH = Math.min(240, 96 + playPlaylists.length * 34);
+            const flipSubUp = ctxMenu.y + 190 + estSubH > window.innerHeight - 12;
             return (
-              <button
-                type="button"
-                className="lib-ctx-item"
-                onClick={() => {
-                  const targetWork = ctxMenu.work;
-                  setCtxMenu(null);
-                  if (inQueue) {
-                    globalAudio.removeQueuedWork(targetWork.workId);
-                    showToast(`已从播放队列移除：${targetWork.title}`);
-                  } else {
-                    globalAudio.enqueueWork(targetWork);
-                    showToast(`已添加到播放队列：${targetWork.title}`);
-                  }
-                }}
+              <div
+                className="lib-ctx-sub-wrap"
+                onMouseEnter={() => setCtxPlaylistSubOpen(true)}
+                onMouseLeave={() => setCtxPlaylistSubOpen(false)}
               >
-                <ListPlus size={14} />
-                <span>{inQueue ? '从播放队列移除' : '添加到播放队列'}</span>
-              </button>
+                <button
+                  type="button"
+                  className={`lib-ctx-item lib-ctx-has-sub ${ctxPlaylistSubOpen ? 'is-open' : ''}`}
+                  onClick={() => setCtxPlaylistSubOpen((v) => !v)}
+                >
+                  <ListPlus size={14} />
+                  <span style={{ flex: 1, textAlign: 'left' }}>添加到播放列表</span>
+                  <ChevronRight size={13} style={{ opacity: 0.65 }} />
+                </button>
+                {ctxPlaylistSubOpen && (
+                  <div
+                    className={`lib-ctx-submenu ${flipSubLeft ? 'is-left' : ''} ${flipSubUp ? 'is-up' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="lib-ctx-item"
+                      onClick={() => {
+                        const targetWork = ctxMenu.work;
+                        setCtxMenu(null);
+                        setCtxPlaylistSubOpen(false);
+                        if (inQueue) {
+                          globalAudio.removeQueuedWork(targetWork.workId);
+                          showToast(`已从临时队列移除：${targetWork.title}`);
+                        } else {
+                          globalAudio.enqueueWork(targetWork);
+                          showToast(`已添加到临时队列：${targetWork.title}`);
+                        }
+                      }}
+                    >
+                      <span className={`lib-ctx-check ${inQueue ? 'checked' : ''}`}>
+                        {inQueue ? '✓' : ''}
+                      </span>
+                      <span className="lib-ctx-col-name">临时播放队列</span>
+                    </button>
+
+                    {playPlaylists.length > 0 && <div className="lib-ctx-divider" />}
+                    {playPlaylists.map((pl) => (
+                      <button
+                        key={`ctx-pl-${pl.id}`}
+                        type="button"
+                        className="lib-ctx-item"
+                        onClick={() => void handleAddWorkToPlaylistFromCtx(pl, ctxMenu.work)}
+                      >
+                        <ListMusic size={13} style={{ color: '#0073cc', flexShrink: 0 }} />
+                        <span className="lib-ctx-col-name">{pl.title}</span>
+                        <span className="lib-ctx-sub-count">{pl.tracks.length}</span>
+                      </button>
+                    ))}
+
+                    <div className="lib-ctx-divider" />
+                    <button
+                      type="button"
+                      className="lib-ctx-item"
+                      onClick={() => void handleCreatePlaylistAndAddWork(ctxMenu.work)}
+                    >
+                      <Plus size={13} />
+                      <span>新建播放列表并添加</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             );
           })()}
 
@@ -4560,23 +5746,25 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
           <div className="lib-ctx-divider" />
           <div className="lib-ctx-label">添加到分类收藏夹</div>
-          {collections.map((col) => {
-            const inCol = col.workIds.includes(ctxMenu.work.workId.toUpperCase());
-            return (
-              <button
-                key={col.id}
-                type="button"
-                className="lib-ctx-item"
-                onClick={() => {
-                  toggleWorkInCollection(col.id, ctxMenu.work.workId);
-                  setCtxMenu(null);
-                }}
-              >
-                <span className={`lib-ctx-check ${inCol ? 'checked' : ''}`}>{inCol ? '✓' : ''}</span>
-                <span className="lib-ctx-col-name">{col.name}</span>
-              </button>
-            );
-          })}
+          <div className="lib-ctx-col-scroll">
+            {collections.map((col) => {
+              const inCol = col.workIds.some((id) => id.toUpperCase() === ctxMenu.work.workId.toUpperCase());
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  className="lib-ctx-item"
+                  onClick={() => {
+                    toggleWorkInCollection(col.id, ctxMenu.work.workId);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span className={`lib-ctx-check ${inCol ? 'checked' : ''}`}>{inCol ? '✓' : ''}</span>
+                  <span className="lib-ctx-col-name">{col.name}</span>
+                </button>
+              );
+            })}
+          </div>
           <button
             type="button"
             className="lib-ctx-item"

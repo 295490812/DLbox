@@ -48,100 +48,159 @@ class MersenneTwister {
 export function PlayImageCanvas({
   file,
   descramble,
+  lazy = false,
   className = 'mv-image-canvas'
 }: {
   file: PlayTreeNode;
   descramble: boolean;
+  lazy?: boolean;
   className?: string;
 }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [shouldLoad, setShouldLoad] = useState(!lazy);
   const [loading, setLoading] = useState(true);
   const [errMsg, setErrMsg] = useState('');
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
+    if (!lazy) {
+      setShouldLoad(true);
+      return;
+    }
+    if (shouldLoad) return;
+    const el = wrapRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setShouldLoad(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setShouldLoad(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: '900px 0px' }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [lazy, shouldLoad, file.mediaUrl]);
+
+  useEffect(() => {
+    if (!shouldLoad) return;
     let cancelled = false;
+    let autoRetryTimer: number | null = null;
     setLoading(true);
     setErrMsg('');
 
-    const url = file.mediaUrl || '';
-    if (!url) {
+    const rawUrl = file.mediaUrl || '';
+    if (!rawUrl) {
       setLoading(false);
       setErrMsg('无法获取图片地址');
       return;
     }
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      if (cancelled) return;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const targetW = file.width || img.naturalWidth;
-      const targetH = file.height || img.naturalHeight;
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+    const loadImg = (attempt: number) => {
+      const sep = rawUrl.includes('?') ? '&' : '?';
+      const url = attempt > 0 || retryTick > 0 ? `${rawUrl}${sep}_r=${retryTick}_${attempt}` : rawUrl;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (cancelled) return;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const targetW = file.width || img.naturalWidth;
+        const targetH = file.height || img.naturalHeight;
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
 
-      const optName = file.optimizedName || '';
-      const seed = optName.length >= 12 ? parseInt(optName.substring(5, 12), 16) : NaN;
-      const canUnscramble = descramble && Number.isFinite(seed) && targetW > 0 && targetH > 0;
+        const optName = file.optimizedName || '';
+        const seed = optName.length >= 12 ? parseInt(optName.substring(5, 12), 16) : NaN;
+        const canUnscramble = descramble && Number.isFinite(seed) && targetW > 0 && targetH > 0;
 
-      if (!canUnscramble) {
-        ctx.drawImage(img, 0, 0, targetW, targetH);
-      } else {
-        const cropW = Math.ceil(targetW / PUZZLE_BLOCK_SIZE);
-        const cropH = Math.ceil(targetH / PUZZLE_BLOCK_SIZE);
-        const values = Array.from({ length: cropW * cropH }, (_, i) => i);
-        const rng = new MersenneTwister(seed);
-        for (let i = values.length - 1; i > 0; i--) {
-          const j = Math.floor(rng.random() * (i + 1));
-          [values[i], values[j]] = [values[j], values[i]];
-        }
-        const overflowW = Math.max(0, img.naturalWidth - targetW);
-        const overflowH = Math.max(0, img.naturalHeight - targetH);
+        if (!canUnscramble) {
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+        } else {
+          const cropW = Math.ceil(targetW / PUZZLE_BLOCK_SIZE);
+          const cropH = Math.ceil(targetH / PUZZLE_BLOCK_SIZE);
+          const values = Array.from({ length: cropW * cropH }, (_, i) => i);
+          const rng = new MersenneTwister(seed);
+          for (let i = values.length - 1; i > 0; i--) {
+            const j = Math.floor(rng.random() * (i + 1));
+            [values[i], values[j]] = [values[j], values[i]];
+          }
+          const overflowW = Math.max(0, img.naturalWidth - targetW);
+          const overflowH = Math.max(0, img.naturalHeight - targetH);
 
-        for (let index = 0; index < values.length; index++) {
-          const val = values[index];
-          const sx = PUZZLE_BLOCK_SIZE * (index % cropW);
-          const sy = PUZZLE_BLOCK_SIZE * Math.floor(index / cropW);
-          const dx = PUZZLE_BLOCK_SIZE * (val % cropW);
-          const dy = PUZZLE_BLOCK_SIZE * Math.floor(val / cropW);
-          const w =
-            dx + PUZZLE_BLOCK_SIZE === PUZZLE_BLOCK_SIZE * cropW
-              ? PUZZLE_BLOCK_SIZE - overflowW
-              : PUZZLE_BLOCK_SIZE;
-          const h =
-            dy + PUZZLE_BLOCK_SIZE === PUZZLE_BLOCK_SIZE * cropH
-              ? PUZZLE_BLOCK_SIZE - overflowH
-              : PUZZLE_BLOCK_SIZE;
-          if (w > 0 && h > 0) {
-            ctx.drawImage(img, sx, sy, w, h, dx, dy, w, h);
+          for (let index = 0; index < values.length; index++) {
+            const val = values[index];
+            const sx = PUZZLE_BLOCK_SIZE * (index % cropW);
+            const sy = PUZZLE_BLOCK_SIZE * Math.floor(index / cropW);
+            const dx = PUZZLE_BLOCK_SIZE * (val % cropW);
+            const dy = PUZZLE_BLOCK_SIZE * Math.floor(val / cropW);
+            const w =
+              dx + PUZZLE_BLOCK_SIZE === PUZZLE_BLOCK_SIZE * cropW
+                ? PUZZLE_BLOCK_SIZE - overflowW
+                : PUZZLE_BLOCK_SIZE;
+            const h =
+              dy + PUZZLE_BLOCK_SIZE === PUZZLE_BLOCK_SIZE * cropH
+                ? PUZZLE_BLOCK_SIZE - overflowH
+                : PUZZLE_BLOCK_SIZE;
+            if (w > 0 && h > 0) {
+              ctx.drawImage(img, sx, sy, w, h, dx, dy, w, h);
+            }
           }
         }
-      }
-      setLoading(false);
+        setLoading(false);
+      };
+      img.onerror = () => {
+        if (cancelled) return;
+        if (attempt < 1) {
+          autoRetryTimer = window.setTimeout(() => {
+            if (!cancelled) loadImg(attempt + 1);
+          }, 500);
+          return;
+        }
+        setLoading(false);
+        setErrMsg('图片加载失败');
+      };
+      img.src = url;
     };
-    img.onerror = () => {
-      if (cancelled) return;
-      setLoading(false);
-      setErrMsg('图片加载失败');
-    };
-    img.src = url;
+
+    loadImg(0);
 
     return () => {
       cancelled = true;
+      if (autoRetryTimer !== null) window.clearTimeout(autoRetryTimer);
     };
-  }, [file.mediaUrl, file.width, file.height, file.optimizedName, descramble]);
+  }, [shouldLoad, file.mediaUrl, file.width, file.height, file.optimizedName, descramble, retryTick]);
 
   return (
-    <div className="mv-canvas-wrap">
-      {loading && <div className="mv-loading-tip">正在加载页面...</div>}
-      {errMsg && <div className="mv-error-tip">{errMsg}</div>}
+    <div ref={wrapRef} className="mv-canvas-wrap">
+      {(!shouldLoad || loading) && !errMsg && <div className="mv-loading-tip">正在加载页面...</div>}
+      {errMsg && (
+        <div className="mv-error-tip">
+          <span>{errMsg}</span>
+          <button
+            type="button"
+            className="mv-btn"
+            style={{ marginLeft: 10 }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setRetryTick((t) => t + 1);
+            }}
+          >
+            点击重试
+          </button>
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         className={className}
-        style={{ display: errMsg ? 'none' : 'block' }}
+        style={{ display: errMsg || !shouldLoad ? 'none' : 'block' }}
       />
     </div>
   );
@@ -236,6 +295,24 @@ export function MediaViewerWindow() {
     const next = await window.dlsiteApi.toggleMediaWindowFullscreen();
     setIsFullscreen(next);
   };
+
+  // Preload next 2 pages silently in single-page image reader mode
+  useEffect(() => {
+    if (!payload || payload.kind !== 'image' || readMode !== 'single') return;
+    const preloads: HTMLImageElement[] = [];
+    for (let offset = 1; offset <= 2; offset++) {
+      const next = payload.items[index + offset];
+      if (next?.mediaUrl) {
+        const im = new Image();
+        im.crossOrigin = 'anonymous';
+        im.src = next.mediaUrl;
+        preloads.push(im);
+      }
+    }
+    return () => {
+      preloads.length = 0;
+    };
+  }, [payload, index, readMode]);
 
   const currentItemForPdf = payload && payload.kind === 'pdf' ? payload.items[index] || payload.items[0] : null;
   useEffect(() => {
@@ -402,7 +479,12 @@ export function MediaViewerWindow() {
           <div className="mv-scroll-pages">
             {payload.items.map((item, idx) => (
               <div key={item.path} className="mv-scroll-page-item">
-                <PlayImageCanvas file={item} descramble={descramble} className="mv-image-scroll" />
+                <PlayImageCanvas
+                  file={item}
+                  descramble={descramble}
+                  lazy
+                  className="mv-image-scroll"
+                />
                 <div className="mv-scroll-page-num">
                   {idx + 1} / {payload.items.length}
                 </div>
