@@ -6,8 +6,10 @@ import type {
   LoginStatus,
   PlaySyncedPlaylist,
   PlaySyncedPlaylistTrack,
+  StoreWorkTag,
   SyncPlayListsResult,
   UpdateCheckResult,
+  WorkDetailMeta,
   WorkRecord,
   WorkType
 } from '../shared/types';
@@ -17,11 +19,13 @@ import {
   getPlayPlaylists,
   getWork,
   listWorks,
+  mergeWorkDetailMeta,
+  persistDb,
   saveLibraryCollections,
   savePlayPlaylists,
   upsertWork
 } from './db';
-import { fetchBatchInfoAjax } from './store';
+import { fetchBatchInfoAjax, fetchLightProductDetailMeta } from './store';
 
 const WORK_ID_REGEX = /\b([RVB]J\d{6,8})\b/i;
 
@@ -500,10 +504,17 @@ export async function fetchWorkMetadata(rawId: string): Promise<Partial<WorkReco
 export interface PlayWorkMeta {
   title?: string;
   circleName?: string;
+  makerId?: string;
   coverUrl?: string;
   workTypeCode?: string;
   siteId?: string;
   remoteUpdatedAt?: string;
+  releaseDate?: string;
+  ageRating?: 'r18' | 'all';
+  seriesId?: string;
+  seriesName?: string;
+  creators?: { role: string; names: string[] }[];
+  detailedTags?: StoreWorkTag[];
 }
 
 function pickLocalizedPlayText(val: unknown): string {
@@ -522,10 +533,51 @@ function pickLocalizedPlayText(val: unknown): string {
 
 const PLAY_AUTH_CHECK_TIMEOUT_MS = 10_000;
 const PLAY_SESSION_CACHE_TTL_MS = 10 * 60 * 1000;
-let playSessionCached: { ok: boolean; salesIds: string[]; ts: number } | null = null;
-let playSessionInFlight: Promise<{ ok: boolean; salesIds: string[] }> | null = null;
+let playSessionCached: {
+  ok: boolean;
+  salesIds: string[];
+  salesDates: Record<string, string>;
+  ts: number;
+} | null = null;
+let playSessionInFlight: Promise<{
+  ok: boolean;
+  salesIds: string[];
+  salesDates: Record<string, string>;
+}> | null = null;
 
-async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: string[]; status: number; contentType: string }> {
+function normalizePlaySaleDate(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (/^\d{10,13}$/.test(trimmed)) {
+      const num = Number(trimmed);
+      const ms = trimmed.length === 10 ? num * 1000 : num;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    }
+    // Handle "YYYY-MM-DD HH:mm:ss" (JST on DLsite) or ISO strings
+    const isoCandidate = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(trimmed)
+      ? `${trimmed.replace(/\s+/, 'T')}+09:00`
+      : trimmed;
+    const d = new Date(isoCandidate);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+    if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed.slice(0, 10);
+  }
+  return '';
+}
+
+async function checkDlsitePlayApiAuthed(): Promise<{
+  ok: boolean;
+  salesIds: string[];
+  salesDates: Record<string, string>;
+  status: number;
+  contentType: string;
+}> {
   try {
     const res = await session.defaultSession.fetch('https://play.dlsite.com/api/v3/content/sales?last=0', {
       credentials: 'include',
@@ -537,7 +589,7 @@ async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: stri
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!res.ok || !contentType.includes('application/json')) {
-      return { ok: false, salesIds: [], status: res.status, contentType };
+      return { ok: false, salesIds: [], salesDates: {}, status: res.status, contentType };
     }
     const json = (await res.json()) as unknown;
     const arr = Array.isArray(json)
@@ -546,15 +598,27 @@ async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: stri
         ? ((json as Record<string, unknown>).sales as unknown[])
         : null;
     if (!arr) {
-      return { ok: false, salesIds: [], status: res.status, contentType };
+      return { ok: false, salesIds: [], salesDates: {}, status: res.status, contentType };
     }
-    const salesIds = arr
-      .map((item) => (item && typeof item === 'object' ? String((item as Record<string, unknown>).workno || '') : ''))
-      .filter((id) => /^[RVB]J\d{6,8}$/i.test(id))
-      .map((id) => id.toUpperCase());
-    return { ok: true, salesIds, status: res.status, contentType };
+    const salesIds: string[] = [];
+    const salesDates: Record<string, string> = {};
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const rawId = String(rec.workno || rec.work_id || '').trim();
+      if (!/^[RVB]J\d{6,8}$/i.test(rawId)) continue;
+      const id = rawId.toUpperCase();
+      salesIds.push(id);
+      const dt = normalizePlaySaleDate(
+        rec.sales_date ?? rec.purchase_date ?? rec.purchased_at ?? rec.created_at ?? rec.regist_date
+      );
+      if (dt && (!salesDates[id] || dt > salesDates[id])) {
+        salesDates[id] = dt;
+      }
+    }
+    return { ok: true, salesIds, salesDates, status: res.status, contentType };
   } catch {
-    return { ok: false, salesIds: [], status: 0, contentType: '' };
+    return { ok: false, salesIds: [], salesDates: {}, status: 0, contentType: '' };
   }
 }
 
@@ -565,25 +629,38 @@ async function checkDlsitePlayApiAuthed(): Promise<{ ok: boolean; salesIds: stri
 export async function ensureDlsitePlaySession(
   timeoutMs = 15000,
   forceRefresh = false
-): Promise<{ ok: boolean; salesIds: string[] }> {
+): Promise<{ ok: boolean; salesIds: string[]; salesDates: Record<string, string> }> {
   if (
     !forceRefresh &&
     playSessionCached &&
     playSessionCached.ok &&
     Date.now() - playSessionCached.ts < PLAY_SESSION_CACHE_TTL_MS
   ) {
-    return { ok: true, salesIds: playSessionCached.salesIds };
+    return {
+      ok: true,
+      salesIds: playSessionCached.salesIds,
+      salesDates: playSessionCached.salesDates
+    };
   }
 
   if (playSessionInFlight) {
     return playSessionInFlight;
   }
 
-  const run = (async (): Promise<{ ok: boolean; salesIds: string[] }> => {
+  const run = (async (): Promise<{
+    ok: boolean;
+    salesIds: string[];
+    salesDates: Record<string, string>;
+  }> => {
     const direct = await checkDlsitePlayApiAuthed();
     if (direct.ok) {
-      playSessionCached = { ok: true, salesIds: direct.salesIds, ts: Date.now() };
-      return { ok: true, salesIds: direct.salesIds };
+      playSessionCached = {
+        ok: true,
+        salesIds: direct.salesIds,
+        salesDates: direct.salesDates,
+        ts: Date.now()
+      };
+      return { ok: true, salesIds: direct.salesIds, salesDates: direct.salesDates };
     }
 
     const hidden = new BrowserWindow({
@@ -604,8 +681,13 @@ export async function ensureDlsitePlaySession(
         const probe = await checkDlsitePlayApiAuthed();
         if (probe.ok) {
           console.log('[dlsitePlay] SSO authenticated, sales count:', probe.salesIds.length);
-          playSessionCached = { ok: true, salesIds: probe.salesIds, ts: Date.now() };
-          return { ok: true, salesIds: probe.salesIds };
+          playSessionCached = {
+            ok: true,
+            salesIds: probe.salesIds,
+            salesDates: probe.salesDates,
+            ts: Date.now()
+          };
+          return { ok: true, salesIds: probe.salesIds, salesDates: probe.salesDates };
         }
 
         const curUrl = hidden.webContents.getURL();
@@ -638,11 +720,20 @@ export async function ensureDlsitePlaySession(
         contentType: finalProbe.contentType
       });
       if (finalProbe.ok) {
-        playSessionCached = { ok: true, salesIds: finalProbe.salesIds, ts: Date.now() };
+        playSessionCached = {
+          ok: true,
+          salesIds: finalProbe.salesIds,
+          salesDates: finalProbe.salesDates,
+          ts: Date.now()
+        };
       }
-      return { ok: finalProbe.ok, salesIds: finalProbe.salesIds };
+      return {
+        ok: finalProbe.ok,
+        salesIds: finalProbe.salesIds,
+        salesDates: finalProbe.salesDates
+      };
     } catch {
-      return { ok: false, salesIds: [] };
+      return { ok: false, salesIds: [], salesDates: {} };
     } finally {
       if (!hidden.isDestroyed()) {
         hidden.destroy();
@@ -660,11 +751,141 @@ export async function ensureDlsitePlaySession(
   }
 }
 
+function parsePlayCreators(raw: unknown): { role: string; names: string[] }[] {
+  const result: { role: string; names: string[] }[] = [];
+  const pushRole = (role: string, rawNames: string[]) => {
+    const cleaned = [...new Set(rawNames.map((n) => n.trim()).filter(Boolean))];
+    if (cleaned.length === 0) return;
+    const existing = result.find((r) => r.role === role);
+    if (existing) {
+      existing.names = [...new Set([...existing.names, ...cleaned])];
+    } else {
+      result.push({ role, names: cleaned });
+    }
+  };
+
+  const roleMap: Record<string, string> = {
+    created_by: '作家',
+    author_by: '作家',
+    writer_by: '作家',
+    author: '作家',
+    scenario_by: '剧本',
+    scenario: '剧本',
+    illust_by: '插画',
+    illust: '插画',
+    voice_by: '声优',
+    voice: '声优',
+    music_by: '音乐',
+    music: '音乐',
+    others_by: '其他'
+  };
+  const roleOrder = [
+    'created_by',
+    'author_by',
+    'writer_by',
+    'author',
+    'scenario_by',
+    'scenario',
+    'illust_by',
+    'illust',
+    'voice_by',
+    'voice',
+    'music_by',
+    'music',
+    'others_by'
+  ];
+
+  const extractName = (item: unknown): string => {
+    if (typeof item === 'string') return item.trim();
+    if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      return pickLocalizedPlayText(rec.name ?? rec.label ?? rec.value);
+    }
+    return '';
+  };
+
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const typeKey = String(rec.class || rec.type || rec.role || rec.classification || 'created_by').toLowerCase();
+      const role =
+        roleMap[typeKey] ||
+        (/声|voice/i.test(typeKey)
+          ? '声优'
+          : /画|illust/i.test(typeKey)
+            ? '插画'
+            : /剧|scenario/i.test(typeKey)
+              ? '剧本'
+              : /音|music/i.test(typeKey)
+                ? '音乐'
+                : '作家');
+      const name = extractName(rec);
+      if (name) pushRole(role, [name]);
+    }
+    return result;
+  }
+
+  if (raw && typeof raw === 'object') {
+    const cObj = raw as Record<string, unknown>;
+    const orderedKeys = [
+      ...roleOrder.filter((k) => k in cObj),
+      ...Object.keys(cObj).filter((k) => !roleOrder.includes(k))
+    ];
+    for (const key of orderedKeys) {
+      const list = cObj[key];
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const names = list.map(extractName).filter(Boolean);
+      const role = roleMap[key.toLowerCase()] || key;
+      pushRole(role, names);
+    }
+  }
+  return result;
+}
+
+function parsePlayTags(raw: unknown): StoreWorkTag[] {
+  const tags: StoreWorkTag[] = [];
+  const seen = new Set<string>();
+  const addTag = (name: string, id?: string) => {
+    const clean = name.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    tags.push({ id: id?.trim() || undefined, name: clean });
+  };
+
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry === 'string') {
+        addTag(entry);
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const name = pickLocalizedPlayText(rec.name ?? rec.label);
+        const id = String(rec.search_val ?? rec.id ?? '').trim();
+        if (name) addTag(name, id || undefined);
+      }
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof val === 'string') {
+        addTag(val, /^\d+$/.test(key) ? key : undefined);
+      } else if (val && typeof val === 'object') {
+        const rec = val as Record<string, unknown>;
+        const name = pickLocalizedPlayText(rec.name ?? rec.label ?? val);
+        const id = String(rec.search_val ?? rec.id ?? (/^\d+$/.test(key) ? key : '')).trim();
+        if (name) addTag(name, id || undefined);
+      }
+    }
+  }
+  return tags;
+}
+
 function parsePlayWorkItem(w: Record<string, any>): { wid: string; meta: PlayWorkMeta } | null {
   const wid = String(w.workno || w.work_id || w.id || '').toUpperCase();
   if (!wid) return null;
   const title = pickLocalizedPlayText(w.name || w.work_name);
   const circleName = pickLocalizedPlayText(w.maker?.name || w.maker_name);
+  const makerIdRaw = String(w.maker_id || w.maker?.id || '').trim().toUpperCase();
+  const makerId = makerIdRaw || undefined;
   let coverUrl = String(
     w.work_files?.main ||
       w.work_files?.sam ||
@@ -688,10 +909,56 @@ function parsePlayWorkItem(w: Record<string, any>): { wid: string; meta: PlayWor
       : typeof w.regist_date === 'string' && w.regist_date
         ? w.regist_date
         : undefined;
+  const releaseDate =
+    typeof w.regist_date === 'string' && w.regist_date
+      ? w.regist_date.slice(0, 10)
+      : undefined;
+
+  let ageRating: 'r18' | 'all' | undefined;
+  const ageVal = String(w.age_category ?? '').toLowerCase();
+  if (ageVal === 'adult' || ageVal === '3' || ageVal.includes('18')) {
+    ageRating = 'r18';
+  } else if (ageVal === 'general' || ageVal === '1' || ageVal === 'all') {
+    ageRating = 'all';
+  } else if (siteId) {
+    ageRating = /^(home|soft|comic)$/i.test(siteId) ? 'all' : 'r18';
+  }
+
+  const seriesIdRaw = String(w.title_id || w.series_id || w.series?.id || '').trim().toUpperCase();
+  const seriesId = /^SRI\d+/i.test(seriesIdRaw) ? seriesIdRaw : undefined;
+  const seriesName = pickLocalizedPlayText(w.title_name || w.series_name || w.series?.name) || undefined;
+
+  const rawTagsArr = Array.isArray(w.tags) ? (w.tags as Array<Record<string, unknown>>) : [];
+  const creatorTagItems = rawTagsArr.filter((t) => {
+    const cls = String(t?.class || t?.type || '').toLowerCase();
+    return Boolean(cls && cls !== 'genre');
+  });
+  const genreTagItems = rawTagsArr.filter((t) => {
+    const cls = String(t?.class || t?.type || '').toLowerCase();
+    return cls === 'genre';
+  });
+
+  const creators = parsePlayCreators(w.creaters ?? w.creators ?? (creatorTagItems.length > 0 ? creatorTagItems : undefined));
+  const detailedTags = parsePlayTags(w.genres ?? (genreTagItems.length > 0 ? genreTagItems : undefined));
+
   if (!title && !circleName && !coverUrl) return null;
   return {
     wid,
-    meta: { title, circleName, coverUrl, workTypeCode, siteId, remoteUpdatedAt }
+    meta: {
+      title,
+      circleName,
+      makerId,
+      coverUrl,
+      workTypeCode,
+      siteId,
+      remoteUpdatedAt,
+      releaseDate,
+      ageRating,
+      seriesId,
+      seriesName,
+      creators: creators.length > 0 ? creators : undefined,
+      detailedTags: detailedTags.length > 0 ? detailedTags : undefined
+    }
   };
 }
 
@@ -1002,6 +1269,22 @@ export async function syncOwnedLibrary(
     const downloadUrl =
       existing?.downloadUrl || `https://www.dlsite.com/${siteSlug}/download/=/product_id/${id}.html`;
 
+    const playDetailMeta: WorkDetailMeta | undefined = playMeta
+      ? {
+          makerId: playMeta.makerId,
+          seriesId: playMeta.seriesId,
+          seriesName: playMeta.seriesName,
+          ageRating: playMeta.ageRating,
+          releaseDate: playMeta.releaseDate,
+          creators: playMeta.creators,
+          detailedTags: playMeta.detailedTags
+        }
+      : undefined;
+    const resolvedTagNames =
+      playMeta?.detailedTags && playMeta.detailedTags.length > 0
+        ? playMeta.detailedTags.map((t) => t.name)
+        : existing?.tags || [];
+
     upsertWork({
       workId: id,
       title,
@@ -1011,7 +1294,10 @@ export async function syncOwnedLibrary(
       dlsiteTypeCode,
       productUrl,
       downloadUrl,
+      tags: resolvedTagNames,
       remoteUpdatedAt: playMeta?.remoteUpdatedAt || existing?.remoteUpdatedAt || '',
+      purchasedAt: playAuth.salesDates[id] || existing?.purchasedAt || '',
+      detailMeta: playDetailMeta,
       isOwned: true,
       hasUpdate: existing?.hasUpdate ?? false
     });
@@ -1067,6 +1353,203 @@ export async function syncOwnedLibrary(
         ? `同步完成：共 ${validTotal} 部有效已购作品（新增 ${added}，更新 ${updated}，已清理 ${cleanedBogus} 条已失效/无信息的占位编号）`
         : `同步完成：共发现 ${validTotal} 部有效已购作品（新增 ${added}，更新 ${updated}）`
   };
+}
+
+let hydratePlayMetaInFlight: Promise<{ updated: number }> | null = null;
+
+/**
+ * Silently backfills full persistent WorkDetailMeta (creators, series, official localized tags,
+ * age rating, release date, file size, updates, Ci-en URL) for all owned library works
+ * that haven't been hydrated yet, using DLsite's ultra-fast pure-JSON product.json API (~70ms/work).
+ */
+export async function hydrateLibraryPlayMeta(
+  onWorkUpdated?: (work: WorkRecord) => void
+): Promise<{ updated: number }> {
+  if (hydratePlayMetaInFlight) return hydratePlayMetaInFlight;
+
+  const run = (async () => {
+    const allWorks = listWorks();
+
+    // 1) Backfill real purchasedAt dates from DLsite Play /content/sales for owned works missing purchasedAt
+    const missingPurchaseDate = allWorks.filter(
+      (w) => w.isOwned && /^[RVB]J\d{6,9}$/i.test(w.workId) && !w.purchasedAt
+    );
+    let updated = 0;
+    if (missingPurchaseDate.length > 0) {
+      try {
+        const playAuth = await ensureDlsitePlaySession(12000, false);
+        if (playAuth.ok && Object.keys(playAuth.salesDates).length > 0) {
+          let dirtyPurchase = 0;
+          for (const w of missingPurchaseDate) {
+            const dt = playAuth.salesDates[w.workId.toUpperCase()];
+            if (!dt) continue;
+            const saved = upsertWork({ workId: w.workId, purchasedAt: dt }, { skipPersist: true });
+            updated += 1;
+            dirtyPurchase += 1;
+            onWorkUpdated?.(saved);
+          }
+          if (dirtyPurchase > 0) {
+            persistDb();
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    // 2) Fast batch-backfill official DLsite ratings (rate_average_2dp) via info/ajax (50 works/request)
+    const missingRatings = listWorks().filter(
+      (w) =>
+        w.isOwned &&
+        /^[RVB]J\d{6,9}$/i.test(w.workId) &&
+        !(w.detailMeta?.rateAverage && w.detailMeta.rateAverage > 0) &&
+        !w.detailMeta?.ratingCheckedAt
+    );
+    if (missingRatings.length > 0) {
+      try {
+        const maniaxIds = missingRatings
+          .filter((w) => !w.productUrl?.includes('/home/'))
+          .map((w) => w.workId.toUpperCase());
+        const homeIds = missingRatings
+          .filter((w) => w.productUrl?.includes('/home/'))
+          .map((w) => w.workId.toUpperCase());
+
+        type InfoAjaxMap = Awaited<ReturnType<typeof fetchBatchInfoAjax>>;
+        const [maniaxStats, homeStatsInit] = await Promise.all([
+          maniaxIds.length > 0 ? fetchBatchInfoAjax(maniaxIds, 'maniax') : Promise.resolve({} as InfoAjaxMap),
+          homeIds.length > 0 ? fetchBatchInfoAjax(homeIds, 'home') : Promise.resolve({} as InfoAjaxMap)
+        ]);
+
+        const fallbackHomeIds = maniaxIds.filter((id) => !maniaxStats[id]);
+        const fallbackHomeStats: InfoAjaxMap =
+          fallbackHomeIds.length > 0 ? await fetchBatchInfoAjax(fallbackHomeIds, 'home') : {};
+
+        const checkedIso = new Date().toISOString();
+        let dirtyRating = 0;
+        for (const w of missingRatings) {
+          const id = w.workId.toUpperCase();
+          const stat = maniaxStats[id] || homeStatsInit[id] || fallbackHomeStats[id];
+          const rawAvg = stat ? Number(stat.rate_average_2dp) : NaN;
+          const avg = Number.isFinite(rawAvg) && rawAvg > 0 ? rawAvg : undefined;
+          const saved = mergeWorkDetailMeta(
+            id,
+            {
+              ...(avg !== undefined ? { rateAverage: avg } : {}),
+              ratingCheckedAt: checkedIso
+            },
+            { skipPersist: true }
+          );
+          if (saved) {
+            dirtyRating += 1;
+            if (avg !== undefined) updated += 1;
+            onWorkUpdated?.(saved);
+          }
+        }
+        if (dirtyRating > 0) {
+          persistDb();
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const missing = listWorks().filter(
+      (w) =>
+        w.isOwned &&
+        /^[RVB]J\d{6,9}$/i.test(w.workId) &&
+        !w.detailMeta?.fetchedAt
+    );
+    if (missing.length === 0) return { updated };
+
+    let dirtySinceFlush = 0;
+    let cursor = 0;
+    let pauseUntil = 0;
+    const CONCURRENCY = 5;
+
+    const flushIfNeeded = (force = false) => {
+      if ((force && dirtySinceFlush > 0) || dirtySinceFlush >= 20) {
+        persistDb();
+        dirtySinceFlush = 0;
+      }
+    };
+
+    const worker = async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= missing.length) break;
+        const w = missing[idx];
+
+        const now = Date.now();
+        if (pauseUntil > now) {
+          await new Promise((r) => setTimeout(r, pauseUntil - now));
+        }
+
+        const siteHint = w.productUrl?.includes('/home/') ? 'home' : 'maniax';
+        const res = await fetchLightProductDetailMeta(w.workId, siteHint);
+        if (res?.rateLimited) {
+          pauseUntil = Date.now() + 2500;
+          await new Promise((r) => setTimeout(r, 2500));
+          const retry = await fetchLightProductDetailMeta(w.workId, siteHint);
+          if (retry && !retry.rateLimited) {
+            const saved = mergeWorkDetailMeta(w.workId, retry.detailMeta, {
+              fileSize: retry.fileSize,
+              circleName: retry.circleName,
+              skipPersist: true
+            });
+            if (saved) {
+              updated += 1;
+              dirtySinceFlush += 1;
+              flushIfNeeded();
+              onWorkUpdated?.(saved);
+            }
+          }
+          continue;
+        }
+
+        if (res) {
+          const saved = mergeWorkDetailMeta(w.workId, res.detailMeta, {
+            fileSize: res.fileSize,
+            circleName: res.circleName,
+            skipPersist: true
+          });
+          if (saved) {
+            updated += 1;
+            dirtySinceFlush += 1;
+            flushIfNeeded();
+            onWorkUpdated?.(saved);
+          }
+        } else {
+          // Delisted/unavailable on store API: mark fetchedAt so we don't keep retrying every launch
+          const saved = mergeWorkDetailMeta(
+            w.workId,
+            {
+              detailedTags: [],
+              fetchedAt: new Date().toISOString()
+            },
+            { skipPersist: true }
+          );
+          if (saved) {
+            dirtySinceFlush += 1;
+            flushIfNeeded();
+            onWorkUpdated?.(saved);
+          }
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, missing.length) }, () => worker()));
+    flushIfNeeded(true);
+    return { updated };
+  })();
+
+  hydratePlayMetaInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (hydratePlayMetaInFlight === run) {
+      hydratePlayMetaInFlight = null;
+    }
+  }
 }
 
 function stripAudioExtForDisplay(src: string): string {

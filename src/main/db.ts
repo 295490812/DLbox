@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app, safeStorage } from 'electron';
 import initSqlJs, { Database } from 'sql.js';
-import type { AppLocale, AppSettings, SavedLoginCredentials, WorkRecord } from '../shared/types';
+import type {
+  AppLocale,
+  AppSettings,
+  SavedLoginCredentials,
+  WorkDetailMeta,
+  WorkRecord
+} from '../shared/types';
 
 let db: Database | null = null;
 let dbFilePath = '';
@@ -108,7 +114,7 @@ export async function initDatabase(): Promise<void> {
       installed_at TEXT DEFAULT '',
       install_dir TEXT DEFAULT '',
       exe_path TEXT DEFAULT '',
-      use_locale_emulator INTEGER DEFAULT 1,
+      use_locale_emulator INTEGER DEFAULT 0,
       save_engine TEXT DEFAULT 'unknown',
       save_source_path TEXT DEFAULT '',
       save_last_synced_at TEXT DEFAULT '',
@@ -122,6 +128,8 @@ export async function initDatabase(): Promise<void> {
       parent_work_id TEXT DEFAULT '',
       versions_json TEXT DEFAULT '[]',
       file_size TEXT DEFAULT '',
+      purchased_at TEXT DEFAULT '',
+      detail_meta_json TEXT DEFAULT '',
       created_at TEXT NOT NULL
     );
   `);
@@ -152,6 +160,16 @@ export async function initDatabase(): Promise<void> {
   } catch {
     // Column already exists
   }
+  try {
+    db.run("ALTER TABLE works ADD COLUMN purchased_at TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
+  try {
+    db.run("ALTER TABLE works ADD COLUMN detail_meta_json TEXT DEFAULT ''");
+  } catch {
+    // Column already exists
+  }
 
   // Reclassify existing works: separate animation (MOV -> video) from voice, merge CG (ICG/cg -> comic)
   try {
@@ -161,9 +179,23 @@ export async function initDatabase(): Promise<void> {
     // Ignore migration errors
   }
 
+  // One-time migration: default Locale Emulator switch to OFF for all works (per-game toggle remembers ON)
+  try {
+    const migStmt = db.prepare("SELECT value FROM settings WHERE key = 'migrated_le_default_off'");
+    const alreadyMigrated = migStmt.step();
+    migStmt.free();
+    if (!alreadyMigrated) {
+      db.run('UPDATE works SET use_locale_emulator = 0');
+      db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('migrated_le_default_off', '1')");
+    }
+  } catch {
+    // Ignore migration errors
+  }
+
+  const isUpdatedLaunch = process.argv.includes('--updated');
   const defaults = getDefaultSettings();
   const installerPrefs = readInstallerPrefs();
-  if (installerPrefs) {
+  if (installerPrefs && !isUpdatedLaunch) {
     const appliedStmt = db.prepare("SELECT value FROM settings WHERE key = 'installer_prefs_mtime'");
     let prevMtime = 0;
     if (appliedStmt.step()) {
@@ -285,7 +317,58 @@ interface RawWorkRow {
   parent_work_id?: string;
   versions_json?: string;
   file_size?: string;
+  purchased_at?: string;
+  detail_meta_json?: string;
   created_at: string;
+}
+
+function mergeDetailMetaObj(
+  existing?: WorkDetailMeta,
+  incoming?: WorkDetailMeta
+): WorkDetailMeta | undefined {
+  if (!existing && !incoming) return undefined;
+  if (!incoming) return existing;
+  if (!existing) return incoming;
+  const isAuthoritative = Boolean(incoming.fetchedAt);
+  return {
+    makerId: incoming.makerId || existing.makerId,
+    seriesId: incoming.seriesId || existing.seriesId,
+    seriesName: incoming.seriesName || existing.seriesName,
+    cienUrl: incoming.cienUrl || existing.cienUrl,
+    ageRating: incoming.ageRating || existing.ageRating,
+    releaseDate: incoming.releaseDate || existing.releaseDate,
+    rateAverage:
+      typeof incoming.rateAverage === 'number' && incoming.rateAverage > 0
+        ? incoming.rateAverage
+        : existing.rateAverage,
+    ratingCheckedAt: incoming.ratingCheckedAt || existing.ratingCheckedAt,
+    creators: isAuthoritative
+      ? incoming.creators || []
+      : incoming.creators && incoming.creators.length > 0
+        ? incoming.creators
+        : existing.creators,
+    detailedTags: isAuthoritative
+      ? incoming.detailedTags || []
+      : incoming.detailedTags && incoming.detailedTags.length > 0
+        ? incoming.detailedTags
+        : existing.detailedTags,
+    updates:
+      incoming.updates && incoming.updates.length > 0 ? incoming.updates : existing.updates,
+    fetchedAt: incoming.fetchedAt || existing.fetchedAt,
+    serialKey: incoming.serialKey !== undefined ? incoming.serialKey : existing.serialKey,
+    serialKeyLabel:
+      incoming.serialKeyLabel !== undefined ? incoming.serialKeyLabel : existing.serialKeyLabel,
+    serialKeyCheckedAt: incoming.serialKeyCheckedAt || existing.serialKeyCheckedAt,
+    activationDone:
+      typeof incoming.activationDone === 'boolean'
+        ? incoming.activationDone
+        : existing.activationDone,
+    requiresSoftDenchi:
+      typeof incoming.requiresSoftDenchi === 'boolean'
+        ? incoming.requiresSoftDenchi
+        : existing.requiresSoftDenchi,
+    drmKind: incoming.drmKind ?? existing.drmKind
+  };
 }
 
 function inferLibraryCategory(row: RawWorkRow): WorkRecord['libraryCategory'] {
@@ -310,6 +393,17 @@ function mapRowToWork(row: RawWorkRow): WorkRecord {
     versions = Array.isArray(parsed) ? parsed : [];
   } catch {
     versions = [];
+  }
+  let detailMeta: WorkDetailMeta | undefined;
+  try {
+    if (row.detail_meta_json) {
+      const parsed = JSON.parse(row.detail_meta_json);
+      if (parsed && typeof parsed === 'object') {
+        detailMeta = parsed as WorkDetailMeta;
+      }
+    }
+  } catch {
+    detailMeta = undefined;
   }
   return {
     workId: row.work_id,
@@ -340,6 +434,8 @@ function mapRowToWork(row: RawWorkRow): WorkRecord {
     parentWorkId: row.parent_work_id || '',
     versions,
     fileSize: row.file_size || '',
+    purchasedAt: row.purchased_at || '',
+    detailMeta,
     createdAt: row.created_at
   };
 }
@@ -359,7 +455,10 @@ export function getWork(workId: string): WorkRecord | null {
   return row ? mapRowToWork(row) : null;
 }
 
-export function upsertWork(input: Partial<WorkRecord> & { workId: string }): WorkRecord {
+export function upsertWork(
+  input: Partial<WorkRecord> & { workId: string },
+  options?: { skipPersist?: boolean }
+): WorkRecord {
   const id = input.workId.toUpperCase();
   const existing = getWork(id);
   const now = new Date().toISOString();
@@ -379,7 +478,7 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
     installedAt: input.installedAt ?? existing?.installedAt ?? '',
     installDir: input.installDir ?? existing?.installDir ?? '',
     exePath: input.exePath ?? existing?.exePath ?? '',
-    useLocaleEmulator: input.useLocaleEmulator ?? existing?.useLocaleEmulator ?? true,
+    useLocaleEmulator: input.useLocaleEmulator ?? existing?.useLocaleEmulator ?? false,
     saveEngine: input.saveEngine ?? existing?.saveEngine ?? 'unknown',
     saveSourcePath: input.saveSourcePath ?? existing?.saveSourcePath ?? '',
     saveLastSyncedAt: input.saveLastSyncedAt ?? existing?.saveLastSyncedAt ?? '',
@@ -396,6 +495,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
     parentWorkId: input.parentWorkId ?? existing?.parentWorkId ?? '',
     versions: input.versions ?? existing?.versions ?? [],
     fileSize: input.fileSize ?? existing?.fileSize ?? '',
+    purchasedAt: input.purchasedAt || existing?.purchasedAt || '',
+    detailMeta: mergeDetailMetaObj(existing?.detailMeta, input.detailMeta),
     createdAt: existing?.createdAt ?? now
   };
 
@@ -405,8 +506,8 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       cover_url, product_url, tags_json, remote_version, remote_updated_at,
       installed_version, installed_at, install_dir, exe_path, use_locale_emulator,
       save_engine, save_source_path, save_last_synced_at, play_time_sec, last_played_at,
-      status, has_update, is_owned, library_category, download_url, parent_work_id, versions_json, file_size, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, has_update, is_owned, library_category, download_url, parent_work_id, versions_json, file_size, purchased_at, detail_meta_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       merged.workId,
       merged.title,
@@ -436,12 +537,50 @@ export function upsertWork(input: Partial<WorkRecord> & { workId: string }): Wor
       merged.parentWorkId || '',
       JSON.stringify(merged.versions || []),
       merged.fileSize || '',
+      merged.purchasedAt || '',
+      merged.detailMeta ? JSON.stringify(merged.detailMeta) : '',
       merged.createdAt
     ]
   );
 
-  persistDb();
+  if (!options?.skipPersist) {
+    persistDb();
+  }
   return merged;
+}
+
+export function touchWorkLastPlayed(workId: string): WorkRecord | null {
+  const existing = getWork(workId);
+  if (!existing) return null;
+  return upsertWork({
+    workId: existing.workId,
+    lastPlayedAt: new Date().toISOString()
+  });
+}
+
+export function mergeWorkDetailMeta(
+  workId: string,
+  patch: WorkDetailMeta,
+  extra?: { fileSize?: string; circleName?: string; skipPersist?: boolean }
+): WorkRecord | null {
+  const existing = getWork(workId);
+  if (!existing) return null;
+  const tagNames =
+    patch.detailedTags && patch.detailedTags.length > 0
+      ? patch.detailedTags.map((t) => t.name).filter(Boolean)
+      : patch.fetchedAt
+        ? []
+        : existing.tags;
+  return upsertWork(
+    {
+      workId: existing.workId,
+      tags: tagNames,
+      fileSize: extra?.fileSize && !existing.fileSize ? extra.fileSize : existing.fileSize,
+      circleName: extra?.circleName && !existing.circleName ? extra.circleName : existing.circleName,
+      detailMeta: patch
+    },
+    { skipPersist: extra?.skipPersist }
+  );
 }
 
 export function deleteWorkRow(workId: string): void {

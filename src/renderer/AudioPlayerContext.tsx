@@ -309,6 +309,9 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         setLyricLines([]);
       }
       setPlayingWork(work);
+      if (work?.workId) {
+        void window.dlsiteApi.touchWorkLastPlayed(work.workId).catch(() => {});
+      }
       setPlaylist(nextPlaylist);
       pendingSeekRef.current = { time: startSec, autoPlay };
       setActiveTrack(track);
@@ -426,7 +429,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const updatePlaylistForPlayingWork = useCallback(
     (workId: string, nextPlaylist: PlayTreeNode[]) => {
       if (playingWork?.workId === workId) {
-        setPlaylist(nextPlaylist);
+        setPlaylist((prev) => (prev === nextPlaylist ? prev : nextPlaylist));
       }
     },
     [playingWork?.workId]
@@ -435,7 +438,7 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
   const updateLyricsForPlayingWork = useCallback(
     (workId: string, lines: GlobalLyricLine[]) => {
       if (playingWork?.workId === workId) {
-        setLyricLines(lines);
+        setLyricLines((prev) => (prev === lines ? prev : lines));
       }
     },
     [playingWork?.workId]
@@ -630,11 +633,11 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     };
   }, [activeLyricIdx, lyricLines, audioDuration, activeTrack, audioTime, playingWork, isPlaying, audioSpeed]);
 
-  // Continuously push live subtitle state to external KTV floating window (even when viewing other works!)
+  // Continuously push live subtitle state to external KTV floating window (only when open)
   useEffect(() => {
-    if (!activeTrack) return;
+    if (!activeTrack || !isSubtitleOpen) return;
     window.dlsiteApi.updateSubtitleState(buildSubtitlePayload());
-  }, [activeTrack, buildSubtitlePayload]);
+  }, [activeTrack, isSubtitleOpen, buildSubtitlePayload]);
 
   // Global listener for click-to-pause/resume and transport actions from external KTV subtitle window
   useEffect(() => {

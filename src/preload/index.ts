@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AppLocale,
+  AppUpdateProgressEvent,
   DlsiteClientApi,
   DownloadProgressEvent,
   LibrarySyncProgressEvent,
@@ -16,6 +17,8 @@ const api: DlsiteClientApi = {
   testProxyConnection: () => ipcRenderer.invoke('settings:testProxy'),
   getAppVersion: () => ipcRenderer.invoke('app:getVersion'),
   checkAppUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  downloadAndInstallAppUpdate: (payload) => ipcRenderer.invoke('app:downloadAndInstallUpdate', payload),
+  cancelAppUpdateDownload: () => ipcRenderer.invoke('app:cancelUpdateDownload'),
   pickFile: (title, filters) => ipcRenderer.invoke('dialog:pickFile', title, filters),
   pickFolder: (title) => ipcRenderer.invoke('dialog:pickFolder', title),
   openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
@@ -33,6 +36,7 @@ const api: DlsiteClientApi = {
   toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeCurrentWindow: () => ipcRenderer.invoke('window:closeCurrent'),
   syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
+  hydrateLibraryPlayMeta: () => ipcRenderer.invoke('library:hydratePlayMeta'),
   fetchStoreHome: (site, floor) => ipcRenderer.invoke('store:home', site, floor),
   fetchStoreFeed: (site, mode, query, filters) =>
     ipcRenderer.invoke('store:feed', site, mode, query, filters),
@@ -77,12 +81,14 @@ const api: DlsiteClientApi = {
   scanLocalLibrary: (folderPath) => ipcRenderer.invoke('library:scanLocal', folderPath),
 
   listWorks: () => ipcRenderer.invoke('library:list'),
+  touchWorkLastPlayed: (workId) => ipcRenderer.invoke('work:touchLastPlayed', workId),
   importLocalWork: (input) => ipcRenderer.invoke('library:importLocal', input),
   matchLocalFolder: (folderPath) => ipcRenderer.invoke('library:matchLocalFolder', folderPath),
   setWorkCover: (workId, options) => ipcRenderer.invoke('library:setCover', workId, options),
   setWorkParent: (workId, parentWorkId) => ipcRenderer.invoke('library:setParentWork', workId, parentWorkId),
   getDiscoveredDlcs: () => ipcRenderer.invoke('library:getDiscoveredDlcs'),
   scanUnownedDlcs: () => ipcRenderer.invoke('library:scanUnownedDlcs'),
+  scanUnownedDlcsForWork: (workId) => ipcRenderer.invoke('library:scanUnownedDlcsForWork', workId),
   addWorkVersion: (workId, folderPath, label) =>
     ipcRenderer.invoke('library:addVersion', workId, folderPath, label),
   switchWorkVersion: (workId, versionId) => ipcRenderer.invoke('library:switchVersion', workId, versionId),
@@ -142,14 +148,22 @@ const api: DlsiteClientApi = {
   focusSubtitleWork: () => ipcRenderer.send('subtitle:focusWork'),
   moveSubtitleWindow: (dx, dy) => ipcRenderer.send('subtitle:moveBy', dx, dy),
   startSubtitleDrag: () => ipcRenderer.send('subtitle:dragStart'),
-  updateSubtitleDrag: () => ipcRenderer.send('subtitle:dragMove'),
+  updateSubtitleDrag: () => ipcRenderer.invoke('subtitle:dragStep'),
   endSubtitleDrag: () => ipcRenderer.send('subtitle:dragEnd'),
   reportSubtitleActionsRect: (rect) => ipcRenderer.send('subtitle:setActionsRect', rect),
   setSubtitleInteracting: (active) => ipcRenderer.send('subtitle:setInteracting', active),
   showSubtitleContextMenu: (prefs) => ipcRenderer.send('subtitle:contextMenu', prefs),
+  syncSubtitlePrefs: (prefs) => ipcRenderer.send('subtitle:syncPrefs', prefs),
   setSubtitleIgnoreMouse: (ignore) => ipcRenderer.send('subtitle:setIgnoreMouse', ignore),
   setSubtitleLocked: (locked) => ipcRenderer.send('subtitle:setLocked', locked),
   launchWork: (workId, options) => ipcRenderer.invoke('work:launch', workId, options),
+  getSoftDenchiStatus: () => ipcRenderer.invoke('softdenchi:status'),
+  installSoftDenchiRuntime: () => ipcRenderer.invoke('softdenchi:install'),
+  openSoftDenchiMeter: () => ipcRenderer.invoke('softdenchi:openMeter'),
+  fetchWorkActivationKey: (workId, forceRefresh) =>
+    ipcRenderer.invoke('work:fetchActivationKey', workId, forceRefresh),
+  saveWorkActivationKey: (workId, input) =>
+    ipcRenderer.invoke('work:saveActivationKey', workId, input),
   createDesktopShortcut: (workId) => ipcRenderer.invoke('work:createDesktopShortcut', workId),
   getSaveVaultInfo: (workId) => ipcRenderer.invoke('saves:info', workId),
   syncSavesToVault: (workId) => ipcRenderer.invoke('saves:backup', workId),
@@ -239,6 +253,24 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, locale: AppLocale) => cb(locale);
     ipcRenderer.on('settings:localeChanged', listener);
     return () => ipcRenderer.removeListener('settings:localeChanged', listener);
+  },
+  onAppUpdateProgress: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, ev: AppUpdateProgressEvent) => cb(ev);
+    ipcRenderer.on('app:updateProgress', listener);
+    return () => ipcRenderer.removeListener('app:updateProgress', listener);
+  },
+  onAppToast: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, message: string) => cb(message);
+    ipcRenderer.on('app:toast', listener);
+    return () => ipcRenderer.removeListener('app:toast', listener);
+  },
+  onMainWindowActivated: (cb) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      payload: { loggedIn: boolean; switchedAccount?: boolean }
+    ) => cb(payload);
+    ipcRenderer.on('window:mainActivated', listener);
+    return () => ipcRenderer.removeListener('window:mainActivated', listener);
   }
 };
 

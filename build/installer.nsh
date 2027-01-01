@@ -7,9 +7,12 @@ Var DownloadDirDialog
 Var DownloadDirInput
 Var DownloadDirBrowseBtn
 Var DownloadDir
+Var SoftDenchiCheckbox
+Var InstallSoftDenchi
 
 !macro customInit
   StrCpy $DownloadDir "$PROFILE\Downloads\DLbox"
+  StrCpy $InstallSoftDenchi "1"
 !macroend
 
 !macro customPageAfterChangeDir
@@ -17,6 +20,10 @@ Var DownloadDir
 !macroend
 
 Function DownloadDirPageCreate
+  ${If} ${Silent}
+    Abort
+  ${EndIf}
+
   ${If} $DownloadDir == ""
     StrCpy $DownloadDir "$PROFILE\Downloads\DLbox"
   ${EndIf}
@@ -63,6 +70,20 @@ Function DownloadDirPageCreate
   Pop $DownloadDirBrowseBtn
   ${NSD_OnClick} $DownloadDirBrowseBtn DownloadDirBrowseClick
 
+  ${If} $LANGUAGE == 2052
+    ${NSD_CreateCheckbox} 0 74u 100% 18u "同时安装 ソフト電池 (SoftDenchi) 运行库（运行部分 DLsite 商业游戏需要）"
+  ${ElseIf} $LANGUAGE == 1028
+    ${NSD_CreateCheckbox} 0 74u 100% 18u "同時安裝 ソフト電池 (SoftDenchi) 執行環境（執行部分 DLsite 商業遊戲需要）"
+  ${ElseIf} $LANGUAGE == 1041
+    ${NSD_CreateCheckbox} 0 74u 100% 18u "ソフト電池ランタイムを同時にインストールする（商業PCゲームの起動に必要）"
+  ${Else}
+    ${NSD_CreateCheckbox} 0 74u 100% 18u "Also install SoftDenchi Runtime (required by some DLsite commercial games)"
+  ${EndIf}
+  Pop $SoftDenchiCheckbox
+  ${If} $InstallSoftDenchi == "1"
+    ${NSD_Check} $SoftDenchiCheckbox
+  ${EndIf}
+
   nsDialogs::Show
 FunctionEnd
 
@@ -91,13 +112,25 @@ Function DownloadDirPageLeave
   ${If} $0 != ""
     StrCpy $DownloadDir "$0"
   ${EndIf}
+  ${NSD_GetState} $SoftDenchiCheckbox $1
+  ${If} $1 == ${BST_CHECKED}
+    StrCpy $InstallSoftDenchi "1"
+  ${Else}
+    StrCpy $InstallSoftDenchi "0"
+  ${EndIf}
 FunctionEnd
 
 !macro customInstall
-  ${If} $DownloadDir != ""
-    CreateDirectory "$DownloadDir"
-    WriteINIStr "$INSTDIR\installer-prefs.ini" "Installer" "DownloadDir" "$DownloadDir"
+  ${IfNot} ${Silent}
+    ${If} $DownloadDir != ""
+      CreateDirectory "$DownloadDir"
+      WriteINIStr "$INSTDIR\installer-prefs.ini" "Installer" "DownloadDir" "$DownloadDir"
+    ${EndIf}
+    WriteINIStr "$INSTDIR\installer-prefs.ini" "Installer" "LanguageId" "$LANGUAGE"
+    ${If} $InstallSoftDenchi == "1"
+      IfFileExists "$INSTDIR\resources\softdenchi\sdrt5080_x64.msi" 0 +2
+        ExecWait '"$SYSDIR\msiexec.exe" /i "$INSTDIR\resources\softdenchi\sdrt5080_x64.msi" /qb /norestart'
+    ${EndIf}
   ${EndIf}
-  WriteINIStr "$INSTDIR\installer-prefs.ini" "Installer" "LanguageId" "$LANGUAGE"
 !macroend
 !endif

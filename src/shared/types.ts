@@ -50,6 +50,46 @@ export interface DlcDiscoveryResult {
   itemsByParent: Record<string, UnownedDlcRecord[]>;
 }
 
+export interface WorkDetailMeta {
+  makerId?: string;
+  seriesId?: string;
+  seriesName?: string;
+  cienUrl?: string;
+  ageRating?: 'r18' | 'all';
+  releaseDate?: string;
+  rateAverage?: number;
+  ratingCheckedAt?: string;
+  creators?: { role: string; names: string[] }[];
+  detailedTags?: StoreWorkTag[];
+  updates?: StoreWorkUpdateEntry[];
+  fetchedAt?: string;
+  serialKey?: string;
+  serialKeyLabel?: string;
+  serialKeyCheckedAt?: string;
+  activationDone?: boolean;
+  requiresSoftDenchi?: boolean;
+  drmKind?: 'playdrm' | 'softdenchi' | 'none';
+}
+
+export interface SoftDenchiStatus {
+  installed: boolean;
+  bundledAvailable: boolean;
+  version?: string;
+  meterPath?: string;
+  installDir?: string;
+}
+
+export interface WorkActivationInfo {
+  ok: boolean;
+  serialKey: string;
+  serialKeyLabel?: string;
+  activationDone: boolean;
+  requiresSoftDenchi: boolean;
+  softDenchiInstalled: boolean;
+  source: 'cache' | 'dlsite' | 'manual' | 'none';
+  message?: string;
+}
+
 export interface WorkRecord {
   workId: string;
   title: string;
@@ -79,6 +119,8 @@ export interface WorkRecord {
   parentWorkId?: string;
   versions?: WorkVersionSlot[];
   fileSize?: string;
+  purchasedAt?: string;
+  detailMeta?: WorkDetailMeta;
   createdAt: string;
 }
 
@@ -222,14 +264,40 @@ export interface UpdateCheckResult {
   error?: string;
 }
 
+export type AppInstallMode = 'nsis' | 'portable' | 'dev';
+
 export interface AppUpdateCheckResult {
   ok: boolean;
   currentVersion: string;
   latestVersion?: string;
+  tagName?: string;
   hasUpdate: boolean;
   releaseUrl: string;
   releaseName?: string;
+  releaseNotes?: string;
   publishedAt?: string;
+  installMode?: AppInstallMode;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  error?: string;
+}
+
+export interface AppUpdateDownloadRequest {
+  downloadUrl: string;
+  latestVersion: string;
+  assetName?: string;
+  assetSize?: number;
+  installMode?: AppInstallMode;
+}
+
+export interface AppUpdateProgressEvent {
+  stage: 'idle' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'error' | 'cancelled';
+  percent: number;
+  receivedBytes?: number;
+  totalBytes?: number;
+  speedBps?: number;
+  message: string;
   error?: string;
 }
 
@@ -447,6 +515,8 @@ export interface StoreWorkDetail {
   tags?: StoreWorkTag[];
   seriesId?: string;
   seriesName?: string;
+  cienUrl?: string;
+  ageRating?: 'r18' | 'all';
   sections: StoreWorkContentSection[];
   updates?: StoreWorkUpdateEntry[];
   reviews?: StoreWorkReview[];
@@ -466,6 +536,11 @@ export interface StoreWorkDetail {
   rateAverage?: number;
   rateCount?: number;
   reviewCount?: number;
+  price?: number;
+  officialPrice?: number;
+  priceCny?: number;
+  officialPriceCny?: number;
+  discountRate?: number;
 }
 
 export interface StoreCampaignBanner {
@@ -701,6 +776,7 @@ export interface MediaViewerPayload {
   coverUrl?: string;
   items: PlayTreeNode[];
   initialIndex: number;
+  initialTimeSec?: number;
 }
 
 export interface SubtitlePrefs {
@@ -747,6 +823,10 @@ export interface DlsiteClientApi {
   testProxyConnection: () => Promise<{ ok: boolean; status?: number; message: string }>;
   getAppVersion: () => Promise<string>;
   checkAppUpdate: () => Promise<AppUpdateCheckResult>;
+  downloadAndInstallAppUpdate: (
+    payload: AppUpdateDownloadRequest
+  ) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  cancelAppUpdateDownload: () => Promise<{ ok: boolean }>;
   pickFile: (title: string, filters?: { name: string; extensions: string[] }[]) => Promise<string | null>;
   pickFolder: (title: string) => Promise<string | null>;
   openPath: (targetPath: string) => Promise<string>;
@@ -764,6 +844,7 @@ export interface DlsiteClientApi {
   toggleMaximizeWindow: () => Promise<void>;
   closeCurrentWindow: () => Promise<void>;
   syncOwnedLibrary: () => Promise<{ added: number; updated: number; total: number; message: string }>;
+  hydrateLibraryPlayMeta: () => Promise<{ updated: number }>;
 
   // Native Store & Ci-en & Account views
   fetchStoreHome: (site: StoreSite, floor?: StoreFloor) => Promise<StoreHomeData>;
@@ -847,11 +928,13 @@ export interface DlsiteClientApi {
 
   // Library
   listWorks: () => Promise<WorkRecord[]>;
+  touchWorkLastPlayed: (workId: string) => Promise<void>;
   importLocalWork: (input: ImportLocalWorkInput) => Promise<WorkRecord>;
   matchLocalFolder: (folderPath: string) => Promise<LocalFolderMatchResult | null>;
   setWorkCover: (workId: string, options: { filePath?: string; rjId?: string }) => Promise<WorkRecord>;
   getDiscoveredDlcs: () => Promise<Record<string, UnownedDlcRecord[]>>;
   scanUnownedDlcs: () => Promise<DlcDiscoveryResult>;
+  scanUnownedDlcsForWork: (workId: string) => Promise<DlcDiscoveryResult>;
   setWorkParent: (workId: string, parentWorkId: string) => Promise<WorkRecord>;
   addWorkVersion: (workId: string, folderPath: string, label?: string) => Promise<WorkRecord>;
   switchWorkVersion: (workId: string, versionId: string) => Promise<WorkRecord>;
@@ -937,17 +1020,31 @@ export interface DlsiteClientApi {
   focusSubtitleWork: () => void;
   moveSubtitleWindow: (dx: number, dy: number) => void;
   startSubtitleDrag: () => void;
-  updateSubtitleDrag: () => void;
+  updateSubtitleDrag: () => Promise<void>;
   endSubtitleDrag: () => void;
   reportSubtitleActionsRect: (rect: SubtitleActionsRect | null) => void;
   setSubtitleInteracting: (active: boolean) => void;
   showSubtitleContextMenu: (prefs: SubtitlePrefs) => void;
+  syncSubtitlePrefs: (prefs: SubtitlePrefs) => void;
   setSubtitleIgnoreMouse: (ignore: boolean) => void;
   setSubtitleLocked: (locked: boolean) => void;
   launchWork: (
     workId: string,
-    options?: { forceLocaleEmulator?: boolean }
-  ) => Promise<{ ok: boolean; message: string }>;
+    options?: { forceLocaleEmulator?: boolean; skipSoftDenchiCheck?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    copiedSerialKey?: boolean;
+    needsSoftDenchi?: boolean;
+  }>;
+  getSoftDenchiStatus: () => Promise<SoftDenchiStatus>;
+  installSoftDenchiRuntime: () => Promise<{ ok: boolean; message: string; status: SoftDenchiStatus }>;
+  openSoftDenchiMeter: () => Promise<{ ok: boolean; message: string }>;
+  fetchWorkActivationKey: (workId: string, forceRefresh?: boolean) => Promise<WorkActivationInfo>;
+  saveWorkActivationKey: (
+    workId: string,
+    input: { serialKey?: string; activationDone?: boolean }
+  ) => Promise<WorkActivationInfo>;
   createDesktopShortcut: (workId: string) => Promise<{ ok: boolean; message: string }>;
   getSaveVaultInfo: (workId: string) => Promise<SaveVaultInfo>;
   syncSavesToVault: (workId: string) => Promise<{ ok: boolean; message: string }>;
@@ -971,4 +1068,9 @@ export interface DlsiteClientApi {
   onSubtitleVisibilityChange: (cb: (open: boolean) => void) => () => void;
   onSubtitleHoverZone: (cb: (zone: 'none' | 'window' | 'actions') => void) => () => void;
   onLocaleChanged: (cb: (locale: AppLocale) => void) => () => void;
+  onAppUpdateProgress: (cb: (event: AppUpdateProgressEvent) => void) => () => void;
+  onAppToast: (cb: (message: string) => void) => () => void;
+  onMainWindowActivated: (
+    cb: (payload: { loggedIn: boolean; switchedAccount?: boolean }) => void
+  ) => () => void;
 }

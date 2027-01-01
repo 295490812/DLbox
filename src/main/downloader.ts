@@ -75,14 +75,75 @@ const IGNORED_EXE_PATTERNS = [
   /setup/i,
   /install/i,
   /config/i,
+  /reset/i,
+  /opensave/i,
+  /savefolder/i,
+  /savedir/i,
+  /manual/i,
+  /readme/i,
+  /updater/i,
+  /repair/i,
   /crash/i,
   /unitycrashhandler/i,
   /leproc/i,
-  /vc_redist/i,
+  /vc_?redist/i,
   /dxsetup/i,
+  /dxweb/i,
+  /dotnet/i,
+  /directx/i,
   /notification/i,
-  /helper/i
+  /helper/i,
+  /benchmark/i,
+  /softdenchi/i,
+  /^sdrt/i,
+  /sdmeter/i,
+  /viewer/i
 ];
+
+export function isIgnoredAuxiliaryExe(fileName: string): boolean {
+  return IGNORED_EXE_PATTERNS.some((re) => re.test(fileName));
+}
+
+/**
+ * Detects DLsite PlayDRM-wrapped executables via EISYS Inc. / infra@dlsite.com
+ * Authenticode certificate markers near the end of the PE binary.
+ */
+export function hasPlayDrmSignature(exePath: string): boolean {
+  if (!exePath || !fs.existsSync(exePath)) return false;
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(exePath);
+    if (!stat.isFile() || stat.size < 65536) return false;
+    const tailLen = Math.min(stat.size, 256 * 1024);
+    const tail = Buffer.alloc(tailLen);
+    fd = fs.openSync(exePath, 'r');
+    fs.readSync(fd, tail, 0, tailLen, stat.size - tailLen);
+    const text = tail.toString('latin1');
+    return text.includes('infra@dlsite.com') || /EISYS\s*Inc\.?/i.test(text);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function readAliceStartBootName(dir: string): string {
+  const iniPath = path.join(dir, 'AliceStart.ini');
+  if (!fs.existsSync(iniPath)) return '';
+  try {
+    const raw = fs.readFileSync(iniPath, 'latin1');
+    const m = raw.match(/^\s*BootName\s*=\s*"([^"]+)"/im);
+    return m?.[1]?.trim() || '';
+  } catch {
+    return '';
+  }
+}
 
 export function detectBestExecutable(installDir: string): string {
   if (!fs.existsSync(installDir)) return '';
@@ -91,24 +152,74 @@ export function detectBestExecutable(installDir: string): string {
 
   const walk = (dir: string, depth: number) => {
     if (depth > 4) return;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const aliceBootName = readAliceStartBootName(dir).toLowerCase();
+    const dirNameClean = path
+      .basename(dir)
+      .toLowerCase()
+      .replace(/[_\-\s]+(?:cn|jp|en|chs|cht|ver[\d.]+|v[\d.]+)$/i, '')
+      .replace(/[^a-z0-9\u3040-\u9fff]/g, '');
+
+    // Collect companion game data archive stems in this directory (e.g. Rance10.ain, data.xp3, Game.rgss3a)
+    const dataStems = new Set<string>();
+    for (const e of entries) {
+      if (e.isFile() && /\.(?:ain|xp3|pck|rgss3a|rgss2a|rgssad|arc|pak|afa|wolf)$/i.test(e.name)) {
+        dataStems.add(e.name.replace(/\.[^.]+$/, '').toLowerCase());
+      }
+    }
+
+    for (const entry of entries) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full, depth + 1);
       } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.exe')) {
-        if (IGNORED_EXE_PATTERNS.some((re) => re.test(entry.name))) continue;
+        if (isIgnoredAuxiliaryExe(entry.name)) continue;
         let score = 10 - depth * 2;
         const lower = entry.name.toLowerCase();
-        if (lower === 'game.exe') score += 100;
+        const stem = lower.replace(/\.exe$/i, '');
+        const stemClean = stem.replace(/[^a-z0-9\u3040-\u9fff]/g, '');
+
+        if (lower === 'startup.exe' && hasPlayDrmSignature(full)) {
+          // DLsite PlayDRM titles MUST be launched via startup.exe; direct game exe triggers "Not Authorized"
+          score += 450;
+        }
+        if (aliceBootName && (stem === aliceBootName || lower === `${aliceBootName}.exe`)) {
+          score += 220;
+        }
+        if (dataStems.has(stem)) {
+          score += 95;
+        }
+        if (dirNameClean.length >= 3 && stemClean.length >= 3 && (dirNameClean.includes(stemClean) || stemClean.includes(dirNameClean))) {
+          score += 55;
+        }
+
+        if (lower === 'game.exe' || lower === 'gamepro.exe') score += 100;
         else if (lower === 'start.exe' || lower === 'play.exe') score += 60;
+        else if (lower === 'startup.exe' || lower === 'launcher.exe') score += 20;
         else if (lower.includes('game')) score += 30;
+
+        // Slightly favor real binaries over tiny 100KB helper tools
+        try {
+          const sz = fs.statSync(full).size;
+          if (sz >= 512 * 1024) score += 12;
+          if (sz >= 2 * 1024 * 1024) score += 8;
+        } catch {
+          // ignore
+        }
+
         candidates.push({ fullPath: full, depth, score });
       }
     }
   };
 
   walk(installDir, 0);
-  candidates.sort((a, b) => b.score - a.score);
+  candidates.sort((a, b) => b.score - a.score || a.depth - b.depth);
   return candidates[0]?.fullPath || '';
 }
 
@@ -124,28 +235,62 @@ function getSevenZipBinary(): string {
   return sevenBin.path7za;
 }
 
-export function extractArchive(
-  archivePath: string,
-  destDir: string,
-  onProgress?: (percent: number) => void
+function resolveRarCapableExtractor(): { kind: '7z' | 'unrar' | 'bandizip'; bin: string } | null {
+  const { sevenZipPath } = getSettings();
+  if (sevenZipPath && fs.existsSync(sevenZipPath) && !/7za\.exe$/i.test(sevenZipPath)) {
+    return { kind: '7z', bin: sevenZipPath };
+  }
+  const sevenZCandidates = [
+    'C:\\Program Files\\7-Zip\\7z.exe',
+    'C:\\Program Files (x86)\\7-Zip\\7z.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', '7-Zip', '7z.exe')
+  ];
+  for (const p of sevenZCandidates) {
+    if (p && fs.existsSync(p)) return { kind: '7z', bin: p };
+  }
+  const unrarCandidates = [
+    'C:\\Program Files\\WinRAR\\UnRAR.exe',
+    'C:\\Program Files (x86)\\WinRAR\\UnRAR.exe',
+    'C:\\Program Files\\WinRAR\\WinRAR.exe',
+    'C:\\Program Files (x86)\\WinRAR\\WinRAR.exe'
+  ];
+  for (const p of unrarCandidates) {
+    if (p && fs.existsSync(p)) return { kind: 'unrar', bin: p };
+  }
+  const bzCandidates = [
+    'C:\\Program Files\\Bandizip\\bz.exe',
+    'C:\\Program Files (x86)\\Bandizip\\bz.exe'
+  ];
+  for (const p of bzCandidates) {
+    if (p && fs.existsSync(p)) return { kind: 'bandizip', bin: p };
+  }
+  return null;
+}
+
+function spawnExtractor(
+  bin: string,
+  args: string[],
+  onProgress?: (percent: number) => void,
+  cwd?: string
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    fs.mkdirSync(destDir, { recursive: true });
-    const bin = getSevenZipBinary();
-    const child = spawn(bin, ['x', archivePath, `-o${destDir}`, '-y', '-bsp1'], {
-      windowsHide: true
+    const child = spawn(bin, args, {
+      windowsHide: true,
+      ...(cwd ? { cwd } : {})
     });
-
     let stderr = '';
-    child.stdout.on('data', (chunk: Buffer) => {
+    const parsePct = (chunk: Buffer) => {
+      if (!onProgress) return;
       const text = chunk.toString();
       const match = text.match(/(\d{1,3})%/);
-      if (match && onProgress) {
+      if (match) {
         onProgress(Math.min(100, Number(match[1])));
       }
-    });
+    };
+    child.stdout.on('data', parsePct);
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
+      parsePct(chunk);
     });
     child.on('error', (err) => reject(err));
     child.on('close', (code) => {
@@ -153,6 +298,61 @@ export function extractArchive(
       else reject(new Error(`解压失败 (退出码 ${code}): ${stderr.slice(0, 300)}`));
     });
   });
+}
+
+export async function extractArchive(
+  archivePath: string,
+  destDir: string,
+  onProgress?: (percent: number) => void
+): Promise<void> {
+  fs.mkdirSync(destDir, { recursive: true });
+  const isRarOrSplitSfx = /\.(?:rar|part0*1\.exe)$/i.test(archivePath);
+
+  if (isRarOrSplitSfx) {
+    const rarTool = resolveRarCapableExtractor();
+    if (rarTool) {
+      if (rarTool.kind === '7z') {
+        await spawnExtractor(rarTool.bin, ['x', archivePath, `-o${destDir}`, '-y', '-bsp1'], onProgress);
+        return;
+      }
+      if (rarTool.kind === 'unrar') {
+        const destWithSep = destDir.endsWith(path.sep) ? destDir : `${destDir}${path.sep}`;
+        await spawnExtractor(rarTool.bin, ['x', '-o+', '-y', archivePath, destWithSep], onProgress);
+        return;
+      }
+      if (rarTool.kind === 'bandizip') {
+        await spawnExtractor(rarTool.bin, ['x', '-y', '-cp:932', `-o:${destDir}`, archivePath], onProgress);
+        return;
+      }
+    }
+
+    // Zero-dependency fallback for DLsite self-extracting WinRAR SFX (.part1.exe)
+    if (/\.part0*1\.exe$/i.test(archivePath)) {
+      await spawnExtractor(
+        archivePath,
+        ['-s', '-y', `-d${destDir}`],
+        onProgress,
+        path.dirname(archivePath)
+      );
+      return;
+    }
+
+    throw new Error('该作品为 RAR 压缩包，内置精简解压器不支持 RAR，请安装 7-Zip 或 WinRAR（或在设置中指定 7z.exe 路径）后重试。');
+  }
+
+  const bin = getSevenZipBinary();
+  const isZip = /\.zip$/i.test(archivePath);
+  if (isZip) {
+    // Use CP932 (Shift-JIS) for legacy non-UTF-8 Japanese ZIP archives so filenames never turn into mojibake.
+    // 7-Zip still honors the UTF-8 flag when present, so Chinese/UTF-8 ZIP archives remain unaffected.
+    try {
+      await spawnExtractor(bin, ['x', '-mcp=932', archivePath, `-o${destDir}`, '-y', '-bsp1'], onProgress);
+      return;
+    } catch {
+      // Fallback without -mcp in case a custom legacy 7z binary doesn't support -mcp
+    }
+  }
+  await spawnExtractor(bin, ['x', archivePath, `-o${destDir}`, '-y', '-bsp1'], onProgress);
 }
 
 function emitProgress(win: BrowserWindow | null, event: DownloadProgressEvent): void {
@@ -273,48 +473,76 @@ function openProxiedRequest(
   });
 }
 
+function extractSplitPartNumber(urlStr: string): number | null {
+  const m = urlStr.match(/\/(?:number|file_num)\/(\d+)(?:\/|\.html|$|\?)/i) ||
+    urlStr.match(/[?&](?:number|file_num)=(\d+)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 function parseDownloadLinksFromHtml(html: string, baseUrl: string, workId: string): string[] {
-  const found: string[] = [];
+  const wid = workId.toUpperCase();
+  const baseNoQuery = baseUrl.split('?')[0].replace(/\/+$/, '').toLowerCase();
+  const rawLinks: string[] = [];
   const seen = new Set<string>();
-  const addUrl = (raw: string) => {
-    const cleaned = raw.replace(/&amp;/g, '&').trim();
-    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('javascript:')) return;
+
+  const hrefRe = /href=["']([^"']+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hrefRe.exec(html)) !== null) {
+    const cleaned = m[1].replace(/&amp;/g, '&').trim();
+    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('javascript:')) continue;
     try {
       const abs = new URL(cleaned, baseUrl).toString();
-      if (abs === baseUrl || seen.has(abs)) return;
+      if (seen.has(abs)) continue;
       seen.add(abs);
-      found.push(abs);
+      rawLinks.push(abs);
     } catch {
       // ignore invalid url
     }
-  };
-
-  // 1) DLsite split-volume links (e.g. /maniax/download/split/=/product_id/RJ.../file_num/1)
-  const splitRe = /href=["']([^"']*\/download\/split\/[^"']+)["']/gi;
-  let m: RegExpExecArray | null;
-  while ((m = splitRe.exec(html)) !== null) {
-    addUrl(m[1]);
   }
-  if (found.length > 0) return found;
 
-  // 2) Direct download.dlsite.com archive/part links
-  const directRe = /href=["']([^"']*download\.dlsite\.com[^"']+)["']/gi;
-  while ((m = directRe.exec(html)) !== null) {
-    addUrl(m[1]);
-  }
-  if (found.length > 0) return found;
-
-  // 3) Alternate download links referencing this workId
-  const altRe = new RegExp(
-    `href=["']([^"']*\\/download\\/[^"']*${workId}[^"']*)["']`,
-    'gi'
-  );
-  while ((m = altRe.exec(html)) !== null) {
-    if (!/\/download\/=\/product_id\//i.test(m[1])) {
-      addUrl(m[1]);
+  // 1) DLsite official split-volume part links:
+  //    e.g. /maniax/download/=/number/1/product_id/RJ381473.html
+  //    or   /maniax/download/=/product_id/RJ381473/number/1.html
+  //    or   /maniax/download/split/.../file_num/1
+  const numberedParts: Array<{ part: number; url: string }> = [];
+  const seenParts = new Set<number>();
+  for (const abs of rawLinks) {
+    if (!/\/download\//i.test(abs)) continue;
+    if (/[?&]locale=/i.test(abs)) continue;
+    if (wid && !abs.toUpperCase().includes(wid)) continue;
+    const partNum = extractSplitPartNumber(abs);
+    if (partNum !== null && !seenParts.has(partNum)) {
+      seenParts.add(partNum);
+      numberedParts.push({ part: partNum, url: abs });
     }
   }
-  return found;
+  if (numberedParts.length > 0) {
+    numberedParts.sort((a, b) => a.part - b.part);
+    return numberedParts.map((p) => p.url);
+  }
+
+  // 2) Direct download.dlsite.com binary links
+  const directLinks = rawLinks.filter(
+    (u) => /download\.dlsite\.com/i.test(u) && !/[?&]locale=/i.test(u)
+  );
+  if (directLinks.length > 0) return directLinks;
+
+  // 3) Fallback download links referencing this workId, strictly excluding the split index HTML page itself & locale switches
+  return rawLinks.filter((abs) => {
+    if (!/\/download\//i.test(abs)) return false;
+    if (/[?&]locale=/i.test(abs)) return false;
+    if (wid && !abs.toUpperCase().includes(wid)) return false;
+    if (/\/download\/split\/=\/product_id\//i.test(abs) && extractSplitPartNumber(abs) === null) {
+      return false;
+    }
+    if (/\/download\/=\/product_id\/[^/]+\.html$/i.test(abs.split('?')[0])) {
+      return false;
+    }
+    const noQuery = abs.split('?')[0].replace(/\/+$/, '').toLowerCase();
+    return noQuery !== baseNoQuery;
+  });
 }
 
 async function streamSingleUrlViaSession(
@@ -547,13 +775,26 @@ async function downloadFileViaElectronSession(
       let totalDownloaded = 0;
       let allOk = true;
       for (let i = 0; i < subLinks.length; i++) {
-        const partLabel = subLinks.length > 1 ? `分卷 ${i + 1}/${subLinks.length}` : undefined;
+        const partCount = subLinks.length;
+        const partLabel = partCount > 1 ? `分卷 ${i + 1}/${partCount}` : undefined;
+        const fallbackPartName =
+          partCount > 1
+            ? `${fallbackId}.part${i + 1}${i === 0 ? '.exe' : '.rar'}`
+            : `${fallbackId}.zip`;
         const partRes = await streamSingleUrlViaSession(
           subLinks[i],
           downloadsDir,
-          `${fallbackId}.part${i + 1}.rar`,
+          fallbackPartName,
           finalUrl,
-          (rec, tot) => onProgress(rec, tot, partLabel),
+          (rec, tot) => {
+            if (partCount > 1 && tot > 0) {
+              const partFrac = Math.min(1, rec / tot);
+              const overallPct = Math.round(((i + partFrac) / partCount) * 1000);
+              onProgress(overallPct, 1000, partLabel);
+            } else {
+              onProgress(rec, tot, partLabel);
+            }
+          },
           pauseGate
         );
         if (!partRes.ok) {
@@ -705,15 +946,29 @@ async function downloadWorkViaDlsitePlay(
       const pageState = (await hidden.webContents
         .executeJavaScript(`
           (function(wid) {
+            const widUp = String(wid || '').toUpperCase();
             const hrefs = Array.from(document.querySelectorAll('a[href]'))
               .map((a) => a.href)
-              .filter(Boolean);
-            const splitLinks = hrefs.filter((h) => /\\/download\\/split\\//i.test(h));
-            const directLinks = hrefs.filter((h) => /download\\.dlsite\\.com/i.test(h));
+              .filter(Boolean)
+              .filter((h) => !/[?&]locale=/i.test(h));
+            const numberedMap = new Map();
+            for (const h of hrefs) {
+              if (!/\\/download\\//i.test(h)) continue;
+              if (widUp && !h.toUpperCase().includes(widUp)) continue;
+              const m = h.match(/\\/(?:number|file_num)\\/(\\d+)(?:\\/|\\.html|$|\\?)/i) || h.match(/[?&](?:number|file_num)=(\\d+)/i);
+              if (m) {
+                const n = Number(m[1]);
+                if (!numberedMap.has(n)) numberedMap.set(n, h);
+              }
+            }
+            const splitLinks = Array.from(numberedMap.entries())
+              .sort((a, b) => a[0] - b[0])
+              .map((e) => e[1]);
+            const directLinks = Array.from(new Set(hrefs.filter((h) => /download\\.dlsite\\.com/i.test(h))));
             return {
               url: location.href,
-              splitLinks: Array.from(new Set(splitLinks)),
-              directLinks: Array.from(new Set(directLinks))
+              splitLinks,
+              directLinks
             };
           })(${JSON.stringify(workId)})
         `)
@@ -736,13 +991,26 @@ async function downloadWorkViaDlsitePlay(
         let totalDownloaded = 0;
         let allOk = true;
         for (let i = 0; i < subLinks.length; i++) {
-          const partLabel = subLinks.length > 1 ? `分卷 ${i + 1}/${subLinks.length}` : undefined;
+          const partCount = subLinks.length;
+          const partLabel = partCount > 1 ? `分卷 ${i + 1}/${partCount}` : undefined;
+          const fallbackPartName =
+            partCount > 1
+              ? `${workId}.part${i + 1}${i === 0 ? '.exe' : '.rar'}`
+              : `${workId}.zip`;
           const partRes = await streamSingleUrlViaSession(
             subLinks[i],
             downloadsDir,
-            `${workId}.part${i + 1}.rar`,
+            fallbackPartName,
             pageState?.url || `https://play.dlsite.com/work/${workId}`,
-            (rec, tot) => onProgress(rec, tot, partLabel),
+            (rec, tot) => {
+              if (partCount > 1 && tot > 0) {
+                const partFrac = Math.min(1, rec / tot);
+                const overallPct = Math.round(((i + partFrac) / partCount) * 1000);
+                onProgress(overallPct, 1000, partLabel);
+              } else {
+                onProgress(rec, tot, partLabel);
+              }
+            },
             pauseGate
           );
           if (!partRes.ok) {
@@ -1059,7 +1327,7 @@ export async function installOrUpdateWork(
 
     const exePath = detectBestExecutable(installDir);
     const detectedSave = detectGameSaveLocation(installDir, exePath);
-    const isStandardDlsiteId = /^[RVB]J\d{6,8}$/i.test(id);
+    const isStandardDlsiteId = /^[RVB]J\d{6,9}$/i.test(id);
     const meta = isStandardDlsiteId
       ? await fetchWorkMetadata(id).catch(() => ({ workId: id, remoteUpdatedAt: work.remoteUpdatedAt }))
       : { workId: id, remoteUpdatedAt: work.remoteUpdatedAt };

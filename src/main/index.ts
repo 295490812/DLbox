@@ -19,6 +19,8 @@ import type {
   AppLocale,
   AppSettings,
   AppUpdateCheckResult,
+  AppUpdateDownloadRequest,
+  AppUpdateProgressEvent,
   CienFeedMode,
   DownloadTrialInput,
   GameScreenshotItem,
@@ -50,9 +52,11 @@ import {
   getWork,
   initDatabase,
   listWorks,
+  mergeWorkDetailMeta,
   saveLibraryCollections,
   saveSavedLoginCredentials,
   saveSettings,
+  touchWorkLastPlayed,
   upsertWork
 } from './db';
 import { fetchCienFeed } from './cien';
@@ -116,6 +120,7 @@ import {
   deletePlayPlaylist,
   fetchWorkMetadata,
   getLoginStatus,
+  hydrateLibraryPlayMeta,
   loginWithPassword,
   logoutDlsite,
   removeTrackFromPlayPlaylist,
@@ -160,6 +165,13 @@ import {
   unregisterDownloadController
 } from './downloader';
 import { launchWork } from './launcher';
+import {
+  fetchWorkActivationKey,
+  getSoftDenchiStatus,
+  installSoftDenchiRuntime,
+  openSoftDenchiMeter,
+  saveWorkActivationKey
+} from './softdenchi';
 import { backupSavesToVault, getSaveVaultInfo, restoreSavesBeforeLaunch } from './saveVault';
 import {
   copyLocalImageToCoverCache,
@@ -170,32 +182,16 @@ import {
   getCoversRootDir,
   mergeWorkVersionSlot
 } from './localMedia';
+import {
+  cancelAppUpdateDownload,
+  checkForAppUpdate,
+  downloadAndInstallAppUpdate
+} from './appUpdater';
 import { t as i18nT } from '../shared/i18n';
 
-const GITHUB_REPO_URL = 'https://github.com/295490812/DLbox';
-const GITHUB_RELEASES_API = 'https://api.github.com/repos/295490812/DLbox/releases/latest';
-const GITHUB_RELEASES_LIST_API = 'https://api.github.com/repos/295490812/DLbox/releases?per_page=1';
-
-function compareSemver(a: string, b: string): number {
-  const parse = (v: string) =>
-    v
-      .trim()
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length, 3);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da !== db) return da - db;
-  }
-  return 0;
-}
-
 let mainWindow: BrowserWindow | null = null;
+let mainWindowPreloadedOnly = false;
+let mainWindowReadyPromise: Promise<void> | null = null;
 let loginWindow: BrowserWindow | null = null;
 let mediaViewerWindow: BrowserWindow | null = null;
 let subtitleWindow: BrowserWindow | null = null;
@@ -204,11 +200,27 @@ let isAppQuitting = false;
 const externalVideoProcs = new Set<ChildProcess>();
 const mediaViewerSessions = new Map<string, MediaViewerPayload>();
 let latestSubtitleState: SubtitleOverlayState = { text: '', trackTitle: '', isPlaying: false };
+let latestSubtitlePrefs: SubtitlePrefs = {
+  opacity: 0.96,
+  activeColor: '#38bdf8',
+  baseColor: '#f1f5f9',
+  bgColor: 'rgba(10, 14, 24, 0.28)',
+  fontSize: 26,
+  locked: false,
+  disableSweep: false
+};
 let subtitleLocked = false;
 let subtitleHoverTimer: NodeJS.Timeout | null = null;
 let subtitleLastHoverZone: 'none' | 'window' | 'actions' = 'none';
 let subtitleIgnoreMouseActive = false;
-let subtitleDragOrigin: { cursorX: number; cursorY: number; winX: number; winY: number } | null = null;
+let subtitleDragOrigin: {
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+  lastX: number;
+  lastY: number;
+} | null = null;
 let subtitleActionsRect: SubtitleActionsRect | null = null;
 let subtitleInteracting = false;
 
@@ -223,10 +235,11 @@ function stopSubtitleHoverPolling(): void {
 }
 
 function syncSubtitleHoverZone(): void {
-  if (!subtitleWindow || subtitleWindow.isDestroyed() || !subtitleLocked) {
+  if (!subtitleWindow || subtitleWindow.isDestroyed()) {
     stopSubtitleHoverPolling();
     return;
   }
+  if (subtitleDragOrigin) return;
   const b = subtitleWindow.getBounds();
   const pt = screen.getCursorScreenPoint();
   const inWindow =
@@ -249,19 +262,33 @@ function syncSubtitleHoverZone(): void {
     }
   }
   const zone: 'none' | 'window' | 'actions' = inActions ? 'actions' : inWindow ? 'window' : 'none';
-  const shouldIgnore = zone !== 'actions';
 
-  if (shouldIgnore !== subtitleIgnoreMouseActive) {
-    subtitleIgnoreMouseActive = shouldIgnore;
-    if (shouldIgnore) {
-      subtitleWindow.setIgnoreMouseEvents(true, { forward: true });
-    } else {
-      subtitleWindow.setIgnoreMouseEvents(false);
+  if (subtitleLocked) {
+    const shouldIgnore = zone !== 'actions';
+    if (shouldIgnore !== subtitleIgnoreMouseActive) {
+      subtitleIgnoreMouseActive = shouldIgnore;
+      if (shouldIgnore) {
+        subtitleWindow.setIgnoreMouseEvents(true, { forward: true });
+      } else {
+        subtitleWindow.setIgnoreMouseEvents(false);
+      }
     }
+  } else if (subtitleIgnoreMouseActive) {
+    subtitleIgnoreMouseActive = false;
+    subtitleWindow.setIgnoreMouseEvents(false);
   }
+
   if (zone !== subtitleLastHoverZone) {
     subtitleLastHoverZone = zone;
     subtitleWindow.webContents.send('subtitle:hoverZone', zone);
+  }
+}
+
+function startSubtitleHoverPolling(): void {
+  if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+  syncSubtitleHoverZone();
+  if (!subtitleHoverTimer) {
+    subtitleHoverTimer = setInterval(syncSubtitleHoverZone, 60);
   }
 }
 
@@ -273,17 +300,10 @@ function applySubtitleLockState(locked: boolean): void {
     return;
   }
   if (!locked) {
-    stopSubtitleHoverPolling();
+    subtitleIgnoreMouseActive = false;
     subtitleWindow.setIgnoreMouseEvents(false);
-    subtitleWindow.webContents.send('subtitle:hoverZone', 'none');
-    return;
   }
-  subtitleIgnoreMouseActive = false;
-  subtitleLastHoverZone = 'none';
-  syncSubtitleHoverZone();
-  if (!subtitleHoverTimer) {
-    subtitleHoverTimer = setInterval(syncSubtitleHoverZone, 40);
-  }
+  startSubtitleHoverPolling();
 }
 
 function resolveAppIconPath(preferIco = true): string | undefined {
@@ -614,8 +634,22 @@ async function createLoginWindow(): Promise<void> {
 
   await loadRendererRoute(loginWindow, 'login');
 
+  // Preload the main window (home/store + library) silently in the background while user is at login
+  setTimeout(() => {
+    if (loginWindow && !loginWindow.isDestroyed() && !mainWindow) {
+      void preloadMainWindowInBackground();
+    }
+  }, 120);
+
   loginWindow.on('closed', () => {
     loginWindow = null;
+    // If user closed the login window without ever entering main window, destroy the hidden preloaded window so app quits cleanly
+    if (mainWindowPreloadedOnly && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindowPreloadedOnly = false;
+      mainWindowReadyPromise = null;
+      mainWindow.destroy();
+      mainWindow = null;
+    }
   });
 }
 
@@ -650,7 +684,7 @@ function openAuthPopupWindow(targetUrl: string, title: string): Promise<LoginRes
         const status = await getLoginStatus();
         if (status.loggedIn) {
           if (!authWin.isDestroyed()) authWin.close();
-          await createMainWindow('main-loggedin');
+          await createMainWindow('main-loggedin', true);
           if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
           finish({ ok: true, message: '登录成功' });
         }
@@ -671,7 +705,7 @@ function openAuthPopupWindow(targetUrl: string, title: string): Promise<LoginRes
       if (settled) return;
       const status = await getLoginStatus();
       if (status.loggedIn) {
-        await createMainWindow('main-loggedin');
+        await createMainWindow('main-loggedin', true);
         if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
         finish({ ok: true, message: '登录成功' });
       } else {
@@ -683,12 +717,105 @@ function openAuthPopupWindow(targetUrl: string, title: string): Promise<LoginRes
   });
 }
 
-async function createMainWindow(initialHash = 'main'): Promise<void> {
+function attachMainWindowLifecycle(win: BrowserWindow): void {
+  if (!app.isPackaged) {
+    win.webContents.on('did-finish-load', () => {
+      try {
+        const localHookPath = path.join(app.getAppPath(), 'scripts', 'dev-privacy-mask.local.js');
+        if (fs.existsSync(localHookPath)) {
+          const code = fs.readFileSync(localHookPath, 'utf8');
+          void win.webContents.executeJavaScript(code).catch(() => {});
+        }
+      } catch {
+        // Ignore local dev hook errors
+      }
+    });
+  }
+
+  win.on('close', (e) => {
+    if (!isAppQuitting && !mainWindowPreloadedOnly) {
+      e.preventDefault();
+      ensureTray();
+      win.hide();
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+      mainWindowPreloadedOnly = false;
+      mainWindowReadyPromise = null;
+    }
+    if (isAppQuitting) {
+      cleanupAuxiliaryWindowsAndPlayers();
+    }
+  });
+}
+
+async function preloadMainWindowInBackground(): Promise<void> {
+  if (mainWindow && !mainWindow.isDestroyed()) return;
+
+  const workArea = screen.getPrimaryDisplay().workAreaSize;
+  const winWidth = Math.min(1180, Math.max(960, workArea.width - 80));
+  const winHeight = Math.min(740, Math.max(620, workArea.height - 80));
+
+  const win = new BrowserWindow({
+    width: winWidth,
+    height: winHeight,
+    icon: resolveAppIconPath(true),
+    minWidth: 960,
+    minHeight: 620,
+    center: true,
+    show: false,
+    skipTaskbar: true,
+    frame: false,
+    backgroundColor: '#e8eef5',
+    title: 'DLbox',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true
+    }
+  });
+
+  mainWindow = win;
+  mainWindowPreloadedOnly = true;
+  attachMainWindowLifecycle(win);
+
+  const loadPromise = loadRendererRoute(win, 'main-preload').catch(() => {});
+  mainWindowReadyPromise = loadPromise;
+  await loadPromise;
+}
+
+async function createMainWindow(initialHash = 'main', switchedAccount = false): Promise<void> {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-    return;
+    if (mainWindowPreloadedOnly) {
+      if (mainWindowReadyPromise) {
+        await mainWindowReadyPromise;
+      }
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        // Fallback if destroyed while awaiting
+      } else {
+        mainWindowPreloadedOnly = false;
+        mainWindow.setSkipTaskbar(false);
+        ensureTray();
+        mainWindow.webContents.send('window:mainActivated', {
+          loggedIn: initialHash === 'main-loggedin',
+          switchedAccount
+        });
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        return;
+      }
+    } else {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      return;
+    }
   }
 
   const workArea = screen.getPrimaryDisplay().workAreaSize;
@@ -713,37 +840,12 @@ async function createMainWindow(initialHash = 'main'): Promise<void> {
       webviewTag: true
     }
   });
+  mainWindowPreloadedOnly = false;
+  mainWindowReadyPromise = null;
 
   ensureTray();
-  if (!app.isPackaged) {
-    mainWindow.webContents.on('did-finish-load', () => {
-      try {
-        const localHookPath = path.join(app.getAppPath(), 'scripts', 'dev-privacy-mask.local.js');
-        if (fs.existsSync(localHookPath)) {
-          const code = fs.readFileSync(localHookPath, 'utf8');
-          void mainWindow?.webContents.executeJavaScript(code).catch(() => {});
-        }
-      } catch {
-        // Ignore local dev hook errors
-      }
-    });
-  }
+  attachMainWindowLifecycle(mainWindow);
   await loadRendererRoute(mainWindow, initialHash);
-
-  mainWindow.on('close', (e) => {
-    if (!isAppQuitting) {
-      e.preventDefault();
-      ensureTray();
-      mainWindow?.hide();
-    }
-  });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-    if (isAppQuitting) {
-      cleanupAuxiliaryWindowsAndPlayers();
-    }
-  });
 }
 
 function registerIpcHandlers(): void {
@@ -783,120 +885,20 @@ function registerIpcHandlers(): void {
   ipcMain.handle('app:getVersion', () => app.getVersion());
 
   ipcMain.handle('app:checkUpdate', async (): Promise<AppUpdateCheckResult> => {
-    const currentVersion = app.getVersion();
-    const fallbackUrl = `${GITHUB_REPO_URL}/releases`;
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': `DLbox/${currentVersion}`
+    return checkForAppUpdate();
+  });
+
+  ipcMain.handle('app:downloadAndInstallUpdate', async (_e, payload: AppUpdateDownloadRequest) => {
+    const emitProgress = (ev: AppUpdateProgressEvent) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('app:updateProgress', ev);
+      }
     };
-    try {
-      // Prefer public Atom feed first — immune to GitHub REST API 60/hr IP rate limits (HTTP 403)
-      const atomRes = await net
-        .fetch(`${GITHUB_REPO_URL}/releases.atom`, {
-          headers: {
-            Accept: 'application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
-            'User-Agent': `DLbox/${currentVersion}`
-          }
-        })
-        .catch(() => null);
-      if (atomRes && atomRes.ok) {
-        const xml = await atomRes.text();
-        const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/i);
-        if (entryMatch) {
-          const entry = entryMatch[1];
-          const linkMatch = entry.match(/<link[^>]+href="([^"]+)"/i);
-          const tagFromLink = linkMatch?.[1]?.match(/\/releases\/tag\/([^/?#]+)/i)?.[1];
-          const idTag = entry.match(/<id>[^<]*\/([^/<]+)<\/id>/i)?.[1];
-          const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-          const updatedMatch = entry.match(/<updated>([^<]+)<\/updated>/i);
-          const rawTag = decodeURIComponent(tagFromLink || idTag || '').trim();
-          if (rawTag) {
-            const latestVersion = rawTag.replace(/^v/i, '');
-            const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-            return {
-              ok: true,
-              currentVersion,
-              latestVersion,
-              hasUpdate,
-              releaseUrl: linkMatch?.[1] || fallbackUrl,
-              releaseName: (titleMatch?.[1] || rawTag).trim(),
-              publishedAt: updatedMatch?.[1]?.trim()
-            };
-          }
-        } else if (/<feed[\s>]/i.test(xml)) {
-          return {
-            ok: true,
-            currentVersion,
-            latestVersion: currentVersion,
-            hasUpdate: false,
-            releaseUrl: fallbackUrl
-          };
-        }
-      }
+    return downloadAndInstallAppUpdate(payload, emitProgress, () => quitAppCleanly());
+  });
 
-      let res = await net.fetch(GITHUB_RELEASES_API, { headers });
-      let release: { tag_name?: string; html_url?: string; name?: string; published_at?: string } | null = null;
-
-      if (res.ok) {
-        release = (await res.json()) as {
-          tag_name?: string;
-          html_url?: string;
-          name?: string;
-          published_at?: string;
-        };
-      } else if (res.status === 404) {
-        res = await net.fetch(GITHUB_RELEASES_LIST_API, { headers });
-        if (res.ok) {
-          const list = (await res.json()) as Array<{
-            tag_name?: string;
-            html_url?: string;
-            name?: string;
-            published_at?: string;
-          }>;
-          release = list?.[0] ?? null;
-        }
-      }
-
-      if (!res.ok) {
-        return {
-          ok: false,
-          currentVersion,
-          hasUpdate: false,
-          releaseUrl: fallbackUrl,
-          error: `HTTP ${res.status}`
-        };
-      }
-
-      if (!release?.tag_name) {
-        return {
-          ok: true,
-          currentVersion,
-          latestVersion: currentVersion,
-          hasUpdate: false,
-          releaseUrl: fallbackUrl
-        };
-      }
-
-      const latestVersion = release.tag_name.replace(/^v/i, '');
-      const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-      return {
-        ok: true,
-        currentVersion,
-        latestVersion,
-        hasUpdate,
-        releaseUrl: release.html_url || fallbackUrl,
-        releaseName: release.name || release.tag_name,
-        publishedAt: release.published_at
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        currentVersion,
-        hasUpdate: false,
-        releaseUrl: fallbackUrl,
-        error: err instanceof Error ? err.message : String(err)
-      };
-    }
+  ipcMain.handle('app:cancelUpdateDownload', () => {
+    return cancelAppUpdateDownload();
   });
 
   ipcMain.handle('dialog:pickFile', async (e, title: string, filters?: { name: string; extensions: string[] }[]) => {
@@ -938,7 +940,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('dlsite:loginWithPassword', async (_e, loginId: string, password: string): Promise<LoginResult> => {
     const res = await loginWithPassword(loginId, password);
     if (res.ok) {
-      await createMainWindow('main-loggedin');
+      await createMainWindow('main-loggedin', true);
       void backfillCienCovers();
       if (loginWindow && !loginWindow.isDestroyed()) {
         loginWindow.close();
@@ -962,15 +964,18 @@ function registerIpcHandlers(): void {
     clearStoreCache();
     clearPlayRuntimeCaches();
     await logoutDlsite();
-    await createLoginWindow();
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.close();
+      mainWindowPreloadedOnly = false;
+      mainWindowReadyPromise = null;
+      mainWindow.destroy();
+      mainWindow = null;
     }
+    await createLoginWindow();
     return { ok: true };
   });
 
   ipcMain.handle('window:enterMain', async (_e, loggedIn: boolean) => {
-    await createMainWindow(loggedIn ? 'main-loggedin' : 'main-offline');
+    await createMainWindow(loggedIn ? 'main-loggedin' : 'main-offline', false);
     if (loginWindow && !loginWindow.isDestroyed()) {
       loginWindow.close();
     }
@@ -992,12 +997,26 @@ function registerIpcHandlers(): void {
     win?.close();
   });
 
-  ipcMain.handle('dlsite:syncOwned', (e) =>
-    syncOwnedLibrary((ev) => {
+  ipcMain.handle('dlsite:syncOwned', async (e) => {
+    const res = await syncOwnedLibrary((ev) => {
       if (!e.sender.isDestroyed()) {
         e.sender.send('library:syncProgress', ev);
       } else if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('library:syncProgress', ev);
+      }
+    });
+    // Non-blocking background hydration of full creators/series/localized tags/Ci-en via fast product.json
+    void hydrateLibraryPlayMeta((updatedWork) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', updatedWork);
+      }
+    }).catch(() => {});
+    return res;
+  });
+  ipcMain.handle('library:hydratePlayMeta', () =>
+    hydrateLibraryPlayMeta((updatedWork) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', updatedWork);
       }
     })
   );
@@ -1009,9 +1028,35 @@ function registerIpcHandlers(): void {
     (_e, site: StoreSite, mode: StoreFeedMode, query?: string, filters?: StoreSearchFilters) =>
       fetchStoreFeed(site, mode, query, filters)
   );
-  ipcMain.handle('store:workDetail', (_e, site: StoreSite, workId: string) =>
-    fetchStoreWorkDetail(site, workId)
-  );
+  ipcMain.handle('store:workDetail', async (_e, site: StoreSite, workId: string) => {
+    const detail = await fetchStoreWorkDetail(site, workId);
+    if (detail) {
+      const saved = mergeWorkDetailMeta(
+        workId,
+        {
+          makerId: detail.makerId,
+          seriesId: detail.seriesId,
+          seriesName: detail.seriesName,
+          cienUrl: detail.cienUrl,
+          ageRating: detail.ageRating,
+          releaseDate: detail.releaseDate,
+          rateAverage: detail.rateAverage,
+          creators: detail.creators,
+          detailedTags: detail.tags,
+          updates: Array.isArray(detail.updates) ? detail.updates.slice(0, 3) : undefined,
+          fetchedAt: new Date().toISOString()
+        },
+        {
+          fileSize: detail.fileSize,
+          circleName: detail.circleName
+        }
+      );
+      if (saved && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', saved);
+      }
+    }
+    return detail;
+  });
   ipcMain.handle('store:singleWork', (_e, site: StoreSite, workId: string) =>
     fetchSingleProduct(site, workId)
   );
@@ -1123,6 +1168,13 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('library:scanLocal', (_e, folderPath?: string) => scanLocalLibrary(folderPath));
   ipcMain.handle('library:list', () => listWorks());
+  ipcMain.handle('work:touchLastPlayed', (_e, workId: string) => {
+    if (!workId) return;
+    const saved = touchWorkLastPlayed(workId);
+    if (saved && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('work:updated', saved);
+    }
+  });
   ipcMain.handle('library:getCollections', () => getLibraryCollections());
   ipcMain.handle('library:saveCollections', (_e, collections: LibraryCollection[]) =>
     saveLibraryCollections(Array.isArray(collections) ? collections : [])
@@ -1376,6 +1428,9 @@ function registerIpcHandlers(): void {
       }
     })
   );
+  ipcMain.handle('library:scanUnownedDlcsForWork', (_e, workId: string) =>
+    scanUnownedDlcsForLibrary(undefined, workId)
+  );
 
   ipcMain.handle('library:addVersion', (_e, workId: string, folderPath: string, label?: string) => {
     const existing = getWork(workId);
@@ -1467,7 +1522,11 @@ function registerIpcHandlers(): void {
     ) => {
       const existing = getWork(workId);
       if (!existing) throw new Error('作品不存在');
-      return upsertWork({ workId, ...patch });
+      const saved = upsertWork({ workId, ...patch });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', saved);
+      }
+      return saved;
     }
   );
 
@@ -1595,8 +1654,30 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'work:launch',
-    (_e, workId: string, options?: { forceLocaleEmulator?: boolean }) =>
-      launchWork(workId, mainWindow, options)
+    (
+      _e,
+      workId: string,
+      options?: { forceLocaleEmulator?: boolean; skipSoftDenchiCheck?: boolean }
+    ) => launchWork(workId, mainWindow, options)
+  );
+  ipcMain.handle('softdenchi:status', () => getSoftDenchiStatus());
+  ipcMain.handle('softdenchi:install', () => installSoftDenchiRuntime());
+  ipcMain.handle('softdenchi:openMeter', () => openSoftDenchiMeter());
+  ipcMain.handle('work:fetchActivationKey', (_e, workId: string, forceRefresh?: boolean) =>
+    fetchWorkActivationKey(workId, Boolean(forceRefresh), (updated) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', updated);
+      }
+    })
+  );
+  ipcMain.handle(
+    'work:saveActivationKey',
+    (_e, workId: string, input: { serialKey?: string; activationDone?: boolean }) =>
+      saveWorkActivationKey(workId, input || {}, (updated) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('work:updated', updated);
+        }
+      })
   );
 
   ipcMain.handle('screenshots:list', (_e, workId: string) => {
@@ -1694,6 +1775,12 @@ function registerIpcHandlers(): void {
     return { ok: true, message: `已在桌面创建快捷方式：${safeName || work.workId}` };
   });
   ipcMain.handle('work:openMediaWindow', async (_e, payload: MediaViewerPayload) => {
+    if (payload.workId) {
+      const touched = touchWorkLastPlayed(payload.workId);
+      if (touched && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('work:updated', touched);
+      }
+    }
     const sessionId = `mv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     mediaViewerSessions.set(sessionId, payload);
     // Keep only the latest 10 sessions in memory
@@ -1855,40 +1942,57 @@ function registerIpcHandlers(): void {
       return { ok: true };
     }
     const { width: screenW, height: screenH } = screen.getPrimaryDisplay().workAreaSize;
-    const winW = Math.min(920, Math.max(600, Math.round(screenW * 0.56)));
-    const winH = 156;
+    const winW = Math.min(720, Math.max(460, Math.round(screenW * 0.42)));
+    const winH = 142;
     const x = Math.round((screenW - winW) / 2);
-    const y = Math.max(40, screenH - winH - 32);
+    const y = Math.max(40, screenH - winH - 36);
 
     subtitleWindow = new BrowserWindow({
       width: winW,
       height: winH,
       icon: resolveAppIconPath(true),
-      minWidth: 360,
-      minHeight: 108,
       x,
       y,
+      useContentSize: true,
       frame: false,
+      thickFrame: false,
       transparent: true,
       hasShadow: false,
+      roundedCorners: false,
       alwaysOnTop: true,
-      resizable: true,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
       skipTaskbar: false,
       backgroundColor: '#00000000',
       title: '桌面台本字幕',
       webPreferences: {
         preload: path.join(__dirname, '../preload/index.js'),
         contextIsolation: true,
-        nodeIntegration: false
+        nodeIntegration: false,
+        webgl: false,
+        spellcheck: false,
+        backgroundThrottling: false
       }
     });
     subtitleWindow.setAlwaysOnTop(true, 'screen-saver');
 
     await loadRendererRoute(subtitleWindow, 'subtitle-overlay');
+    startSubtitleHoverPolling();
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('subtitle:visibility', true);
     }
     rebuildTrayMenu(getSettings().locale || 'zh-cn');
+    subtitleWindow.on('system-context-menu', (event) => {
+      event.preventDefault();
+      if (!subtitleLocked) {
+        popupSubtitleContextMenu(latestSubtitlePrefs);
+      }
+    });
+    subtitleWindow.on('blur', () => {
+      subtitleDragOrigin = null;
+    });
     subtitleWindow.on('closed', () => {
       stopSubtitleHoverPolling();
       subtitleLocked = false;
@@ -1959,17 +2063,35 @@ function registerIpcHandlers(): void {
 
   ipcMain.on('subtitle:dragStart', () => {
     if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    const b = subtitleWindow.getBounds();
     const pt = screen.getCursorScreenPoint();
-    const [winX, winY] = subtitleWindow.getPosition();
-    subtitleDragOrigin = { cursorX: pt.x, cursorY: pt.y, winX, winY };
+    subtitleDragOrigin = {
+      offsetX: pt.x - b.x,
+      offsetY: pt.y - b.y,
+      width: b.width,
+      height: b.height,
+      lastX: b.x,
+      lastY: b.y
+    };
   });
 
-  ipcMain.on('subtitle:dragMove', () => {
+  ipcMain.handle('subtitle:dragStep', () => {
     if (!subtitleWindow || subtitleWindow.isDestroyed() || !subtitleDragOrigin) return;
     const pt = screen.getCursorScreenPoint();
-    const nx = Math.round(subtitleDragOrigin.winX + (pt.x - subtitleDragOrigin.cursorX));
-    const ny = Math.round(subtitleDragOrigin.winY + (pt.y - subtitleDragOrigin.cursorY));
-    subtitleWindow.setPosition(nx, ny);
+    const nx = Math.round(pt.x - subtitleDragOrigin.offsetX);
+    const ny = Math.round(pt.y - subtitleDragOrigin.offsetY);
+    if (nx === subtitleDragOrigin.lastX && ny === subtitleDragOrigin.lastY) return;
+    subtitleDragOrigin.lastX = nx;
+    subtitleDragOrigin.lastY = ny;
+    subtitleWindow.setBounds(
+      {
+        x: nx,
+        y: ny,
+        width: subtitleDragOrigin.width,
+        height: subtitleDragOrigin.height
+      },
+      false
+    );
   });
 
   ipcMain.on('subtitle:dragEnd', () => {
@@ -2012,11 +2134,13 @@ function registerIpcHandlers(): void {
     applySubtitleLockState(Boolean(locked));
   });
 
-  ipcMain.on('subtitle:contextMenu', (_e, prefs: SubtitlePrefs) => {
+  const popupSubtitleContextMenu = (prefs: SubtitlePrefs) => {
     if (!subtitleWindow || subtitleWindow.isDestroyed()) return;
+    latestSubtitlePrefs = { ...latestSubtitlePrefs, ...prefs };
     const loc = getSettings().locale || 'zh-cn';
     const tr = (s: string) => i18nT(loc, s);
     const sendPatch = (patch: Partial<SubtitlePrefs>) => {
+      latestSubtitlePrefs = { ...latestSubtitlePrefs, ...patch };
       if (subtitleWindow && !subtitleWindow.isDestroyed()) {
         subtitleWindow.webContents.send('subtitle:prefsChange', patch);
       }
@@ -2060,6 +2184,17 @@ function registerIpcHandlers(): void {
         click: () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('subtitle:togglePlay');
+          }
+        }
+      },
+      {
+        label: tr('打开当前作品'),
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+            mainWindow.webContents.send('subtitle:focusWork', latestSubtitleState.workId || '');
           }
         }
       },
@@ -2146,6 +2281,16 @@ function registerIpcHandlers(): void {
     ]);
 
     menu.popup({ window: subtitleWindow });
+  };
+
+  ipcMain.on('subtitle:syncPrefs', (_e, prefs: SubtitlePrefs) => {
+    if (prefs && typeof prefs === 'object') {
+      latestSubtitlePrefs = { ...latestSubtitlePrefs, ...prefs };
+    }
+  });
+
+  ipcMain.on('subtitle:contextMenu', (_e, prefs: SubtitlePrefs) => {
+    popupSubtitleContextMenu(prefs);
   });
 
   ipcMain.handle('saves:info', (_e, workId: string) => getSaveVaultInfo(workId));

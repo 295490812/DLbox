@@ -3399,7 +3399,6 @@ export default function StoreView({
                         <button
                           type="button"
                           className="dl-detail-series-pill"
-                          title="查看系列全部作品（已购买 / 未购买补票）"
                           onClick={() =>
                             onNavigate({
                               kind: 'series',
@@ -3447,16 +3446,35 @@ export default function StoreView({
                       )}
                     </div>
                   ) : (
-                    <div className="dl-detail-price-box">
-                      <div className="dl-detail-price-main">
-                        {formatPrice(route.work, locale).current}
-                      </div>
-                      {formatPrice(route.work, locale).original && (
-                        <div className="dl-detail-price-old">
-                          原价 {formatPrice(route.work, locale).original}
+                    (() => {
+                      const effectivePriceWork: StoreWorkItem =
+                        workDetail && workDetail.price !== undefined
+                          ? {
+                              ...route.work,
+                              price: workDetail.price,
+                              officialPrice: workDetail.officialPrice ?? workDetail.price,
+                              priceCny: workDetail.priceCny ?? route.work.priceCny,
+                              officialPriceCny:
+                                workDetail.officialPriceCny ?? route.work.officialPriceCny,
+                              discountRate: workDetail.discountRate ?? route.work.discountRate
+                            }
+                          : route.work;
+                      const waitingForRealPrice =
+                        detailLoading && !workDetail && (!route.work.price || route.work.price <= 0);
+                      const priceInfo = formatPrice(effectivePriceWork, locale);
+                      return (
+                        <div className="dl-detail-price-box">
+                          <div className="dl-detail-price-main">
+                            {waitingForRealPrice ? '加载价格...' : priceInfo.current}
+                          </div>
+                          {!waitingForRealPrice && priceInfo.original && (
+                            <div className="dl-detail-price-old">
+                              原价 {priceInfo.original}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()
                   )}
 
                   <div className="dl-detail-actions">
@@ -3757,7 +3775,6 @@ export default function StoreView({
                                         coverUrl: workDetail.coverUrl || route.work.coverUrl
                                       })
                                     }
-                                    title="查看系列全部作品"
                                   >
                                     {displayVal}
                                   </button>
@@ -3777,7 +3794,6 @@ export default function StoreView({
                                             query: itemName
                                           })
                                         }
-                                        title={`搜索「${itemName}」的所有作品`}
                                       >
                                         {itemName}
                                       </button>

@@ -193,6 +193,12 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
     workTitle: payload.workTitle || payload.workId,
     items,
     initialIndex: initIdx,
+    initialTimeSec:
+      typeof payload.initialTimeSec === 'number' &&
+      Number.isFinite(payload.initialTimeSec) &&
+      payload.initialTimeSec > 0
+        ? payload.initialTimeSec
+        : 0,
     qualityPref,
     upscalePref,
     volume: savedVolume
@@ -1602,6 +1608,7 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
             <label class="sp-radio-item"><input type="radio" name="spAspect" value="2.35:1" /><span>2.35:1</span></label>
             <label class="sp-radio-item"><input type="radio" name="spAspect" value="fill" /><span>铺满窗口</span></label>
             <label class="sp-radio-item"><input type="radio" name="spAspect" value="21:9" /><span>21:9</span></label>
+            <label class="sp-radio-item"><input type="radio" name="spAspect" value="sub_crop" /><span>字幕裁切</span></label>
           </div>
         </div>
 
@@ -1903,6 +1910,10 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
   const fsIcon = document.getElementById('fsIcon');
 
   let idx = DATA.initialIndex || 0;
+  let pendingInitialSeekSec =
+    typeof DATA.initialTimeSec === 'number' && Number.isFinite(DATA.initialTimeSec) && DATA.initialTimeSec > 0
+      ? DATA.initialTimeSec
+      : 0;
   let hlsInstance = null;
   let qualityPref = DATA.qualityPref || 'highest';
   let upscaleMode = DATA.upscalePref || 'off';
@@ -2592,7 +2603,10 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
     });
   }
 
-  function loadIndex(nextIdx) {
+  function loadIndex(nextIdx, isInitialLoad) {
+    if (!isInitialLoad) {
+      pendingInitialSeekSec = 0;
+    }
     idx = Math.max(0, Math.min(DATA.items.length - 1, nextIdx));
     const item = DATA.items[idx];
     if (!item) return;
@@ -3170,17 +3184,34 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
         : ('rotate(' + videoRotateDeg + 'deg) scale(' + sx.toFixed(4) + ', ' + sy.toFixed(4) + ')');
 
     if (box.drawW > 0 && box.drawH > 0) {
-      if (videoAspectMode === 'auto') {
+      if (videoAspectMode === 'sub_crop') {
+        vid.style.width = '100%';
+        vid.style.height = '100%';
+        vid.style.objectFit = 'cover';
+        vid.style.objectPosition = '50% 94%';
+        upscaleCanvas.style.width = '100%';
+        upscaleCanvas.style.height = '100%';
+        upscaleCanvas.style.objectFit = 'cover';
+        upscaleCanvas.style.objectPosition = '50% 94%';
+      } else if (videoAspectMode === 'auto') {
         vid.style.width = '100%';
         vid.style.height = '100%';
         vid.style.objectFit = 'contain';
+        vid.style.objectPosition = '';
+        upscaleCanvas.style.width = Math.round(box.drawW) + 'px';
+        upscaleCanvas.style.height = Math.round(box.drawH) + 'px';
+        upscaleCanvas.style.objectFit = '';
+        upscaleCanvas.style.objectPosition = '';
       } else {
         vid.style.width = Math.round(box.drawW) + 'px';
         vid.style.height = Math.round(box.drawH) + 'px';
         vid.style.objectFit = 'fill';
+        vid.style.objectPosition = '';
+        upscaleCanvas.style.width = Math.round(box.drawW) + 'px';
+        upscaleCanvas.style.height = Math.round(box.drawH) + 'px';
+        upscaleCanvas.style.objectFit = '';
+        upscaleCanvas.style.objectPosition = '';
       }
-      upscaleCanvas.style.width = Math.round(box.drawW) + 'px';
-      upscaleCanvas.style.height = Math.round(box.drawH) + 'px';
     }
     vid.style.filter = filterStr;
     vid.style.transform = transformStr;
@@ -3938,6 +3969,19 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
       currentActualLabel = vid.videoHeight + 'p';
       renderQualityUi();
     }
+    if (pendingInitialSeekSec > 0) {
+      const targetSec =
+        Number.isFinite(vid.duration) && vid.duration > 1
+          ? Math.min(pendingInitialSeekSec, Math.max(0, vid.duration - 0.5))
+          : pendingInitialSeekSec;
+      pendingInitialSeekSec = 0;
+      if (targetSec > 0.5) {
+        try {
+          vid.currentTime = targetSec;
+          showOsd('已同步至 ' + formatTime(targetSec));
+        } catch {}
+      }
+    }
     updateProgressUi();
     applyVisualStyle();
     if (upscaleMode !== 'off' && glReady) {
@@ -4052,7 +4096,7 @@ function buildLocalVideoPlayerHtml(payload: MediaViewerPayload, token: string): 
   applyUpscaleMode(upscaleMode, false, false);
   updateVolumeUi();
   updatePlayButton();
-  loadIndex(idx);
+  loadIndex(idx, true);
 
   // Auto-close external player window when the main desktop app exits
   let pingFailCount = 0;

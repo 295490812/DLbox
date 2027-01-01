@@ -144,6 +144,7 @@ export function SubtitleOverlayWindow() {
   const [scrubRatio, setScrubRatio] = useState<number | null>(null);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const [hoverZone, setHoverZone] = useState<'none' | 'window' | 'actions'>('none');
+  const [isDraggingWindow, setIsDraggingWindow] = useState(false);
 
   const syncedAtRef = useRef<number>(performance.now());
   const clickTimerRef = useRef<number | null>(null);
@@ -154,15 +155,41 @@ export function SubtitleOverlayWindow() {
     pointerId: number;
     ratio: number;
   } | null>(null);
+  const dialRafRef = useRef<number | null>(null);
+  const pendingDialRatioRef = useRef<number | null>(null);
   const optimisticTrackRef = useRef<{ ratio: number; untilMs: number } | null>(null);
   const dragRef = useRef<{
     pointerId: number;
-    startX: number;
-    startY: number;
+    startScreenX: number;
+    startScreenY: number;
     moved: boolean;
   } | null>(null);
+  const dragInFlightRef = useRef(false);
+  const dragDirtyRef = useRef(false);
+  const dragMoveRafRef = useRef<number | null>(null);
+
+  const flushDragStep = useCallback(() => {
+    if (dragInFlightRef.current || !dragRef.current?.moved) return;
+    dragInFlightRef.current = true;
+    dragDirtyRef.current = false;
+    void window.dlsiteApi
+      .updateSubtitleDrag()
+      .catch(() => {})
+      .finally(() => {
+        dragInFlightRef.current = false;
+        if (dragDirtyRef.current && dragRef.current?.moved) {
+          if (dragMoveRafRef.current === null) {
+            dragMoveRafRef.current = window.requestAnimationFrame(() => {
+              dragMoveRafRef.current = null;
+              flushDragStep();
+            });
+          }
+        }
+      });
+  }, []);
 
   const syncActionsRect = useCallback(() => {
+    if (dragRef.current?.moved) return;
     const el = actionsRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
@@ -198,12 +225,21 @@ export function SubtitleOverlayWindow() {
     } catch {
       // ignore
     }
+    window.dlsiteApi.syncSubtitlePrefs(prefs);
   }, [prefs]);
 
   useEffect(() => {
     if (prefs.locked) {
-      dragRef.current = null;
-      window.dlsiteApi.endSubtitleDrag();
+      if (dragMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(dragMoveRafRef.current);
+        dragMoveRafRef.current = null;
+      }
+      if (dragRef.current) {
+        dragRef.current = null;
+        dragDirtyRef.current = false;
+        setIsDraggingWindow(false);
+        window.dlsiteApi.endSubtitleDrag();
+      }
       if (clickTimerRef.current) {
         window.clearTimeout(clickTimerRef.current);
         clickTimerRef.current = null;
@@ -266,8 +302,34 @@ export function SubtitleOverlayWindow() {
       offState();
       offPrefs();
       offHover();
+      if (dialRafRef.current !== null) {
+        window.cancelAnimationFrame(dialRafRef.current);
+        dialRafRef.current = null;
+      }
+      if (dragMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(dragMoveRafRef.current);
+        dragMoveRafRef.current = null;
+      }
+      window.dlsiteApi.endSubtitleDrag();
       window.dlsiteApi.setSubtitleInteracting(false);
     };
+  }, []);
+
+  useEffect(() => {
+    const onBlur = () => {
+      if (dragMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(dragMoveRafRef.current);
+        dragMoveRafRef.current = null;
+      }
+      if (dragRef.current) {
+        dragRef.current = null;
+        dragDirtyRef.current = false;
+        setIsDraggingWindow(false);
+        window.dlsiteApi.endSubtitleDrag();
+      }
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
   }, []);
 
   // 60fps smooth KTV karaoke & circular dial progress interpolation while audio is playing
@@ -293,12 +355,14 @@ export function SubtitleOverlayWindow() {
     }
     let rafId = 0;
     const tick = () => {
-      const t = performance.now();
-      const p = computeProgress(state, t, syncedAtRef.current);
-      setProgress(p);
-      const curOpt = optimisticTrackRef.current;
-      if (!curOpt || t >= curOpt.untilMs) {
-        setTrackRatio(computeTrackRatio(state, t, syncedAtRef.current));
+      if (!dragRef.current?.moved) {
+        const t = performance.now();
+        const p = computeProgress(state, t, syncedAtRef.current);
+        setProgress(p);
+        const curOpt = optimisticTrackRef.current;
+        if (!curOpt || t >= curOpt.untilMs) {
+          setTrackRatio(computeTrackRatio(state, t, syncedAtRef.current));
+        }
       }
       rafId = window.requestAnimationFrame(tick);
     };
@@ -335,7 +399,7 @@ export function SubtitleOverlayWindow() {
   return (
     <div
       ref={rootRef}
-      className={`ktv-root ${prefs.locked ? 'locked' : 'unlocked'}`}
+      className={`ktv-root ${prefs.locked ? 'locked' : 'unlocked'}${isDraggingWindow ? ' is-dragging' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
         if (prefs.locked) return;
@@ -344,7 +408,7 @@ export function SubtitleOverlayWindow() {
     >
       <div
         ref={actionsRef}
-        className={`ktv-top-actions${prefs.locked && hoverZone !== 'none' ? ' is-revealed' : ''}${(prefs.locked && hoverZone === 'actions') || isScrubbing ? ' is-active-zone' : ''}`}
+        className={`ktv-top-actions${hoverZone !== 'none' ? ' is-revealed' : ''}${hoverZone === 'actions' || isScrubbing ? ' is-active-zone' : ''}`}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => {
@@ -415,7 +479,15 @@ export function SubtitleOverlayWindow() {
                 next = 0;
               }
               s.ratio = next;
-              setScrubRatio(next);
+              pendingDialRatioRef.current = next;
+              if (dialRafRef.current === null) {
+                dialRafRef.current = window.requestAnimationFrame(() => {
+                  dialRafRef.current = null;
+                  if (dialScrubRef.current && pendingDialRatioRef.current !== null) {
+                    setScrubRatio(pendingDialRatioRef.current);
+                  }
+                });
+              }
               return;
             }
             if (trackDuration <= 0) {
@@ -588,19 +660,15 @@ export function SubtitleOverlayWindow() {
           opacity: prefs.opacity,
           backgroundColor: prefs.bgColor
         }}
-        title={
-          prefs.locked
-            ? undefined
-            : '拖动移动位置 · 单击暂停/继续 · 双击跳转到播放页 · 右键设置'
-        }
         onPointerDown={(e) => {
           if (prefs.locked || e.button !== 0) return;
           dragRef.current = {
             pointerId: e.pointerId,
-            startX: e.screenX,
-            startY: e.screenY,
+            startScreenX: e.screenX,
+            startScreenY: e.screenY,
             moved: false
           };
+          dragDirtyRef.current = false;
           window.dlsiteApi.startSubtitleDrag();
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -611,17 +679,32 @@ export function SubtitleOverlayWindow() {
         onPointerMove={(e) => {
           const d = dragRef.current;
           if (!d || prefs.locked) return;
-          const totalDist = Math.hypot(e.screenX - d.startX, e.screenY - d.startY);
-          if (!d.moved && totalDist > 4) {
-            d.moved = true;
+          if (!d.moved) {
+            const totalDist = Math.hypot(e.screenX - d.startScreenX, e.screenY - d.startScreenY);
+            if (totalDist > 4) {
+              d.moved = true;
+              setIsDraggingWindow(true);
+            }
           }
           if (d.moved) {
-            window.dlsiteApi.updateSubtitleDrag();
+            dragDirtyRef.current = true;
+            if (!dragInFlightRef.current && dragMoveRafRef.current === null) {
+              dragMoveRafRef.current = window.requestAnimationFrame(() => {
+                dragMoveRafRef.current = null;
+                flushDragStep();
+              });
+            }
           }
         }}
         onPointerUp={(e) => {
+          if (dragMoveRafRef.current !== null) {
+            window.cancelAnimationFrame(dragMoveRafRef.current);
+            dragMoveRafRef.current = null;
+          }
+          dragDirtyRef.current = false;
           const d = dragRef.current;
           dragRef.current = null;
+          setIsDraggingWindow(false);
           window.dlsiteApi.endSubtitleDrag();
           if (prefs.locked || !d) return;
           try {
@@ -643,12 +726,19 @@ export function SubtitleOverlayWindow() {
           }
         }}
         onPointerCancel={() => {
+          if (dragMoveRafRef.current !== null) {
+            window.cancelAnimationFrame(dragMoveRafRef.current);
+            dragMoveRafRef.current = null;
+          }
+          dragDirtyRef.current = false;
           dragRef.current = null;
+          setIsDraggingWindow(false);
           window.dlsiteApi.endSubtitleDrag();
         }}
       >
         <div
           className="ktv-karaoke-wrap"
+          data-no-i18n="true"
           style={{ fontSize: `${prefs.fontSize}px` }}
         >
           <span

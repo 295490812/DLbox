@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { PlaySyncedPlaylist, PlayTreeNode, WorkRecord } from '../shared/types';
 import { useGlobalAudio } from './AudioPlayerContext';
+import { matchesWorkSearchQuery } from './workSearch';
 
 interface PlaylistPopoverProps {
   open: boolean;
@@ -161,16 +162,11 @@ export function PlaylistPopover({
   }, [view, pickerModal, playlists]);
 
   const filteredAddWorks = useMemo(() => {
-    const q = addSearch.trim().toLowerCase();
     return works.filter((w) => {
       if (!w.isOwned && w.libraryCategory === 'local') return false;
       if (addFilter !== 'all' && w.workType !== addFilter) return false;
-      if (q) {
-        return (
-          w.title.toLowerCase().includes(q) ||
-          w.workId.toLowerCase().includes(q) ||
-          w.circleName.toLowerCase().includes(q)
-        );
+      if (addSearch.trim() && !matchesWorkSearchQuery(w, addSearch)) {
+        return false;
       }
       return true;
     });

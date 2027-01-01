@@ -106,21 +106,48 @@ export function normalizeTrackMatchKey(name: string): string {
     .toLowerCase();
 }
 
+export function toHalfWidthAlnum(str: string): string {
+  return str
+    .replace(/[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g, (ch) =>
+      String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+    )
+    .replace(/\u3000/g, ' ');
+}
+
+const CIRCLED_NUM_BASE = 0x2460; // ①..⑳ => 1..20
+
+export function parseCircledNumber(ch: string): number | null {
+  if (!ch || ch.length !== 1) return null;
+  const code = ch.charCodeAt(0);
+  if (code >= CIRCLED_NUM_BASE && code <= CIRCLED_NUM_BASE + 19) {
+    return code - CIRCLED_NUM_BASE + 1;
+  }
+  return null;
+}
+
 export function extractTrackNumber(name: string): number | null {
-  const base = normalizeTrackMatchKey(name);
+  const base = toHalfWidthAlnum(normalizeTrackMatchKey(name));
   const m =
-    base.match(/(?:^|[\s_\-[【（(])(?:tr|track|第)?\s*0*(\d{1,3})(?:[\s._\-】）)話话]|$)/i) ||
+    base.match(/(?:^|[\s_\-[【（(■◆●◇★☆▼▽◎○])(?:tr|track|第)?\s*0*(\d{1,3})(?:[\s._\-】）)話话集章]|$)/i) ||
     base.match(/^0*(\d{1,3})/);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) ? n : null;
+  if (m) {
+    const n = Number(m[1]);
+    return Number.isFinite(n) ? n : null;
+  }
+  const mc = base.match(/[\u2460-\u2473]/);
+  if (mc) return parseCircledNumber(mc[0]);
+  return null;
 }
 
 export function parseKanjiOrDigitNumber(raw: string): number | null {
-  const trimmed = raw.trim();
+  const trimmed = toHalfWidthAlnum(raw).trim();
   if (/^\d+$/.test(trimmed)) {
     const n = Number(trimmed);
     return Number.isFinite(n) ? n : null;
+  }
+  if (trimmed.length === 1) {
+    const circled = parseCircledNumber(trimmed);
+    if (circled !== null) return circled;
   }
   const map: Record<string, number> = {
     '〇': 0,
@@ -156,9 +183,9 @@ export function parseKanjiOrDigitNumber(raw: string): number | null {
 }
 
 export function normalizeSectionMatchCore(text: string): string {
-  return normalizeTrackMatchKey(text)
+  return toHalfWidthAlnum(normalizeTrackMatchKey(text))
     .replace(
-      /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]+)?(?:(?:track|tr\.?|トラック|scene|chapter|part|episode|ep\.?|チャプター|シーン)\s*0*\d{1,3}|第\s*(?:0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕|トラック|回|編|编|部)|[【\[［]\s*(?:(?:track|tr\.?|トラック|第)?\s*0*\d{1,3}\s*(?:話|话|集|章)?)\s*[】\]］]|0*\d{1,3})(?:[\s.:：\-－—・、_]+|$)/i,
+      /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]+)?(?:(?:track|tr\.?|トラック|scene|chapter|part|episode|ep\.?|チャプター|シーン)\s*0*\d{1,3}|第\s*(?:0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕|トラック|回|編|编|部)|[【\[［]\s*(?:(?:track|tr\.?|トラック|第)?\s*0*\d{1,3}\s*(?:話|话|集|章)?)\s*[】\]］]|0*\d{1,3}|[\u2460-\u2473])(?:[\s.:：\-－—・、_]+|$)/i,
       ''
     )
     .replace(/[\s　「」『』【】\[\]［］（）()\-－—_.:：・、,，。!?！？~～■◆●◇★☆▼▽◎○※#＃=＝*]+/g, '')
@@ -189,9 +216,10 @@ export function detectSectionHeading(
   const trimmed = line.trim();
   if (!trimmed || trimmed.length > 72) return null;
   if (/^[=＝\-－—_~～*＊・.。·#＃■◆●◇★☆▼▽◎○\s]+$/.test(trimmed)) return null;
+  const hw = toHalfWidthAlnum(trimmed);
 
-  // 1) Explicit Track / Tr. / トラック / Scene / Chapter / Part / Episode
-  const mTrack = trimmed.match(
+  // 1) Explicit Track / Tr. / トラック / Scene / Chapter / Part / Episode (handles full-width digits/letters)
+  const mTrack = hw.match(
     /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]*)?(?:track|tr\.?|トラック|scene|chapter|part|episode|ep\.?|チャプター|シーン)\s*0*(\d{1,3})(?:[\s.:：\-－—・、)\]】」』]|$)/i
   );
   if (mTrack) {
@@ -199,29 +227,36 @@ export function detectSectionHeading(
   }
 
   // 2) 第N話 / 第N集 / 第N章 / 第N幕 / 第一話
-  const mEpisode = trimmed.match(
+  const mEpisode = hw.match(
     /^(?:[■◆●◇★☆▼▽◎○※#＃=＝\-－—~～*\s]*)?第\s*(0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕|トラック|回|編|编|部)(?:[\s.:：\-－—・、)\]】」』]|$)/
   );
   if (mEpisode) {
     return { trackNum: parseKanjiOrDigitNumber(mEpisode[1]), title: trimmed };
   }
 
-  // 3) 【01】 / [01] / 【Track 01】 / 【第1話】
-  const mBracket = trimmed.match(
-    /^(?:【|\[|［)\s*(?:(?:track|tr\.?|トラック)\s*0*(\d{1,3})|第\s*(0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕)?|0*(\d{1,3}))\s*(?:】|\]|］)/i
+  // 3) 【01】 / [01] / 【Track 01】 / 【第1話】 / （１）
+  const mBracket = hw.match(
+    /^(?:【|\[|［|（|\()\s*(?:(?:track|tr\.?|トラック)\s*0*(\d{1,3})|第\s*(0*\d{1,3}|[一二三四五六七八九十百]+)\s*(?:話|话|集|章|幕)?|0*(\d{1,3})|([\u2460-\u2473]))\s*(?:】|\]|］|）|\))/i
   );
   if (mBracket) {
-    const rawNum = mBracket[1] || mBracket[2] || mBracket[3] || '';
+    const rawNum = mBracket[1] || mBracket[2] || mBracket[3] || mBracket[4] || '';
     return { trackNum: parseKanjiOrDigitNumber(rawNum), title: trimmed };
   }
 
-  // 4) ■ 01 / ◆ 01 / ● 01 / ★ 01 or ■ プロローグ / おまけ / 特典 / Bonus
-  const mBulletNum = trimmed.match(/^[■◆●◇★☆▼▽◎○]\s*0*(\d{1,3})(?:[\s.:：\-－—・、]|$)/);
+  // 4) ■ 01 / ◆ 01 / ● 01 / ☆１ / ★ 01 / ① 标题 or ☆プロローグ / ☆おまけ / ■特典 / Bonus
+  const mBulletNum = hw.match(
+    /^[■◆●◇★☆▼▽◎○※#＃]\s*(?:0*(\d{1,3})|([\u2460-\u2473]))(?:[\s.:：\-－—・、]|$)/
+  );
   if (mBulletNum) {
-    return { trackNum: Number(mBulletNum[1]), title: trimmed };
+    const rawNum = mBulletNum[1] || mBulletNum[2] || '';
+    return { trackNum: parseKanjiOrDigitNumber(rawNum), title: trimmed };
   }
-  const mBulletSpecial = trimmed.match(
-    /^[■◆●◇★☆▼▽◎○【\[［]\s*(?:プロローグ|エピローグ|おまけ|特典|ボーナストラック|bonus(?:\s*track)?|prologue|epilogue|intro|outro)/i
+  const mCircledHead = hw.match(/^([\u2460-\u2473])(?:\s+\S+|$)/);
+  if (mCircledHead && trimmed.length <= 40 && !/[。！？!?…]$/.test(trimmed)) {
+    return { trackNum: parseCircledNumber(mCircledHead[1]), title: trimmed };
+  }
+  const mBulletSpecial = hw.match(
+    /^[■◆●◇★☆▼▽◎○※#＃【\[［]\s*(?:プロローグ|エピローグ|おまけ|特典|ボーナストラック|bonus(?:\s*track)?|prologue|epilogue|intro|outro|序章|终章|終章|尾声|尾聲|番外|附赠|附贈)/i
   );
   if (mBulletSpecial) {
     return { trackNum: null, title: trimmed };

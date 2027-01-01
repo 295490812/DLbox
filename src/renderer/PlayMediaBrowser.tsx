@@ -13,6 +13,7 @@ import {
   Folder,
   Maximize2,
   Mic,
+  MoreHorizontal,
   Pause,
   Play,
   RotateCcw,
@@ -364,8 +365,95 @@ function parseScriptToLines(
 }
 
 function isIgnoredReadmeFile(file: PlayTreeNode): boolean {
+  const full = `${file.path} ${file.name}`;
+  if (/(台本|剧本|劇本|脚本|台词|臺詞|セリフ|シナリオ|字幕|script|lyric|lyrics|subtitle|subtitles)/i.test(full)) {
+    return false;
+  }
   const lower = file.name.toLowerCase();
-  return /(readme|お読み|はじめにお読み|注意|license|credit|クレジット|利用規約)/i.test(lower);
+  return /(readme|read[\s_-]*me|notice|license|credit|changelog|history|about|info|guide|manual|how[\s_-]*to|download|bonus|password|url|link|twitter|fanbox|ci-?en|patreon|fantia|dlsite|お読み|はじめにお読み|はじめに|初めにお読み|初めに|注意|クレジット|利用規約|規約|販売サイト|販売ページ|ご案内|案内|おまけ|特典|ダウンロード|パスワード|リンク|お知らせ|更新履歴|説明書|説明|必読|スタッフ|キャスト|关于|關於|下载方法|下載方法|下载说明|下載說明|说明|說明|必读|必讀|阅读前|閱讀前|使用须知|使用須知|须知|須知|免责|免責|版权|版權|声明|聲明|更新日志|更新日誌|注意事项|注意事項|密码|密碼|解压|解壓|购买|購買|赞助|贊助|宣传|宣傳|推广|推廣|制作人员|製作人員|联系|聯繫|反馈|反饋|简介|簡介|目录|目錄)/i.test(
+    lower
+  );
+}
+
+function isNonScriptNoticeContent(text: string): boolean {
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return true;
+  if (/\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/.test(normalized) || /-->/.test(normalized)) {
+    return false;
+  }
+  const meaningfulLines = normalized
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^[\s=\-*#_~─━—…・•.+:|/\\]+$/.test(l));
+  if (meaningfulLines.length <= 2) return true;
+  const joined = meaningfulLines.join('\n');
+  const hasDialogueQuotes = /[「」『』“”]/.test(joined);
+  const hasNoticeSignals =
+    /(https?:\/\/|www\.|twitter\.com|x\.com|ci-?en|fanbox|fantia|dlsite\.com|bilibili\.com|b23\.tv|©|\(c\)|copyright|特典|下载方法|下載方法|ダウンロード|パスワード|password|解压密码|解壓密碼|利用規約|クレジット|禁止転載|无断转载|無断転載|販売サイト)/i.test(
+      joined
+    );
+  if (meaningfulLines.length <= 16 && hasNoticeSignals && !hasDialogueQuotes) {
+    return true;
+  }
+  return false;
+}
+
+function isSubtitleVideoNode(file: PlayTreeNode): boolean {
+  const target = `${file.path} ${file.name}`;
+  return /(字幕|汉化|漢化|中文|简中|繁中|中字|音频视频|音頻視頻|sub(?:bed|title)?|caption)/i.test(
+    target
+  );
+}
+
+function matchBestVideoForTrack(
+  track: PlayTreeNode | null,
+  videos: PlayTreeNode[],
+  seMode: SeMode
+): number {
+  if (videos.length === 0) return -1;
+  if (!track) {
+    const firstSubIdx = videos.findIndex(isSubtitleVideoNode);
+    return firstSubIdx >= 0 ? firstSubIdx : 0;
+  }
+
+  const trackBase = normalizeTrackMatchKey(track.name);
+  const trackNum = extractTrackNumber(track.name);
+  const trackIsEx = /(?:^|[\s_-])(?:ex|bonus|おまけ|特典)/i.test(track.name);
+
+  let bestIdx = 0;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < videos.length; i++) {
+    const v = videos[i];
+    let score = 0;
+    if (isSubtitleVideoNode(v)) score += 60;
+
+    const vBase = normalizeTrackMatchKey(v.name);
+    if (trackBase && vBase === trackBase) {
+      score += 120;
+    } else if (trackBase.length >= 3 && (vBase.includes(trackBase) || trackBase.includes(vBase))) {
+      score += 65;
+    }
+
+    const vNum = extractTrackNumber(v.name);
+    if (trackNum !== null && vNum !== null && trackNum === vNum) {
+      score += 55;
+    }
+
+    const vSe = inferSeMode(v);
+    score += vSe === seMode ? 35 : -20;
+
+    const vIsEx = /(?:^|[\s_-])(?:ex|bonus|おまけ|特典)/i.test(v.name);
+    if (trackIsEx === vIsEx) score += 15;
+    else score -= 15;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx;
 }
 
 function isLikelyScriptFile(file: PlayTreeNode): boolean {
@@ -523,6 +611,8 @@ export function PlayMediaBrowser({
   const [scriptRawText, setScriptRawText] = useState<string>('');
   const [scriptLoading, setScriptLoading] = useState(false);
   const [tweakOpen, setTweakOpen] = useState(false);
+  const [scriptMoreOpen, setScriptMoreOpen] = useState(false);
+  const scriptMoreRef = useRef<HTMLDivElement | null>(null);
   const [syncOffsetSec, setSyncOffsetSec] = useState(0);
   const [syncRateScale, setSyncRateScale] = useState(1.0);
   const [syncSavedFlash, setSyncSavedFlash] = useState(false);
@@ -534,7 +624,9 @@ export function PlayMediaBrowser({
     startY: number;
     startScrollTop: number;
     moved: boolean;
+    pendingY: number;
   } | null>(null);
+  const dragRafRef = useRef<number | null>(null);
   const wheelTimerRef = useRef<number | null>(null);
   const [isScrubbingLyrics, setIsScrubbingLyrics] = useState(false);
   const [scrubFocusIdx, setScrubFocusIdx] = useState<number>(-1);
@@ -555,6 +647,24 @@ export function PlayMediaBrowser({
   } | null>(null);
 
   useEffect(() => {
+    if (!scriptMoreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (scriptMoreRef.current && !scriptMoreRef.current.contains(e.target as Node)) {
+        setScriptMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setScriptMoreOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [scriptMoreOpen]);
+
+  useEffect(() => {
     if (!fileContextMenu) return;
     const dismiss = () => setFileContextMenu(null);
     const onKey = (e: KeyboardEvent) => {
@@ -569,6 +679,19 @@ export function PlayMediaBrowser({
       window.removeEventListener('keydown', onKey);
     };
   }, [fileContextMenu]);
+
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      if (wheelTimerRef.current !== null) {
+        window.clearTimeout(wheelTimerRef.current);
+        wheelTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -589,6 +712,7 @@ export function PlayMediaBrowser({
     setManualSectionId('');
     setScriptRawText('');
     setTweakOpen(false);
+    setScriptMoreOpen(false);
     setActiveTextFile(null);
     setTextContent('');
 
@@ -670,8 +794,17 @@ export function PlayMediaBrowser({
   }, [qualityTracks, seSplit, selectedSeMode]);
 
   const allVideos = useMemo(() => collectFilesByKind(tree, 'video'), [tree]);
+  const playableVideos = useMemo(
+    () => allVideos.filter((v) => Boolean(v.mediaUrl)),
+    [allVideos]
+  );
+  const hasSubtitleVideos = useMemo(
+    () => playableVideos.some(isSubtitleVideoNode),
+    [playableVideos]
+  );
   const allImages = useMemo(() => collectFilesByKind(tree, 'image'), [tree]);
   const allPdfs = useMemo(() => collectFilesByKind(tree, 'pdf'), [tree]);
+  const allTextFiles = useMemo(() => collectFilesByKind(tree, 'text'), [tree]);
   const importedScriptMap = useMemo(() => {
     const map = new Map<string, ImportedScriptRecord>();
     for (const rec of importedScripts) {
@@ -719,17 +852,21 @@ export function PlayMediaBrowser({
   }, [audioGroups, selectedQuality, previewTrack, isThisWorkPlaying, globalAudio.activeTrack]);
 
   // Keep global playlist updated when quality/SE changes on the playing work
+  const updatePlaylistForPlayingWork = globalAudio.updatePlaylistForPlayingWork;
+  const updateLyricsForPlayingWork = globalAudio.updateLyricsForPlayingWork;
   useEffect(() => {
     if (isThisWorkPlaying && activePlaylist.length > 0) {
-      globalAudio.updatePlaylistForPlayingWork(work.workId, activePlaylist);
+      updatePlaylistForPlayingWork(work.workId, activePlaylist);
     }
-  }, [isThisWorkPlaying, work.workId, activePlaylist, globalAudio]);
+  }, [isThisWorkPlaying, work.workId, activePlaylist, updatePlaylistForPlayingWork]);
 
   const brokenScriptSet = useMemo(() => new Set(brokenScriptPaths), [brokenScriptPaths]);
 
   const handleSelectManualScript = (targetPath: string) => {
     setManualScriptPath(targetPath);
-    const chosen = scriptFiles.find((f) => f.path === targetPath);
+    const chosen =
+      scriptFiles.find((f) => f.path === targetPath) ||
+      allTextFiles.find((f) => f.path === targetPath);
     if (!chosen) return;
 
     const dir = getParentDirPath(chosen.path);
@@ -764,25 +901,31 @@ export function PlayMediaBrowser({
 
   // Determine the active script file for the current track
   const activeScriptFile = useMemo(() => {
-    if (scriptFiles.length === 0) return null;
     if (manualScriptPath && !brokenScriptSet.has(manualScriptPath)) {
-      const found = scriptFiles.find((f) => f.path === manualScriptPath);
+      const found =
+        scriptFiles.find((f) => f.path === manualScriptPath) ||
+        allTextFiles.find((f) => f.path === manualScriptPath);
       if (found) return found;
     }
+    if (scriptFiles.length === 0) return null;
     if (activeAudio) {
       const trackKey = normalizeTrackMatchKey(activeAudio.name);
       const explicitPath = trackKey ? workScriptPref.perTrackScript?.[trackKey] : undefined;
       if (explicitPath && !brokenScriptSet.has(explicitPath)) {
-        const found = scriptFiles.find((f) => f.path === explicitPath);
+        const found =
+          scriptFiles.find((f) => f.path === explicitPath) ||
+          allTextFiles.find((f) => f.path === explicitPath);
         if (found) return found;
       }
     }
     if (workScriptPref.pinnedCombinedPath && !brokenScriptSet.has(workScriptPref.pinnedCombinedPath)) {
-      const found = scriptFiles.find((f) => f.path === workScriptPref.pinnedCombinedPath);
+      const found =
+        scriptFiles.find((f) => f.path === workScriptPref.pinnedCombinedPath) ||
+        allTextFiles.find((f) => f.path === workScriptPref.pinnedCombinedPath);
       if (found) return found;
     }
     return matchBestScriptForTrack(activeAudio, scriptFiles, workScriptPref, brokenScriptSet);
-  }, [scriptFiles, manualScriptPath, activeAudio, workScriptPref, brokenScriptSet]);
+  }, [scriptFiles, allTextFiles, manualScriptPath, activeAudio, workScriptPref, brokenScriptSet]);
 
   // Load saved script fine-tuning config when active script changes
   useEffect(() => {
@@ -903,6 +1046,10 @@ export function PlayMediaBrowser({
       return;
     }
     const targetPath = activeScriptFile.path;
+    const isAutoTxtCandidate =
+      getExtLabel(activeScriptFile.name).toLowerCase() === 'txt' &&
+      manualScriptPath !== targetPath &&
+      !targetPath.startsWith(IMPORTED_SCRIPT_PREFIX);
     let cancelled = false;
     setScriptLoading(true);
     fetch(activeScriptFile.mediaUrl)
@@ -914,6 +1061,9 @@ export function PlayMediaBrowser({
         const decoded = decodeTextBuffer(buf);
         if (isBrokenErrorScriptText(decoded)) {
           throw new Error('Invalid/404 script payload');
+        }
+        if (isAutoTxtCandidate && isNonScriptNoticeContent(decoded)) {
+          throw new Error('Non-script notice/readme text');
         }
         if (!cancelled) setScriptRawText(decoded);
       })
@@ -981,7 +1131,7 @@ export function PlayMediaBrowser({
   }, [activeScriptFile, scriptRawText, activeScriptSection, audioDuration, activeAudio?.durationSec]);
 
   // Apply user fine-tuning (offsetSec + rateScale) to lyric timestamps
-  const lyricLines = useMemo(() => {
+  const lyricLines = useMemo<LyricLine[]>(() => {
     return parsedScript.lines.map((l) => ({
       text: l.text,
       time: Math.max(0, l.time * syncRateScale + syncOffsetSec)
@@ -1008,8 +1158,8 @@ export function PlayMediaBrowser({
   // Sync parsed lyrics to global audio engine so external KTV subtitle keeps sweeping across tabs/works
   useEffect(() => {
     if (!isThisWorkPlaying) return;
-    globalAudio.updateLyricsForPlayingWork(work.workId, lyricLines);
-  }, [isThisWorkPlaying, work.workId, lyricLines, globalAudio]);
+    updateLyricsForPlayingWork(work.workId, lyricLines);
+  }, [isThisWorkPlaying, work.workId, lyricLines, updateLyricsForPlayingWork]);
 
   // Auto-scroll active lyric line into center when playback advances
   useEffect(() => {
@@ -1021,17 +1171,31 @@ export function PlayMediaBrowser({
     container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
   }, [activeLyricIdx, showScriptPanel, isScrubbingLyrics]);
 
+  // O(log N) binary search over monotonically ordered lyric lines to avoid layout thrashing on large scripts
   const findCenterLyricIndex = (): number => {
     const container = lyricScrollRef.current;
-    if (!container || lyricLines.length === 0) return -1;
+    const len = lyricLines.length;
+    if (!container || len === 0) return -1;
     const centerY = container.scrollTop + container.clientHeight / 2;
-    let bestIdx = 0;
+    let lo = 0;
+    let hi = len - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const el = lyricLineRefs.current[mid];
+      if (!el) break;
+      const lineCenter = el.offsetTop + el.clientHeight / 2;
+      if (lineCenter < centerY) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let bestIdx = lo;
     let bestDist = Infinity;
-    for (let i = 0; i < lyricLines.length; i++) {
+    for (let i = Math.max(0, lo - 1); i <= Math.min(len - 1, lo + 1); i++) {
       const el = lyricLineRefs.current[i];
       if (!el) continue;
-      const lineCenter = el.offsetTop + el.clientHeight / 2;
-      const dist = Math.abs(lineCenter - centerY);
+      const dist = Math.abs(el.offsetTop + el.clientHeight / 2 - centerY);
       if (dist < bestDist) {
         bestDist = dist;
         bestIdx = i;
@@ -1184,7 +1348,12 @@ export function PlayMediaBrowser({
     globalAudio.openDesktopSubtitle();
   };
 
-  const openMediaWindow = (kind: 'video' | 'image' | 'pdf', items: PlayTreeNode[], initialIndex: number) => {
+  const openMediaWindow = (
+    kind: 'video' | 'image' | 'pdf',
+    items: PlayTreeNode[],
+    initialIndex: number,
+    initialTimeSec?: number
+  ) => {
     if (items.length === 0) return;
     if (kind === 'video') {
       globalAudio.pauseAudio();
@@ -1195,8 +1364,16 @@ export function PlayMediaBrowser({
       workTitle: work.title,
       coverUrl: work.coverUrl,
       items,
-      initialIndex: Math.max(0, Math.min(items.length - 1, initialIndex))
+      initialIndex: Math.max(0, Math.min(items.length - 1, initialIndex)),
+      ...(typeof initialTimeSec === 'number' && initialTimeSec >= 1 ? { initialTimeSec } : {})
     });
+  };
+
+  const handleOpenSyncedVideo = () => {
+    if (playableVideos.length === 0) return;
+    const matchedIdx = matchBestVideoForTrack(activeAudio, playableVideos, selectedSeMode);
+    const startSec = isThisWorkPlaying && audioTime >= 1 ? audioTime : 0;
+    openMediaWindow('video', playableVideos, matchedIdx >= 0 ? matchedIdx : 0, startSec);
   };
 
   const handleOpenFile = (file: PlayTreeNode) => {
@@ -1500,7 +1677,6 @@ export function PlayMediaBrowser({
                   type="button"
                   className="pm-tweak-toggle-btn"
                   onClick={() => scriptImportInputRef.current?.click()}
-                  title="从本地导入外部台本或字幕（支持 .txt / .lrc / .srt / .vtt，可一次多选）"
                 >
                   <Upload size={12} /> 导入台本
                 </button>
@@ -1534,112 +1710,140 @@ export function PlayMediaBrowser({
                         className="pm-lyric-mini-cover"
                         src={work.coverUrl}
                         alt=""
-                        title={stripExt(activeAudio.name)}
                       />
                     ) : null}
                     <div className="pm-lyric-mini-meta">
-                      <div className="pm-lyric-mini-title" title={activeAudio.name}>
+                      <div className="pm-lyric-mini-title">
                         {stripExt(activeAudio.name)}
                       </div>
                       <div className="pm-lyric-mini-sub">
                         {activeScriptFile?.name}
                         {activeScriptSection ? ` · ${activeScriptSection.title}` : ''}
-                        {syncOffsetSec !== 0 || syncRateScale !== 1
-                          ? ` · 偏移 ${syncOffsetSec >= 0 ? '+' : ''}${syncOffsetSec.toFixed(1)}s / 速度 ${Math.round(syncRateScale * 100)}%`
-                          : parsedScript.hasExactTimestamps
-                            ? ' · 精确时间轴'
-                            : ' · 按进度自动滚动（拖动可定位）'}
                       </div>
                     </div>
                   </div>
-                  <div className="pm-mode-toggle">
-                    <button
-                      type="button"
-                      className={`pm-mode-pill ${showScriptPanel ? 'active' : ''}`}
-                      onClick={() => setRightViewMode('script')}
-                    >
-                      <FileText size={12} /> 台本
-                    </button>
-                    <button
-                      type="button"
-                      className={`pm-mode-pill ${!showScriptPanel ? 'active' : ''}`}
-                      onClick={() => setRightViewMode('cover')}
-                    >
-                      <Disc3 size={12} /> 封面
-                    </button>
-                  </div>
-                </div>
-
-                {/* Row 2: Script file / section / editor / fine-tuning controls */}
-                <div className="pm-script-tools-row">
-                  {scriptFiles.length > 1 && (
-                    <select
-                      className="pm-script-select"
-                      value={activeScriptFile?.path || ''}
-                      onChange={(e) => handleSelectManualScript(e.target.value)}
-                      title="切换台本文件"
-                    >
-                      {scriptFiles
-                        .filter((sf) => !brokenScriptSet.has(sf.path))
-                        .map((sf) => (
-                          <option key={sf.path} value={sf.path}>
-                            {sf.path.startsWith(IMPORTED_SCRIPT_PREFIX) ? `[外部] ${sf.name}` : sf.name}
-                          </option>
-                        ))}
-                    </select>
-                  )}
-                  {(hasCustomSections ? scriptSections.length >= 1 : scriptSections.length >= 2) && (
-                    <select
-                      className="pm-script-select pm-section-select"
-                      value={activeScriptSection ? activeScriptSection.id : '__full__'}
-                      onChange={(e) => setManualSectionId(e.target.value)}
-                      title="切换合集台本分集或查看全文"
-                    >
-                      <option value="__full__">全文</option>
-                      {scriptSections.map((sec) => (
-                        <option key={sec.id} value={sec.id}>
-                          {sec.title}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <button
-                    type="button"
-                    className="pm-tweak-toggle-btn"
-                    onClick={() => scriptImportInputRef.current?.click()}
-                    title="从本地导入外部台本或字幕（支持 .txt / .lrc / .srt / .vtt，可一次多选）"
-                  >
-                    <Upload size={12} /> 导入
-                  </button>
-                  {activeScriptFile?.path.startsWith(IMPORTED_SCRIPT_PREFIX) && (
+                  <div className="pm-lyric-header-right">
                     <button
                       type="button"
                       className="pm-tweak-toggle-btn"
-                      onClick={() => handleRemoveImportedScript(activeScriptFile.path)}
-                      title="移除当前外部导入的台本"
+                      onClick={() => scriptImportInputRef.current?.click()}
                     >
-                      <Trash2 size={12} />
+                      <Upload size={12} /> 导入
                     </button>
-                  )}
-                  {activeScriptFile &&
-                    getExtLabel(activeScriptFile.name).toLowerCase() === 'txt' && (
+                    <div className="pm-script-more-wrap" ref={scriptMoreRef}>
                       <button
                         type="button"
-                        className={`pm-tweak-toggle-btn ${hasCustomSections ? 'active' : ''}`}
-                        onClick={() => setSectionEditorFile(activeScriptFile)}
-                        title="编辑合集台本章节分段（支持正则识别、框选标题与音轨绑定）"
+                        className={`pm-tweak-toggle-btn pm-script-more-btn ${scriptMoreOpen || tweakOpen ? 'active' : ''}`}
+                        aria-label="更多"
+                        onClick={() => setScriptMoreOpen((v) => !v)}
                       >
-                        <Scissors size={12} /> 分段
+                        <MoreHorizontal size={14} />
                       </button>
-                    )}
-                  <button
-                    type="button"
-                    className={`pm-tweak-toggle-btn ${tweakOpen ? 'active' : ''}`}
-                    onClick={() => setTweakOpen((v) => !v)}
-                    title="微调台本时间偏移与滚动速度"
-                  >
-                    <SlidersHorizontal size={12} /> 微调
-                  </button>
+                      {scriptMoreOpen && (
+                        <div className="pm-script-more-menu">
+                          {scriptFiles.filter((sf) => !brokenScriptSet.has(sf.path)).length > 1 && (
+                            <div className="pm-script-more-field">
+                              <span className="pm-script-more-label">切换台本</span>
+                              <select
+                                className="pm-script-select pm-script-more-select"
+                                value={activeScriptFile?.path || ''}
+                                onChange={(e) => {
+                                  handleSelectManualScript(e.target.value);
+                                  setScriptMoreOpen(false);
+                                }}
+                              >
+                                {scriptFiles
+                                  .filter((sf) => !brokenScriptSet.has(sf.path))
+                                  .map((sf) => (
+                                    <option key={sf.path} value={sf.path}>
+                                      {sf.path.startsWith(IMPORTED_SCRIPT_PREFIX)
+                                        ? `[外部] ${sf.name}`
+                                        : sf.name}
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          )}
+                          {(hasCustomSections
+                            ? scriptSections.length >= 1
+                            : scriptSections.length >= 2) && (
+                            <div className="pm-script-more-field">
+                              <span className="pm-script-more-label">合集章节</span>
+                              <select
+                                className="pm-script-select pm-script-more-select"
+                                value={activeScriptSection ? activeScriptSection.id : '__full__'}
+                                onChange={(e) => {
+                                  setManualSectionId(e.target.value);
+                                  setScriptMoreOpen(false);
+                                }}
+                              >
+                                <option value="__full__">全文</option>
+                                {scriptSections.map((sec) => (
+                                  <option key={sec.id} value={sec.id}>
+                                    {sec.title}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                          {activeScriptFile &&
+                            getExtLabel(activeScriptFile.name).toLowerCase() === 'txt' && (
+                              <button
+                                type="button"
+                                className="pm-script-more-item"
+                                onClick={() => {
+                                  setScriptMoreOpen(false);
+                                  setSectionEditorFile(activeScriptFile);
+                                }}
+                              >
+                                <Scissors size={13} />
+                                <span>编辑章节分段</span>
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            className={`pm-script-more-item ${tweakOpen ? 'active' : ''}`}
+                            onClick={() => {
+                              setTweakOpen((v) => !v);
+                              setScriptMoreOpen(false);
+                            }}
+                          >
+                            <SlidersHorizontal size={13} />
+                            <span>时间轴微调</span>
+                          </button>
+                          {activeScriptFile?.path.startsWith(IMPORTED_SCRIPT_PREFIX) && (
+                            <button
+                              type="button"
+                              className="pm-script-more-item danger"
+                              onClick={() => {
+                                setScriptMoreOpen(false);
+                                handleRemoveImportedScript(activeScriptFile.path);
+                              }}
+                            >
+                              <Trash2 size={13} />
+                              <span>移除外部台本</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="pm-mode-toggle">
+                      <button
+                        type="button"
+                        className={`pm-mode-pill ${showScriptPanel ? 'active' : ''}`}
+                        onClick={() => setRightViewMode('script')}
+                      >
+                        <FileText size={12} /> 台本
+                      </button>
+                      <button
+                        type="button"
+                        className={`pm-mode-pill ${!showScriptPanel ? 'active' : ''}`}
+                        onClick={() => setRightViewMode('cover')}
+                      >
+                        <Disc3 size={12} /> 封面
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Script Sync Fine-Tuning Bar */}
@@ -1714,7 +1918,8 @@ export function PlayMediaBrowser({
                         pointerId: e.pointerId,
                         startY: e.clientY,
                         startScrollTop: container.scrollTop,
-                        moved: false
+                        moved: false,
+                        pendingY: e.clientY
                       };
                       try {
                         container.setPointerCapture(e.pointerId);
@@ -1726,17 +1931,29 @@ export function PlayMediaBrowser({
                       const ds = dragStateRef.current;
                       const container = lyricScrollRef.current;
                       if (!ds || !container) return;
+                      ds.pendingY = e.clientY;
                       const dy = e.clientY - ds.startY;
                       if (!ds.moved && Math.abs(dy) > 4) {
                         ds.moved = true;
                         setIsScrubbingLyrics(true);
                       }
-                      if (ds.moved) {
-                        container.scrollTop = ds.startScrollTop - dy;
-                        setScrubFocusIdx(findCenterLyricIndex());
+                      if (ds.moved && dragRafRef.current === null) {
+                        dragRafRef.current = window.requestAnimationFrame(() => {
+                          dragRafRef.current = null;
+                          const curDs = dragStateRef.current;
+                          const curContainer = lyricScrollRef.current;
+                          if (!curDs || !curContainer || !curDs.moved) return;
+                          curContainer.scrollTop = curDs.startScrollTop - (curDs.pendingY - curDs.startY);
+                          const nextFocus = findCenterLyricIndex();
+                          setScrubFocusIdx((prev) => (prev === nextFocus ? prev : nextFocus));
+                        });
                       }
                     }}
                     onPointerUp={(e) => {
+                      if (dragRafRef.current !== null) {
+                        window.cancelAnimationFrame(dragRafRef.current);
+                        dragRafRef.current = null;
+                      }
                       const ds = dragStateRef.current;
                       const container = lyricScrollRef.current;
                       dragStateRef.current = null;
@@ -1748,6 +1965,9 @@ export function PlayMediaBrowser({
                         }
                       }
                       if (ds?.moved) {
+                        if (container) {
+                          container.scrollTop = ds.startScrollTop - (e.clientY - ds.startY);
+                        }
                         const targetIdx = findCenterLyricIndex();
                         if (targetIdx >= 0 && targetIdx < lyricLines.length) {
                           seekAudioTo(lyricLines[targetIdx].time);
@@ -1757,6 +1977,10 @@ export function PlayMediaBrowser({
                       }
                     }}
                     onPointerCancel={() => {
+                      if (dragRafRef.current !== null) {
+                        window.cancelAnimationFrame(dragRafRef.current);
+                        dragRafRef.current = null;
+                      }
                       dragStateRef.current = null;
                       setIsScrubbingLyrics(false);
                       setScrubFocusIdx(-1);
@@ -1786,6 +2010,7 @@ export function PlayMediaBrowser({
                               lyricLineRefs.current[i] = el;
                             }}
                             type="button"
+                            data-no-i18n="true"
                             className={`pm-lyric-line ${isCur ? 'active' : ''} ${isFocused ? 'focused' : ''}`}
                             onClick={() => {
                               seekAudioTo(line.time);
@@ -1923,11 +2148,6 @@ export function PlayMediaBrowser({
                   <button
                     type="button"
                     className={`pm-ktv-btn ${globalAudio.isSubtitleOpen ? 'active' : ''}`}
-                    title={
-                      globalAudio.isSubtitleOpen
-                        ? '关闭 KTV 悬浮桌面字幕窗'
-                        : '呼出 KTV 悬浮桌面字幕窗'
-                    }
                     onClick={handleOpenDesktopSubtitle}
                   >
                     <span className="pm-ktv-full">
@@ -1936,6 +2156,21 @@ export function PlayMediaBrowser({
                     </span>
                     <span className="pm-ktv-compact">字</span>
                   </button>
+                  {playableVideos.length > 0 && (
+                    <button
+                      type="button"
+                      className="pm-ktv-btn pm-video-link-btn"
+                      onClick={handleOpenSyncedVideo}
+                    >
+                      <span className="pm-ktv-full">
+                        <FileVideo size={14} />
+                        <span>{hasSubtitleVideos ? '字幕视频' : '视频'}</span>
+                      </span>
+                      <span className="pm-ktv-compact">
+                        <FileVideo size={13} />
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="pm-studio-footer-right">

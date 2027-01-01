@@ -1,9 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { app, BrowserWindow, shell } from 'electron';
-import { getSettings, getWork, upsertWork } from './db';
+import { app, BrowserWindow, clipboard, shell } from 'electron';
+import { getSettings, getWork, mergeWorkDetailMeta, upsertWork } from './db';
+import { detectBestExecutable, hasPlayDrmSignature, isIgnoredAuxiliaryExe } from './downloader';
 import { backupSavesToVault, restoreSavesBeforeLaunch } from './saveVault';
+import { startPlayDrmAutoActivate } from './playdrmAutofill';
+import {
+  detectWorkDrmKind,
+  fetchWorkActivationKey,
+  getSoftDenchiStatus
+} from './softdenchi';
 
 const runningGames = new Set<string>();
 
@@ -88,12 +95,30 @@ function detectPeArchitecture(exePath: string): 'x86' | 'x64' | 'unknown' {
 export async function launchWork(
   workId: string,
   win: BrowserWindow | null,
-  options?: { forceLocaleEmulator?: boolean }
-): Promise<{ ok: boolean; message: string }> {
+  options?: { forceLocaleEmulator?: boolean; skipSoftDenchiCheck?: boolean }
+): Promise<{
+  ok: boolean;
+  message: string;
+  copiedSerialKey?: boolean;
+  needsSoftDenchi?: boolean;
+}> {
   const id = workId.toUpperCase();
-  const work = getWork(id);
-  if (!work) return { ok: false, message: '未找到该作品' };
-  if (work.status !== 'installed') return { ok: false, message: '该作品尚未安装' };
+  const initialWork = getWork(id);
+  if (!initialWork) return { ok: false, message: '未找到该作品' };
+  if (initialWork.status !== 'installed') return { ok: false, message: '该作品尚未安装' };
+
+  let work = initialWork;
+  const pushUpdated = (updated: typeof work) => {
+    work = updated;
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('work:updated', updated);
+    }
+  };
+  const sendToast = (text: string) => {
+    if (text && win && !win.isDestroyed()) {
+      win.webContents.send('app:toast', text);
+    }
+  };
 
   // Non-game works open their folder for now (standalone readers/players planned later)
   if (work.workType !== 'game' && !work.exePath) {
@@ -104,12 +129,171 @@ export async function launchWork(
     return { ok: false, message: '作品目录不存在' };
   }
 
+  // Auto-correct missing, auxiliary (OpenSaveFolder.exe), or PlayDRM direct-exe (must launch startup.exe)
+  if (work.workType === 'game' && work.installDir && fs.existsSync(work.installDir)) {
+    const exeExists = Boolean(work.exePath && fs.existsSync(work.exePath));
+    const currentBase = work.exePath ? path.basename(work.exePath) : '';
+    const isPlayDrmDirectBypass =
+      exeExists &&
+      !/^startup\.exe$/i.test(currentBase) &&
+      hasPlayDrmSignature(work.exePath) &&
+      hasPlayDrmSignature(path.join(path.dirname(work.exePath), 'startup.exe'));
+
+    const needsRedetect =
+      !exeExists || isIgnoredAuxiliaryExe(currentBase) || isPlayDrmDirectBypass;
+    if (needsRedetect) {
+      const fixedExe = isPlayDrmDirectBypass
+        ? path.join(path.dirname(work.exePath), 'startup.exe')
+        : detectBestExecutable(work.installDir);
+      if (
+        fixedExe &&
+        fs.existsSync(fixedExe) &&
+        fixedExe.toLowerCase() !== (work.exePath || '').toLowerCase()
+      ) {
+        const patchedVersions = Array.isArray(work.versions)
+          ? work.versions.map((slot) =>
+              slot.installDir.toLowerCase() === work.installDir.toLowerCase() &&
+              (!slot.exePath ||
+                isIgnoredAuxiliaryExe(path.basename(slot.exePath)) ||
+                isPlayDrmDirectBypass)
+                ? { ...slot, exePath: fixedExe }
+                : slot
+            )
+          : undefined;
+        pushUpdated(
+          upsertWork({
+            workId: id,
+            exePath: fixedExe,
+            ...(patchedVersions ? { versions: patchedVersions } : {})
+          })
+        );
+      }
+    }
+  }
+
   if (!work.exePath || !fs.existsSync(work.exePath)) {
     return { ok: false, message: '未找到启动程序 (.exe)，请先点击「指定启动程序」手动选择' };
   }
 
   if (runningGames.has(id)) {
     return { ok: false, message: '该游戏已在运行中' };
+  }
+
+  // Accurately detect DRM type (PlayDRM vs SoftDenchi vs none) and cache it
+  const hadDrmKindBefore = Boolean(initialWork.detailMeta?.drmKind);
+  const drmKind = work.workType === 'game' ? detectWorkDrmKind(work) : 'none';
+  if (
+    work.workType === 'game' &&
+    (work.detailMeta?.drmKind !== drmKind ||
+      (drmKind === 'playdrm' && work.detailMeta?.requiresSoftDenchi) ||
+      (drmKind === 'softdenchi' && !work.detailMeta?.requiresSoftDenchi))
+  ) {
+    const marked = mergeWorkDetailMeta(id, {
+      drmKind,
+      requiresSoftDenchi: drmKind === 'softdenchi'
+    });
+    if (marked) pushUpdated(marked);
+  }
+
+  // Only prompt SoftDenchi runtime install when the work truly uses SoftDenchi (never for PlayDRM!)
+  if (drmKind === 'softdenchi' && !options?.skipSoftDenchiCheck) {
+    const sd = await getSoftDenchiStatus();
+    if (!sd.installed) {
+      return {
+        ok: false,
+        needsSoftDenchi: true,
+        message: '该游戏需要 ソフト電池 运行库才能激活运行'
+      };
+    }
+  }
+
+  // Helper: auto-fetch & copy user's own official activation / PlayDRM / SoftDenchi key before first launch
+  let copiedSerialKey = false;
+  let resolvedSerialKey = (work.detailMeta?.serialKey || '').trim();
+  let spawnedPid: number | undefined;
+  let launchReady = false;
+  let autoFillStarted = false;
+
+  const triggerPlayDrmAutoFill = (key: string) => {
+    if (
+      autoFillStarted ||
+      !key ||
+      drmKind !== 'playdrm' ||
+      work.detailMeta?.activationDone ||
+      !work.exePath
+    ) {
+      return;
+    }
+    autoFillStarted = true;
+    startPlayDrmAutoActivate({
+      workId: id,
+      startupExePath: work.exePath,
+      startupPid: spawnedPid,
+      serialKey: key,
+      onStatus: (status, detail) => {
+        if (status === 'filled') {
+          sendToast('PlayDRM 已自动填入 16 位密匙并点击认证');
+        } else if (status === 'activated') {
+          const done = mergeWorkDetailMeta(id, { activationDone: true });
+          if (done) pushUpdated(done);
+          sendToast('PlayDRM 已自动完成激活');
+        } else if (status === 'failed') {
+          sendToast(
+            detail
+              ? `PlayDRM 认证提示：${detail.slice(0, 60)}（密匙已复制到剪贴板）`
+              : 'PlayDRM 自动认证未通过，请在弹窗查看提示（密匙已复制到剪贴板）'
+          );
+        }
+      }
+    });
+  };
+
+  if (work.workType === 'game' && !work.detailMeta?.activationDone) {
+    const shouldTryAutoFetch =
+      !resolvedSerialKey &&
+      work.isOwned &&
+      (drmKind === 'playdrm' ||
+        ((drmKind === 'softdenchi' || /^VJ\d{6,9}$/i.test(id)) &&
+          (!work.detailMeta?.serialKeyCheckedAt || (!hadDrmKindBefore && drmKind !== 'none'))));
+    if (shouldTryAutoFetch) {
+      try {
+        const fetchPromise = fetchWorkActivationKey(id, true, pushUpdated).then((fetched) => {
+          if (fetched?.ok && fetched.serialKey) {
+            const k = fetched.serialKey.trim();
+            resolvedSerialKey = k;
+            if (!copiedSerialKey) {
+              try {
+                clipboard.writeText(k);
+                copiedSerialKey = true;
+              } catch {
+                // ignore clipboard write errors
+              }
+            }
+            if (launchReady) {
+              triggerPlayDrmAutoFill(k);
+            }
+          }
+          return fetched;
+        });
+        const fetched = await Promise.race([
+          fetchPromise,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 6500))
+        ]);
+        if (fetched?.ok && fetched.serialKey) {
+          resolvedSerialKey = fetched.serialKey.trim();
+        }
+      } catch {
+        // Never block game launch on activation key fetch errors
+      }
+    }
+    if (resolvedSerialKey && !copiedSerialKey) {
+      try {
+        clipboard.writeText(resolvedSerialKey);
+        copiedSerialKey = true;
+      } catch {
+        // ignore clipboard write errors
+      }
+    }
   }
 
   // 1. Restore independent vault saves BEFORE launching
@@ -223,6 +407,12 @@ export async function launchWork(
     }
   }
 
+  spawnedPid = child.pid;
+  launchReady = true;
+  if (resolvedSerialKey) {
+    triggerPlayDrmAutoFill(resolvedSerialKey);
+  }
+
   const updatedStart = upsertWork({
     workId: id,
     lastPlayedAt: new Date().toISOString()
@@ -255,12 +445,21 @@ export async function launchWork(
     });
   }
 
+  const baseMessage = fallbackNote
+    ? fallbackNote
+    : launchedWithLE
+      ? '已通过 Locale Emulator 日区转区启动'
+      : '已启动游戏';
+
   return {
     ok: true,
-    message: fallbackNote
-      ? fallbackNote
-      : launchedWithLE
-        ? '已通过 Locale Emulator 日区转区启动'
-        : '已启动游戏'
+    copiedSerialKey,
+    message: copiedSerialKey
+      ? drmKind === 'playdrm' && autoFillStarted
+        ? `${baseMessage}，已复制密匙并将自动填入激活`
+        : drmKind === 'playdrm'
+          ? `${baseMessage}，已复制密匙到剪贴板（按 Ctrl+V 粘贴）`
+          : `${baseMessage}，已复制激活码到剪贴板（按 Ctrl+V 粘贴）`
+      : baseMessage
   };
 }
