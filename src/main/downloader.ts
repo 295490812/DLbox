@@ -63,11 +63,32 @@ export function resumeDownload(workId: string): { ok: boolean; paused: boolean }
   return { ok: true, paused: ctrl.isPaused() };
 }
 
-export function cancelDownload(workId: string): { ok: boolean } {
-  const ctrl = activeDownloadControllers.get(workId.toUpperCase());
-  if (!ctrl) return { ok: false };
-  ctrl.cancel();
-  return { ok: true };
+export function cancelDownload(workId: string, win?: BrowserWindow | null): { ok: boolean } {
+  const id = workId.toUpperCase();
+  const ctrl = activeDownloadControllers.get(id);
+  if (ctrl) {
+    ctrl.cancel();
+    return { ok: true };
+  }
+  // Fallback: recover any stale/zombie 'downloading' status when no live controller exists
+  const existing = getWork(id);
+  if (existing && existing.status === 'downloading') {
+    const reverted = upsertWork({
+      workId: id,
+      status: existing.installDir && fs.existsSync(existing.installDir) ? 'installed' : 'not_installed'
+    });
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('work:updated', reverted);
+      win.webContents.send('download:progress', {
+        workId: id,
+        stage: 'cancelled',
+        percent: 0,
+        message: '已取消下载'
+      });
+    }
+    return { ok: true };
+  }
+  return { ok: false };
 }
 
 const IGNORED_EXE_PATTERNS = [
@@ -828,7 +849,13 @@ async function downloadWorkViaDlsitePlay(
   | { ok: true; archivePath: string; totalBytes: number }
   | { ok: false; reason?: string }
 > {
+  if (pauseGate?.isCancelled()) {
+    return { ok: false, reason: 'DOWNLOAD_CANCELLED' };
+  }
   const auth = await ensureDlsitePlaySession();
+  if (pauseGate?.isCancelled()) {
+    return { ok: false, reason: 'DOWNLOAD_CANCELLED' };
+  }
   if (!auth.ok) {
     return { ok: false, reason: 'DLsite Play 登录态未就绪' };
   }
@@ -855,6 +882,21 @@ async function downloadWorkViaDlsitePlay(
   >((resolve) => {
     resolveDownload = resolve;
   });
+
+  // Immediately abort hidden window & any in-flight wait when user cancels during preparation
+  let wakeSleep: (() => void) | null = null;
+  const onAbortPrepare = () => {
+    if (!downloadStarted) {
+      try {
+        if (!hidden.isDestroyed()) hidden.destroy();
+      } catch {
+        // ignore
+      }
+      wakeSleep?.();
+      resolveDownload?.({ ok: false, reason: 'DOWNLOAD_CANCELLED' });
+    }
+  };
+  pauseGate?.signal.addEventListener('abort', onAbortPrepare, { once: true });
 
   const onWillDownload = (_event: Electron.Event, item: Electron.DownloadItem, webContents: Electron.WebContents) => {
     if (hidden.isDestroyed() || webContents.id !== hidden.webContents.id) return;
@@ -1014,6 +1056,9 @@ async function downloadWorkViaDlsitePlay(
             pauseGate
           );
           if (!partRes.ok) {
+            if (partRes.reason === 'DOWNLOAD_CANCELLED' || pauseGate?.isCancelled()) {
+              return { ok: false, reason: 'DOWNLOAD_CANCELLED' };
+            }
             allOk = false;
             break;
           }
@@ -1056,7 +1101,25 @@ async function downloadWorkViaDlsitePlay(
         }
       }
 
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise<void>((r) => {
+        if (pauseGate?.isCancelled() || hidden.isDestroyed()) {
+          r();
+          return;
+        }
+        const t = setTimeout(() => {
+          wakeSleep = null;
+          r();
+        }, 500);
+        wakeSleep = () => {
+          clearTimeout(t);
+          wakeSleep = null;
+          r();
+        };
+      });
+    }
+
+    if (pauseGate?.isCancelled()) {
+      return { ok: false, reason: 'DOWNLOAD_CANCELLED' };
     }
 
     if (downloadStarted) {
@@ -1071,8 +1134,12 @@ async function downloadWorkViaDlsitePlay(
     });
     return { ok: false };
   } catch (err) {
+    if (pauseGate?.isCancelled()) {
+      return { ok: false, reason: 'DOWNLOAD_CANCELLED' };
+    }
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   } finally {
+    pauseGate?.signal.removeEventListener('abort', onAbortPrepare);
     internalDownloaderWebContentsIds.delete(hiddenWebContentsId);
     session.defaultSession.removeListener('will-download', onWillDownload);
     if (!hidden.isDestroyed()) {
@@ -1115,19 +1182,6 @@ export async function installOrUpdateWork(
 
   try {
     if (!archivePath) {
-      const downloadingWork = upsertWork({
-        workId: id,
-        status: 'downloading',
-        installedAt: new Date().toISOString()
-      });
-      emitWorkUpdated(win, downloadingWork);
-      emitProgress(win, {
-        workId: id,
-        stage: 'downloading',
-        percent: 0,
-        message: work.libraryCategory === 'trial_cien' ? '正在请求下载地址...' : '正在请求 DLsite 下载地址...'
-      });
-
       const reportProgress = (receivedBytes: number, totalBytes: number, partLabel?: string) => {
         lastReceivedBytes = receivedBytes;
         lastTotalBytes = totalBytes;
@@ -1207,7 +1261,21 @@ export async function installOrUpdateWork(
           abortController.abort();
         }
       };
+      // Register controller BEFORE emitting 'downloading' so cancel is instant from frame 0
       registerDownloadController(id, fetchCtrl);
+
+      const downloadingWork = upsertWork({
+        workId: id,
+        status: 'downloading',
+        installedAt: new Date().toISOString()
+      });
+      emitWorkUpdated(win, downloadingWork);
+      emitProgress(win, {
+        workId: id,
+        stage: 'downloading',
+        percent: 0,
+        message: work.libraryCategory === 'trial_cien' ? '正在请求下载地址...' : '正在请求 DLsite 下载地址...'
+      });
 
       let dlResult:
         | { ok: true; archivePath: string; totalBytes: number }

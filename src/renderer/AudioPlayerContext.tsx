@@ -629,9 +629,10 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
       audioTimeSec: curSec,
       trackDurationSec: totalDur,
       playbackRate: audioSpeed,
+      volume: audioVolume,
       updatedAtMs: Date.now()
     };
-  }, [activeLyricIdx, lyricLines, audioDuration, activeTrack, audioTime, playingWork, isPlaying, audioSpeed]);
+  }, [activeLyricIdx, lyricLines, audioDuration, activeTrack, audioTime, playingWork, isPlaying, audioSpeed, audioVolume]);
 
   // Continuously push live subtitle state to external KTV floating window (only when open)
   useEffect(() => {
@@ -660,12 +661,16 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
     const offSeek = window.dlsiteApi.onSeekAudioFromSubtitle((targetSec) => {
       seekTo(targetSec);
     });
+    const offVolume = window.dlsiteApi.onSetAudioVolumeFromSubtitle((vol) => {
+      setAudioVolume(vol);
+    });
     return () => {
       offToggle();
       offAction();
       offSeek();
+      offVolume();
     };
-  }, [togglePlayPause, playAdjacentTrack, seekBy, seekTo]);
+  }, [togglePlayPause, playAdjacentTrack, seekBy, seekTo, setAudioVolume]);
 
   // Sync external KTV subtitle window open/closed state
   useEffect(() => {

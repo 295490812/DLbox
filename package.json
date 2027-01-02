@@ -1,6 +1,6 @@
 {
   "name": "dlbox",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "DLbox — Steam-like Windows desktop client for DLsite",
   "main": "dist-electron/main/index.js",
   "scripts": {

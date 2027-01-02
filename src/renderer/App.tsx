@@ -2425,7 +2425,9 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
         const persistedUpdates = persisted?.updates || gameUpdatesCacheRef.current.get(wid) || [];
         setGameRecentUpdates(!isMediaBrowserWork(selectedWork) ? persistedUpdates.slice(0, 3) : []);
 
-        if (!persisted?.fetchedAt) {
+        const needsAgeRefresh =
+          persisted?.ageRating === 'r18' && (persisted?.ageSchemaVer || 0) < 2;
+        if (!persisted?.fetchedAt || needsAgeRefresh) {
           const targetSite: StoreSite = selectedWork.productUrl?.includes('/home/')
             ? 'home'
             : effectiveR18
@@ -5579,9 +5581,19 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                 <div className="hero-meta-row">
                                   {ageRating && (
                                     <span
-                                      className={`hero-age-pill ${ageRating === 'r18' ? 'r18' : 'all'}`}
+                                      className={`hero-age-pill ${
+                                        ageRating === 'r18'
+                                          ? 'r18'
+                                          : ageRating === 'r15'
+                                            ? 'r15'
+                                            : 'all'
+                                      }`}
                                     >
-                                      {ageRating === 'r18' ? 'R18' : '全年龄'}
+                                      {ageRating === 'r18'
+                                        ? 'R18'
+                                        : ageRating === 'r15'
+                                          ? 'R15'
+                                          : '全年龄'}
                                     </span>
                                   )}
                                   <span className={`hero-type-pill type-${selectedWork.workType}`}>
@@ -5756,16 +5768,27 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                       const isExtracting =
                         work.status === 'extracting' || dlProg?.stage === 'extracting';
                       const isPaused = Boolean(!isExtracting && dlProg?.paused);
+                      const hasStartedTransfer = Boolean(
+                        dlProg?.paused ||
+                          (typeof dlProg?.receivedBytes === 'number' && dlProg.receivedBytes > 0) ||
+                          (typeof dlProg?.percent === 'number' && dlProg.percent > 0)
+                      );
                       const canTogglePause =
                         !isExtracting &&
                         work.status === 'downloading' &&
-                        dlProg?.stage === 'downloading';
+                        dlProg?.stage === 'downloading' &&
+                        hasStartedTransfer;
+                      const isPreparing = !isExtracting && work.status === 'downloading' && !canTogglePause;
                       const rawPct =
                         typeof dlProg?.percent === 'number' && Number.isFinite(dlProg.percent)
                           ? dlProg.percent
                           : 0;
                       const pct = Math.max(0, Math.min(100, Math.round(rawPct)));
                       const pctText = pct > 0 ? ` (${pct}%)` : '';
+                      const handleCancelClick = async () => {
+                        await window.dlsiteApi.cancelDownload(work.workId);
+                        showToast('已取消下载');
+                      };
                       const labelNode = isExtracting ? (
                         <>
                           <Loader2 size={15} className="spin" />
@@ -5785,39 +5808,59 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                         )
                       ) : (
                         <>
-                          <Loader2 size={15} className="spin" />
-                          <span>准备下载...</span>
+                          <span className="action-prep-default">
+                            <Loader2 size={15} className="spin" />
+                            <span>准备下载...</span>
+                          </span>
+                          <span className="action-prep-hover">
+                            <X size={15} />
+                            <span>取消下载</span>
+                          </span>
                         </>
                       );
                       const fillPct = isExtracting ? pct : canTogglePause ? pct : 0;
                       return (
-                        <button
-                          type="button"
-                          className={`btn action-progress-btn${isExtracting ? ' is-extracting' : ''}${isPaused ? ' is-paused' : ''}${isExtracting && pct === 0 ? ' is-indeterminate' : ''}`}
-                          disabled={!canTogglePause}
-                          onClick={
-                            canTogglePause
-                              ? async () => {
-                                  if (isPaused) {
-                                    await window.dlsiteApi.resumeDownload(work.workId);
-                                  } else {
-                                    await window.dlsiteApi.pauseDownload(work.workId);
-                                  }
-                                }
-                              : undefined
-                          }
-                        >
-                          <span className="action-progress-layer action-progress-base">
-                            {labelNode}
-                          </span>
-                          <span
-                            className="action-progress-layer action-progress-fill"
-                            aria-hidden="true"
-                            style={{ clipPath: `inset(0 ${100 - fillPct}% 0 0)` }}
+                        <div className="action-progress-group">
+                          <button
+                            type="button"
+                            className={`btn action-progress-btn${isExtracting ? ' is-extracting' : ''}${isPaused ? ' is-paused' : ''}${isPreparing ? ' is-preparing' : ''}${isExtracting && pct === 0 ? ' is-indeterminate' : ''}`}
+                            disabled={isExtracting}
+                            onClick={
+                              isPreparing
+                                ? () => void handleCancelClick()
+                                : canTogglePause
+                                  ? async () => {
+                                      if (isPaused) {
+                                        await window.dlsiteApi.resumeDownload(work.workId);
+                                      } else {
+                                        await window.dlsiteApi.pauseDownload(work.workId);
+                                      }
+                                    }
+                                  : undefined
+                            }
                           >
-                            {labelNode}
-                          </span>
-                        </button>
+                            <span className="action-progress-layer action-progress-base">
+                              {labelNode}
+                            </span>
+                            <span
+                              className="action-progress-layer action-progress-fill"
+                              aria-hidden="true"
+                              style={{ clipPath: `inset(0 ${100 - fillPct}% 0 0)` }}
+                            >
+                              {labelNode}
+                            </span>
+                          </button>
+                          {canTogglePause && (
+                            <button
+                              type="button"
+                              className="btn action-cancel-dl-btn"
+                              aria-label="取消下载"
+                              onClick={() => void handleCancelClick()}
+                            >
+                              <X size={16} />
+                            </button>
+                          )}
+                        </div>
                       );
                     };
                     return (

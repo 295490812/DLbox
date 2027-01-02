@@ -21,8 +21,8 @@
 
 ### 下载使用
 前往右侧 **[Releases](https://github.com/295490812/DLbox/releases)** 下载最新版本：
-- 安装版：`DLbox-Setup-0.5.0.exe`
-- 便携版：`DLbox-Portable-0.5.0.zip`（解压后运行 `DLbox.exe`）
+- 安装版：`DLbox-Setup-0.5.1.exe`
+- 便携版：`DLbox-Portable-0.5.1.zip`（解压后运行 `DLbox.exe`）
 
 ---
 
@@ -39,8 +39,8 @@
 
 ### ダウンロード
 **[Releases](https://github.com/295490812/DLbox/releases)** から最新版を取得できます：
-- インストーラー版：`DLbox-Setup-0.5.0.exe`
-- ポータブル版：`DLbox-Portable-0.5.0.zip`（展開して `DLbox.exe` を起動）
+- インストーラー版：`DLbox-Setup-0.5.1.exe`
+- ポータブル版：`DLbox-Portable-0.5.1.zip`（展開して `DLbox.exe` を起動）
 
 ---
 
@@ -57,8 +57,8 @@
 
 ### Download
 Grab the latest Windows build from **[Releases](https://github.com/295490812/DLbox/releases)**:
-- Installer: `DLbox-Setup-0.5.0.exe`
-- Portable: `DLbox-Portable-0.5.0.zip` (extract and run `DLbox.exe`)
+- Installer: `DLbox-Setup-0.5.1.exe`
+- Portable: `DLbox-Portable-0.5.1.zip` (extract and run `DLbox.exe`)
 
 ---
 

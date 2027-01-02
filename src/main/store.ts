@@ -3196,6 +3196,29 @@ function formatFileSize(bytes?: number | string): string | undefined {
   return `${Math.round(n / 1024)} KB`;
 }
 
+function parseAgeRating(
+  rawAgeCategory: unknown,
+  site: StoreSite | string,
+  specs?: Array<{ label: string; value: string }>
+): 'all' | 'r15' | 'r18' {
+  const raw = String(rawAgeCategory ?? '').trim().toLowerCase();
+  if (raw === '1' || raw === 'general' || raw === 'all') return 'all';
+  if (raw === '2' || raw === 'r15' || raw === 'r-15' || raw.includes('15')) return 'r15';
+  if (raw === '3' || raw === 'adult' || raw === 'r18' || raw === 'r-18' || raw.includes('18')) {
+    return 'r18';
+  }
+  if (specs && specs.length > 0) {
+    const ageSpec = specs.find((s) => /年龄|年齢|age/i.test(s.label));
+    if (ageSpec) {
+      const v = ageSpec.value.toLowerCase();
+      if (/r[\s-]*15|15岁|15歳/i.test(v)) return 'r15';
+      if (/全年龄|全年齢|all\s*ages|general/i.test(v)) return 'all';
+      if (/r[\s-]*18|18禁|成人|adult/i.test(v)) return 'r18';
+    }
+  }
+  return /^(home|soft|comic)$/i.test(String(site || '')) ? 'all' : 'r18';
+}
+
 export async function fetchStoreWorkDetail(
   site: StoreSite,
   workId: string
@@ -3566,9 +3589,7 @@ export async function fetchStoreWorkDetail(
   if (!cienUrl && makerId) {
     cienUrl = await lookupCircleCienUrl(makerId);
   }
-  const ageCategoryRaw = String(raw?.age_category ?? '').toLowerCase();
-  const ageRating: 'r18' | 'all' =
-    ageCategoryRaw === '1' || ageCategoryRaw === 'general' || site === 'home' ? 'all' : 'r18';
+  const ageRating = parseAgeRating(raw?.age_category, site, specs);
 
   const resolvedPrice =
     typeof stat?.price === 'number' && stat.price >= 0
@@ -3680,7 +3701,8 @@ export interface LightProductMetaResult {
     seriesId?: string;
     seriesName?: string;
     cienUrl?: string;
-    ageRating?: 'r18' | 'all';
+    ageRating?: 'r18' | 'r15' | 'all';
+    ageSchemaVer?: number;
     releaseDate?: string;
     rateAverage?: number;
     creators: { role: string; names: string[] }[];
@@ -3853,11 +3875,7 @@ export async function fetchLightProductDetailMeta(
     (typeof raw.series_name === 'string' && raw.series_name.trim()
       ? raw.series_name.trim()
       : undefined);
-  const ageRaw = String(raw.age_category ?? '').toLowerCase();
-  const ageRating: 'r18' | 'all' =
-    ageRaw === '1' || ageRaw === 'general' || matchedSite === 'home' || matchedSite === 'soft' || matchedSite === 'comic'
-      ? 'all'
-      : 'r18';
+  const ageRating = parseAgeRating(raw.age_category, matchedSite);
   const releaseDate =
     typeof raw.regist_date === 'string' && raw.regist_date ? raw.regist_date.slice(0, 10) : undefined;
   const rateRaw = Number(raw.rate_average_2dp ?? raw.rate_average ?? 0);
@@ -3875,6 +3893,7 @@ export async function fetchLightProductDetailMeta(
       seriesName,
       cienUrl,
       ageRating,
+      ageSchemaVer: 2,
       releaseDate,
       rateAverage,
       creators,

@@ -149,6 +149,7 @@ const api: DlsiteClientApi = {
   toggleAudioFromSubtitle: () => ipcRenderer.send('subtitle:togglePlay'),
   sendSubtitleAudioAction: (action) => ipcRenderer.send('subtitle:audioAction', action),
   seekAudioFromSubtitle: (targetSec) => ipcRenderer.send('subtitle:seekTo', targetSec),
+  setAudioVolumeFromSubtitle: (volume) => ipcRenderer.send('subtitle:setVolume', volume),
   focusSubtitleWork: () => ipcRenderer.send('subtitle:focusWork'),
   moveSubtitleWindow: (dx, dy) => ipcRenderer.send('subtitle:moveBy', dx, dy),
   startSubtitleDrag: () => ipcRenderer.send('subtitle:dragStart'),
@@ -245,6 +246,11 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, targetSec: number) => cb(targetSec);
     ipcRenderer.on('subtitle:seekTo', listener);
     return () => ipcRenderer.removeListener('subtitle:seekTo', listener);
+  },
+  onSetAudioVolumeFromSubtitle: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, volume: number) => cb(volume);
+    ipcRenderer.on('subtitle:setVolume', listener);
+    return () => ipcRenderer.removeListener('subtitle:setVolume', listener);
   },
 
   onFocusSubtitleWork: (cb) => {

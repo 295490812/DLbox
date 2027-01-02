@@ -1068,6 +1068,7 @@ function registerIpcHandlers(): void {
           seriesName: detail.seriesName,
           cienUrl: detail.cienUrl,
           ageRating: detail.ageRating,
+          ageSchemaVer: 2,
           releaseDate: detail.releaseDate,
           rateAverage: detail.rateAverage,
           creators: detail.creators,
@@ -1700,7 +1701,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('downloads:clearHistory', () => clearDownloadHistory());
   ipcMain.handle('downloads:pause', (_e, workId: string) => pauseDownload(workId));
   ipcMain.handle('downloads:resume', (_e, workId: string) => resumeDownload(workId));
-  ipcMain.handle('downloads:cancel', (_e, workId: string) => cancelDownload(workId));
+  ipcMain.handle('downloads:cancel', (_e, workId: string) => cancelDownload(workId, mainWindow));
   ipcMain.handle('work:fetchFileSize', async (_e, workId: string) => {
     const id = String(workId || '').trim().toUpperCase();
     if (!id) return { fileSize: '' };
@@ -2199,6 +2200,14 @@ function registerIpcHandlers(): void {
     if (!Number.isFinite(targetSec)) return;
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('subtitle:seekTo', Math.max(0, targetSec));
+    }
+  });
+
+  ipcMain.on('subtitle:setVolume', (_e, volume: number) => {
+    if (!Number.isFinite(volume)) return;
+    const clamped = Math.max(0, Math.min(3, volume));
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('subtitle:setVolume', clamped);
     }
   });
 

@@ -55,7 +55,8 @@ export interface WorkDetailMeta {
   seriesId?: string;
   seriesName?: string;
   cienUrl?: string;
-  ageRating?: 'r18' | 'all';
+  ageRating?: 'r18' | 'r15' | 'all';
+  ageSchemaVer?: number;
   releaseDate?: string;
   rateAverage?: number;
   ratingCheckedAt?: string;
@@ -586,7 +587,7 @@ export interface StoreWorkDetail {
   seriesId?: string;
   seriesName?: string;
   cienUrl?: string;
-  ageRating?: 'r18' | 'all';
+  ageRating?: 'r18' | 'r15' | 'all';
   sections: StoreWorkContentSection[];
   updates?: StoreWorkUpdateEntry[];
   reviews?: StoreWorkReview[];
@@ -992,6 +993,7 @@ export interface SubtitleOverlayState {
   lineEndSec?: number;
   audioTimeSec?: number;
   trackDurationSec?: number;
+  volume?: number;
   playbackRate?: number;
   updatedAtMs?: number;
 }
@@ -1204,6 +1206,7 @@ export interface DlsiteClientApi {
   toggleAudioFromSubtitle: () => void;
   sendSubtitleAudioAction: (action: SubtitleAudioAction) => void;
   seekAudioFromSubtitle: (targetSec: number) => void;
+  setAudioVolumeFromSubtitle: (volume: number) => void;
   focusSubtitleWork: () => void;
   moveSubtitleWindow: (dx: number, dy: number) => void;
   startSubtitleDrag: () => void;
@@ -1288,6 +1291,7 @@ export interface DlsiteClientApi {
   onToggleAudioFromSubtitle: (cb: () => void) => () => void;
   onSubtitleAudioAction: (cb: (action: SubtitleAudioAction) => void) => () => void;
   onSeekAudioFromSubtitle: (cb: (targetSec: number) => void) => () => void;
+  onSetAudioVolumeFromSubtitle: (cb: (volume: number) => void) => () => void;
   onFocusSubtitleWork: (cb: (workId: string) => void) => () => void;
   onSubtitlePrefsChange: (cb: (patch: Partial<SubtitlePrefs>) => void) => () => void;
   onSubtitleVisibilityChange: (cb: (open: boolean) => void) => () => void;

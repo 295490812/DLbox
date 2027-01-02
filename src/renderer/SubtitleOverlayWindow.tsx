@@ -2,11 +2,27 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Lock, Pause, Play, SkipBack, SkipForward, Unlock, X } from 'lucide-react';
 import type { SubtitleOverlayState, SubtitlePrefs } from '../shared/types';
 
+const MAX_VOLUME = 3.0;
+const VOLUME_STORAGE_KEY = 'dlsite_audio_volume_v1';
+
+function loadInitialVolume(): number {
+  try {
+    const raw = localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0 && n <= MAX_VOLUME) return n;
+    }
+  } catch {
+    // ignore
+  }
+  return 1.0;
+}
+
 function Seek15Icon({ direction }: { direction: 'back' | 'forward' }) {
   return (
     <svg
-      width="16"
-      height="16"
+      width="13"
+      height="13"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -145,12 +161,23 @@ export function SubtitleOverlayWindow() {
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const [hoverZone, setHoverZone] = useState<'none' | 'window' | 'actions'>('none');
   const [isDraggingWindow, setIsDraggingWindow] = useState(false);
+  const [dragOrigin, setDragOrigin] = useState<'none' | 'subtitle' | 'actions'>('none');
+  const [volume, setVolume] = useState<number>(loadInitialVolume);
+  const [isVolScrubbing, setIsVolScrubbing] = useState(false);
+  const [volTipVisible, setVolTipVisible] = useState(false);
 
   const syncedAtRef = useRef<number>(performance.now());
   const clickTimerRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const actionsRef = useRef<HTMLDivElement | null>(null);
   const dialRef = useRef<HTMLDivElement | null>(null);
+  const volSliderRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastNonZeroVolRef = useRef<number>(1.0);
+  const optimisticVolRef = useRef<{ value: number; untilMs: number } | null>(null);
+  const volTipTimerRef = useRef<number | null>(null);
+  const volScrubPointerRef = useRef<number | null>(null);
+  const suppressActionClickRef = useRef(false);
   const dialScrubRef = useRef<{
     pointerId: number;
     ratio: number;
@@ -163,10 +190,43 @@ export function SubtitleOverlayWindow() {
     startScreenX: number;
     startScreenY: number;
     moved: boolean;
+    source: 'subtitle' | 'actions';
+    captureEl: HTMLElement | null;
   } | null>(null);
   const dragInFlightRef = useRef(false);
   const dragDirtyRef = useRef(false);
   const dragMoveRafRef = useRef<number | null>(null);
+
+  const showVolTipBriefly = useCallback(() => {
+    setVolTipVisible(true);
+    if (volTipTimerRef.current) {
+      window.clearTimeout(volTipTimerRef.current);
+    }
+    volTipTimerRef.current = window.setTimeout(() => {
+      volTipTimerRef.current = null;
+      setVolTipVisible(false);
+    }, 850);
+  }, []);
+
+  const applyVolumeChange = useCallback(
+    (nextRaw: number, showTip = true) => {
+      const clamped = Math.round(Math.max(0, Math.min(MAX_VOLUME, nextRaw)) * 100) / 100;
+      if (clamped > 0.01) {
+        lastNonZeroVolRef.current = clamped;
+      }
+      optimisticVolRef.current = { value: clamped, untilMs: performance.now() + 450 };
+      setVolume(clamped);
+      window.dlsiteApi.setAudioVolumeFromSubtitle(clamped);
+      if (showTip) showVolTipBriefly();
+    },
+    [showVolTipBriefly]
+  );
+
+  const volFromVerticalSliderEvent = useCallback((clientY: number, rect: DOMRect): number => {
+    if (rect.height <= 0) return 1;
+    const ratio = Math.max(0, Math.min(1, (rect.bottom - clientY) / rect.height));
+    return Math.round(ratio * MAX_VOLUME * 20) / 20;
+  }, []);
 
   const flushDragStep = useCallback(() => {
     if (dragInFlightRef.current || !dragRef.current?.moved) return;
@@ -192,12 +252,14 @@ export function SubtitleOverlayWindow() {
     if (dragRef.current?.moved) return;
     const el = actionsRef.current;
     if (!el) return;
-    const r = el.getBoundingClientRect();
-    const d = dialRef.current?.getBoundingClientRect();
-    const left = d ? Math.min(r.left, d.left) : r.left;
-    const top = d ? Math.min(r.top, d.top) : r.top;
-    const right = d ? Math.max(r.right, d.right) : r.right;
-    const bottom = d ? Math.max(r.bottom, d.bottom) : r.bottom;
+    const rects: DOMRect[] = [el.getBoundingClientRect()];
+    if (dialRef.current) rects.push(dialRef.current.getBoundingClientRect());
+    if (closeBtnRef.current) rects.push(closeBtnRef.current.getBoundingClientRect());
+    if (volSliderRef.current) rects.push(volSliderRef.current.getBoundingClientRect());
+    const left = Math.min(...rects.map((r) => r.left));
+    const top = Math.min(...rects.map((r) => r.top));
+    const right = Math.max(...rects.map((r) => r.right));
+    const bottom = Math.max(...rects.map((r) => r.bottom));
     const width = right - left;
     const height = bottom - top;
     if (width > 0 && height > 0) {
@@ -238,6 +300,7 @@ export function SubtitleOverlayWindow() {
         dragRef.current = null;
         dragDirtyRef.current = false;
         setIsDraggingWindow(false);
+        setDragOrigin('none');
         window.dlsiteApi.endSubtitleDrag();
       }
       if (clickTimerRef.current) {
@@ -277,6 +340,15 @@ export function SubtitleOverlayWindow() {
         optimisticTrackRef.current = null;
         setTrackRatio(computeTrackRatio(next, now, now));
       }
+      if (typeof next.volume === 'number' && Number.isFinite(next.volume)) {
+        const optVol = optimisticVolRef.current;
+        if (!optVol || now >= optVol.untilMs) {
+          optimisticVolRef.current = null;
+          const clampedVol = Math.max(0, Math.min(MAX_VOLUME, next.volume));
+          setVolume(clampedVol);
+          if (clampedVol > 0.01) lastNonZeroVolRef.current = clampedVol;
+        }
+      }
     };
 
     window.dlsiteApi
@@ -310,6 +382,10 @@ export function SubtitleOverlayWindow() {
         window.cancelAnimationFrame(dragMoveRafRef.current);
         dragMoveRafRef.current = null;
       }
+      if (volTipTimerRef.current !== null) {
+        window.clearTimeout(volTipTimerRef.current);
+        volTipTimerRef.current = null;
+      }
       window.dlsiteApi.endSubtitleDrag();
       window.dlsiteApi.setSubtitleInteracting(false);
     };
@@ -325,6 +401,7 @@ export function SubtitleOverlayWindow() {
         dragRef.current = null;
         dragDirtyRef.current = false;
         setIsDraggingWindow(false);
+        setDragOrigin('none');
         window.dlsiteApi.endSubtitleDrag();
       }
     };
@@ -379,8 +456,8 @@ export function SubtitleOverlayWindow() {
       ? state.trackDurationSec
       : 0;
   const displayTrackRatio = scrubRatio !== null ? scrubRatio : trackRatio;
-  const dialCenter = 23;
-  const dialRadius = 19.2;
+  const dialCenter = 21;
+  const dialRadius = 17.5;
   const dialCircumference = 2 * Math.PI * dialRadius;
   const dialDashOffset = dialCircumference * (1 - displayTrackRatio);
   const dialAngle = displayTrackRatio * Math.PI * 2 - Math.PI / 2;
@@ -396,10 +473,89 @@ export function SubtitleOverlayWindow() {
   const hoverDotX = dialCenter + dialRadius * Math.cos(hoverAngle);
   const hoverDotY = dialCenter + dialRadius * Math.sin(hoverAngle);
 
+  const volPercent = Math.round(volume * 100);
+  const volFillPct = Math.max(0, Math.min(100, (volume / MAX_VOLUME) * 100));
+  const isVolBoosted = volume > 1.001;
+
+  const beginWindowDrag = (
+    e: React.PointerEvent<HTMLElement>,
+    source: 'subtitle' | 'actions',
+    captureImmediately: boolean
+  ) => {
+    if (prefs.locked || e.button !== 0) return;
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startScreenX: e.screenX,
+      startScreenY: e.screenY,
+      moved: false,
+      source,
+      captureEl: e.currentTarget
+    };
+    dragDirtyRef.current = false;
+    window.dlsiteApi.startSubtitleDrag();
+    if (captureImmediately) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const moveWindowDrag = (e: React.PointerEvent<HTMLElement>) => {
+    const d = dragRef.current;
+    if (!d || prefs.locked) return;
+    if (!d.moved) {
+      const totalDist = Math.hypot(e.screenX - d.startScreenX, e.screenY - d.startScreenY);
+      if (totalDist > 4) {
+        d.moved = true;
+        setIsDraggingWindow(true);
+        setDragOrigin(d.source);
+        if (d.source === 'actions') {
+          suppressActionClickRef.current = true;
+          try {
+            d.captureEl?.setPointerCapture(d.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    if (d.moved) {
+      dragDirtyRef.current = true;
+      if (!dragInFlightRef.current && dragMoveRafRef.current === null) {
+        dragMoveRafRef.current = window.requestAnimationFrame(() => {
+          dragMoveRafRef.current = null;
+          flushDragStep();
+        });
+      }
+    }
+  };
+
+  const endWindowDrag = (e: React.PointerEvent<HTMLElement>): { hadDrag: boolean; moved: boolean } => {
+    if (dragMoveRafRef.current !== null) {
+      window.cancelAnimationFrame(dragMoveRafRef.current);
+      dragMoveRafRef.current = null;
+    }
+    dragDirtyRef.current = false;
+    const d = dragRef.current;
+    dragRef.current = null;
+    setIsDraggingWindow(false);
+    setDragOrigin('none');
+    window.dlsiteApi.endSubtitleDrag();
+    if (!d) return { hadDrag: false, moved: false };
+    try {
+      (d.captureEl || e.currentTarget).releasePointerCapture(d.pointerId);
+    } catch {
+      // ignore
+    }
+    return { hadDrag: true, moved: d.moved };
+  };
+
   return (
     <div
       ref={rootRef}
-      className={`ktv-root ${prefs.locked ? 'locked' : 'unlocked'}${isDraggingWindow ? ' is-dragging' : ''}`}
+      className={`ktv-root ${prefs.locked ? 'locked' : 'unlocked'}${isDraggingWindow ? ' is-dragging' : ''}${dragOrigin === 'actions' ? ' is-dragging-actions' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
         if (prefs.locked) return;
@@ -408,9 +564,41 @@ export function SubtitleOverlayWindow() {
     >
       <div
         ref={actionsRef}
-        className={`ktv-top-actions${hoverZone !== 'none' ? ' is-revealed' : ''}${hoverZone === 'actions' || isScrubbing ? ' is-active-zone' : ''}`}
-        onPointerDown={(e) => e.stopPropagation()}
+        className={`ktv-top-actions${hoverZone !== 'none' ? ' is-revealed' : ''}${hoverZone === 'actions' || isScrubbing || isVolScrubbing || dragOrigin === 'actions' ? ' is-active-zone' : ''}`}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          beginWindowDrag(e, 'actions', false);
+        }}
+        onPointerMove={(e) => {
+          moveWindowDrag(e);
+        }}
+        onPointerUp={(e) => {
+          const res = endWindowDrag(e);
+          if (res.moved) {
+            window.setTimeout(() => {
+              suppressActionClickRef.current = false;
+            }, 0);
+          }
+        }}
+        onPointerCancel={(e) => {
+          endWindowDrag(e);
+          suppressActionClickRef.current = false;
+        }}
+        onClickCapture={(e) => {
+          if (suppressActionClickRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            suppressActionClickRef.current = false;
+          }
+        }}
         onClick={(e) => e.stopPropagation()}
+        onWheel={(e) => {
+          if (prefs.locked) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const delta = e.deltaY < 0 ? 0.05 : -0.05;
+          applyVolumeChange(volume + delta, true);
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -426,7 +614,7 @@ export function SubtitleOverlayWindow() {
         </button>
         <button
           type="button"
-          className="ktv-top-btn"
+          className="ktv-top-btn ktv-seek15-btn ktv-seek15-back"
           title="后退 15 秒"
           onClick={() => window.dlsiteApi.sendSubtitleAudioAction('seekBack15')}
         >
@@ -438,23 +626,12 @@ export function SubtitleOverlayWindow() {
           onPointerLeave={() => {
             if (!dialScrubRef.current) setHoverRatio(null);
           }}
-          onWheel={(e) => {
-            if (trackDuration <= 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const deltaSec = e.deltaY < 0 ? 5 : -5;
-            const curSec = displayTrackRatio * trackDuration;
-            const targetSec = Math.max(0, Math.min(trackDuration, curSec + deltaSec));
-            const nextRatio = targetSec / trackDuration;
-            optimisticTrackRef.current = { ratio: nextRatio, untilMs: performance.now() + 400 };
-            setTrackRatio(nextRatio);
-            window.dlsiteApi.seekAudioFromSubtitle(targetSec);
-          }}
           onPointerDown={(e) => {
             if (e.button !== 0 || trackDuration <= 0) return;
-            e.stopPropagation();
             const rect = e.currentTarget.getBoundingClientRect();
-            const { ratio } = ratioFromDialPointer(e.clientX, e.clientY, rect);
+            const { ratio, dist } = ratioFromDialPointer(e.clientX, e.clientY, rect);
+            if (dist < 11.5) return;
+            e.stopPropagation();
             dialScrubRef.current = { pointerId: e.pointerId, ratio };
             setHoverRatio(null);
             setScrubRatio(ratio);
@@ -471,7 +648,7 @@ export function SubtitleOverlayWindow() {
             const s = dialScrubRef.current;
             if (s) {
               e.stopPropagation();
-              if (dist < 4) return;
+              if (dist < 3.5) return;
               let next = raw;
               if (s.ratio > 0.78 && raw < 0.22) {
                 next = 1;
@@ -494,7 +671,7 @@ export function SubtitleOverlayWindow() {
               if (hoverRatio !== null) setHoverRatio(null);
               return;
             }
-            if (dist >= 12.5) {
+            if (dist >= 11.5) {
               setHoverRatio(raw);
             } else if (hoverRatio !== null) {
               setHoverRatio(null);
@@ -540,9 +717,9 @@ export function SubtitleOverlayWindow() {
           )}
           <svg
             className="ktv-dial-ring"
-            width="46"
-            height="46"
-            viewBox="0 0 46 46"
+            width="42"
+            height="42"
+            viewBox="0 0 42 42"
             aria-hidden="true"
           >
             <defs>
@@ -593,14 +770,14 @@ export function SubtitleOverlayWindow() {
                     className="ktv-dial-hover-dot"
                     cx={hoverDotX}
                     cy={hoverDotY}
-                    r={2.8}
+                    r={2.5}
                   />
                 )}
                 <circle
                   className="ktv-dial-thumb"
                   cx={dialThumbX}
                   cy={dialThumbY}
-                  r={isScrubbing ? 4.4 : isRingHover ? 3.7 : 2.5}
+                  r={isScrubbing ? 4.1 : isRingHover ? 3.5 : 2.4}
                 />
               </>
             )}
@@ -610,18 +787,17 @@ export function SubtitleOverlayWindow() {
             className="ktv-dial-center"
             title={state.isPlaying ? '暂停' : '播放'}
             onPointerEnter={() => setHoverRatio(null)}
-            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               window.dlsiteApi.sendSubtitleAudioAction('togglePlay');
             }}
           >
-            {state.isPlaying ? <Pause size={12} /> : <Play size={12} style={{ marginLeft: 1.5 }} />}
+            {state.isPlaying ? <Pause size={11} /> : <Play size={11} style={{ marginLeft: 1.5 }} />}
           </button>
         </div>
         <button
           type="button"
-          className="ktv-top-btn"
+          className="ktv-top-btn ktv-seek15-btn ktv-seek15-fwd"
           title="快进 15 秒"
           onClick={() => window.dlsiteApi.sendSubtitleAudioAction('seekForward15')}
         >
@@ -635,22 +811,95 @@ export function SubtitleOverlayWindow() {
         >
           <SkipForward size={13} />
         </button>
-        <span className="ktv-top-sep" aria-hidden="true" />
+        <div
+          className={`ktv-vol-vwrap${isVolScrubbing ? ' is-scrubbing' : ''}${isVolBoosted ? ' is-boosted' : ''}`}
+        >
+          {(isVolScrubbing || volTipVisible) && (
+            <div className={`ktv-vol-tip${isVolBoosted ? ' is-boosted' : ''}`} aria-hidden="true">
+              {volPercent}%
+            </div>
+          )}
+          <div
+            ref={volSliderRef}
+            className="ktv-vol-vslider"
+            role="slider"
+            aria-label="音量"
+            aria-orientation="vertical"
+            aria-valuemin={0}
+            aria-valuemax={300}
+            aria-valuenow={volPercent}
+            title={`音量 ${volPercent}%（上下拖动调音量，双击恢复 100%）`}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              applyVolumeChange(1.0, true);
+            }}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              volScrubPointerRef.current = e.pointerId;
+              setIsVolScrubbing(true);
+              window.dlsiteApi.setSubtitleInteracting(true);
+              const rect = e.currentTarget.getBoundingClientRect();
+              applyVolumeChange(volFromVerticalSliderEvent(e.clientY, rect), true);
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+            }}
+            onPointerMove={(e) => {
+              if (volScrubPointerRef.current !== e.pointerId) return;
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              applyVolumeChange(volFromVerticalSliderEvent(e.clientY, rect), true);
+            }}
+            onPointerUp={(e) => {
+              if (volScrubPointerRef.current !== e.pointerId) return;
+              e.stopPropagation();
+              volScrubPointerRef.current = null;
+              setIsVolScrubbing(false);
+              window.dlsiteApi.setSubtitleInteracting(false);
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+            }}
+            onPointerCancel={(e) => {
+              if (volScrubPointerRef.current !== e.pointerId) return;
+              volScrubPointerRef.current = null;
+              setIsVolScrubbing(false);
+              window.dlsiteApi.setSubtitleInteracting(false);
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+            }}
+          >
+            <div className="ktv-vol-vtrack">
+              <span className="ktv-vol-vunity" aria-hidden="true" />
+              <div className="ktv-vol-vfill" style={{ height: `${volFillPct}%` }} />
+              <span className="ktv-vol-vthumb" style={{ bottom: `${volFillPct}%` }} />
+            </div>
+          </div>
+        </div>
         <button
           type="button"
-          className={`ktv-top-btn ${prefs.locked ? 'is-active' : ''}`}
+          className={`ktv-top-btn ktv-lock-btn ${prefs.locked ? 'is-active' : ''}`}
           title={prefs.locked ? '解锁字幕' : '锁定字幕'}
           onClick={() => setPrefs((prev) => ({ ...prev, locked: !prev.locked }))}
         >
           {prefs.locked ? <Lock size={13} /> : <Unlock size={13} />}
         </button>
         <button
+          ref={closeBtnRef}
           type="button"
-          className="ktv-top-btn ktv-top-close"
+          className="ktv-top-close-corner"
           title="关闭桌面字幕"
           onClick={() => void window.dlsiteApi.closeSubtitleWindow()}
         >
-          <X size={13} />
+          <X size={10} strokeWidth={2.5} />
         </button>
       </div>
 
@@ -660,59 +909,12 @@ export function SubtitleOverlayWindow() {
           opacity: prefs.opacity,
           backgroundColor: prefs.bgColor
         }}
-        onPointerDown={(e) => {
-          if (prefs.locked || e.button !== 0) return;
-          dragRef.current = {
-            pointerId: e.pointerId,
-            startScreenX: e.screenX,
-            startScreenY: e.screenY,
-            moved: false
-          };
-          dragDirtyRef.current = false;
-          window.dlsiteApi.startSubtitleDrag();
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId);
-          } catch {
-            // ignore
-          }
-        }}
-        onPointerMove={(e) => {
-          const d = dragRef.current;
-          if (!d || prefs.locked) return;
-          if (!d.moved) {
-            const totalDist = Math.hypot(e.screenX - d.startScreenX, e.screenY - d.startScreenY);
-            if (totalDist > 4) {
-              d.moved = true;
-              setIsDraggingWindow(true);
-            }
-          }
-          if (d.moved) {
-            dragDirtyRef.current = true;
-            if (!dragInFlightRef.current && dragMoveRafRef.current === null) {
-              dragMoveRafRef.current = window.requestAnimationFrame(() => {
-                dragMoveRafRef.current = null;
-                flushDragStep();
-              });
-            }
-          }
-        }}
+        onPointerDown={(e) => beginWindowDrag(e, 'subtitle', true)}
+        onPointerMove={(e) => moveWindowDrag(e)}
         onPointerUp={(e) => {
-          if (dragMoveRafRef.current !== null) {
-            window.cancelAnimationFrame(dragMoveRafRef.current);
-            dragMoveRafRef.current = null;
-          }
-          dragDirtyRef.current = false;
-          const d = dragRef.current;
-          dragRef.current = null;
-          setIsDraggingWindow(false);
-          window.dlsiteApi.endSubtitleDrag();
-          if (prefs.locked || !d) return;
-          try {
-            e.currentTarget.releasePointerCapture(d.pointerId);
-          } catch {
-            // ignore
-          }
-          if (!d.moved) {
+          const res = endWindowDrag(e);
+          if (prefs.locked || !res.hadDrag) return;
+          if (!res.moved) {
             if (clickTimerRef.current) {
               window.clearTimeout(clickTimerRef.current);
               clickTimerRef.current = null;
@@ -725,15 +927,8 @@ export function SubtitleOverlayWindow() {
             }
           }
         }}
-        onPointerCancel={() => {
-          if (dragMoveRafRef.current !== null) {
-            window.cancelAnimationFrame(dragMoveRafRef.current);
-            dragMoveRafRef.current = null;
-          }
-          dragDirtyRef.current = false;
-          dragRef.current = null;
-          setIsDraggingWindow(false);
-          window.dlsiteApi.endSubtitleDrag();
+        onPointerCancel={(e) => {
+          endWindowDrag(e);
         }}
       >
         <div

@@ -5743,3 +5743,365 @@ html[data-theme='dark'] .action-progress-btn.is-extracting {
   background: rgba(34, 64, 38, 0.65);
   border-color: rgba(134, 239, 172, 0.42);
 }
+
+/* ===== Solid Opaque Popovers, Dropdowns, Context Menus & Modals (Zero Bleed-Through) ===== */
+html[data-theme='dark'] .lib-type-popover,
+html[data-theme='dark'] .dl-locale-popover,
+html[data-theme='dark'] .lib-ctx-menu,
+html[data-theme='dark'] .lib-ctx-submenu,
+html[data-theme='dark'] .pl-pop-ctx-menu,
+html[data-theme='dark'] .pm-file-ctx-menu {
+  background: #1c2838;
+  border: 1px solid #324963;
+  box-shadow: 0 14px 32px rgba(4, 9, 16, 0.62), 0 2px 8px rgba(4, 9, 16, 0.42);
+  color: #dbe7f3;
+}
+
+html[data-theme='dark'] .lib-type-option {
+  color: #dbe7f3;
+}
+
+html[data-theme='dark'] .lib-type-option:hover {
+  background: rgba(102, 192, 244, 0.16);
+  color: #ffffff;
+}
+
+html[data-theme='dark'] .lib-type-opt-count {
+  color: #8da5bd;
+}
+
+html[data-theme='dark'] .lib-type-divider,
+html[data-theme='dark'] .lib-ctx-divider {
+  background: rgba(102, 192, 244, 0.16);
+}
+
+html[data-theme='dark'] .pm-file-ctx-item {
+  color: #dbe7f3;
+}
+
+html[data-theme='dark'] .pm-file-ctx-item:hover {
+  background: rgba(102, 192, 244, 0.16);
+  color: #66c0f4;
+}
+
+html[data-theme='dark'] .dl-spec-modal,
+html[data-theme='dark'] .dl-genre-modal {
+  background: #1b2838;
+  border: 1px solid #314862;
+  box-shadow: 0 20px 56px rgba(4, 9, 16, 0.72);
+}
+
+html[data-theme='dark'] .pl-pop-card,
+html[data-theme='dark'] .lib-playlist-panel {
+  background: #1b2838;
+  border: 1px solid #314862;
+  box-shadow: 0 18px 44px rgba(4, 9, 16, 0.66);
+}
+
+html[data-theme='dark'] .pl-pop-body,
+html[data-theme='dark'] .pl-picker-works-scroll {
+  background: #16202d;
+}
+
+html[data-theme='dark'] .pl-pop-header,
+html[data-theme='dark'] .lib-playlist-head,
+html[data-theme='dark'] .pl-picker-header,
+html[data-theme='dark'] .pl-picker-header.is-tree,
+html[data-theme='dark'] .excl-picker-head,
+html[data-theme='dark'] .excl-picker-footer,
+html[data-theme='dark'] .sse-toolbar,
+html[data-theme='dark'] .sse-pane-header,
+html[data-theme='dark'] .sse-footer {
+  background: #172230;
+  border-color: #2c4159;
+}
+
+html[data-theme='dark'] .pl-pop-add-search-bar,
+html[data-theme='dark'] .pl-pop-sheet-input,
+html[data-theme='dark'] .pl-pop-add-btn,
+html[data-theme='dark'] .pl-pop-more-btn,
+html[data-theme='dark'] .pl-pop-sheet-cancel {
+  background: #141e2b;
+  border-color: #2e435b;
+  color: #dbe7f3;
+}
+
+html[data-theme='dark'] .pl-pop-sheet-cancel:hover {
+  background: #223449;
+}
+
+html[data-theme='dark'] .toast {
+  background: #1e2d3f;
+  border: 1px solid rgba(102, 192, 244, 0.42);
+  color: #e6f0fa;
+  box-shadow: 0 10px 28px rgba(4, 9, 16, 0.56);
+}
+
+html[data-theme='dark'] .steam-footer-bar {
+  background: #171d25;
+  border-top: 1px solid #263547;
+}
+
+html[data-theme='dark'] .dl-store-sidebar,
+html[data-theme='dark'] .cart-summary-card,
+html[data-theme='dark'] .pm-studio-playlist {
+  background: #16202d;
+  border-color: #283b52;
+}
+
+html[data-theme='dark'] .dl-side-filter-header,
+html[data-theme='dark'] .cart-list-toolbar,
+html[data-theme='dark'] .pm-breadcrumb-bar,
+html[data-theme='dark'] .pm-stage-header,
+html[data-theme='dark'] .pm-tweak-bar {
+  background: #1b2838;
+  border-color: #2b4058;
+}
+
+html[data-theme='dark'] .excl-picker-item,
+html[data-theme='dark'] .dlc-picker-row,
+html[data-theme='dark'] .coupon-hint-bar,
+html[data-theme='dark'] .coupon-detail-panel,
+html[data-theme='dark'] .dm-status-card,
+html[data-theme='dark'] .serial-key-box {
+  background: #162230;
+  border-color: #2b4058;
+}
+
+html[data-theme='dark'] .excl-picker-item:hover,
+html[data-theme='dark'] .dlc-picker-row:hover {
+  background: #203145;
+  border-color: rgba(102, 192, 244, 0.42);
+}
+
+/* ===== Steam-Style Dark Cart & Unified Store/Collection Price Palette (No Harsh Neon Red) ===== */
+html[data-theme='dark'] .cart-row {
+  background: #16202d;
+  border: 1px solid rgba(102, 192, 244, 0.14);
+}
+
+html[data-theme='dark'] .cart-row:hover {
+  background: #1b293a;
+  border-color: rgba(102, 192, 244, 0.34);
+}
+
+html[data-theme='dark'] .cart-row.selected {
+  background: #1b2c3f;
+  border-color: rgba(102, 192, 244, 0.52);
+  box-shadow: 0 4px 16px rgba(4, 9, 16, 0.36);
+}
+
+html[data-theme='dark'] .cart-row-type-tag {
+  background: #223548;
+  color: #9ec5e6;
+}
+
+html[data-theme='dark'] .cart-row-discount,
+html[data-theme='dark'] .dl-cal-off-badge,
+html[data-theme='dark'] .dl-cat-rank-off,
+html[data-theme='dark'] .dl-detail-off {
+  background: #4c6b22;
+  color: #beee11;
+}
+
+html[data-theme='dark'] .cart-row-age.r18 {
+  background: rgba(244, 63, 94, 0.18);
+  border: 1px solid rgba(251, 113, 133, 0.34);
+  color: #fda4af;
+}
+
+html[data-theme='dark'] .cart-row-age.safe {
+  background: rgba(76, 107, 34, 0.34);
+  border: 1px solid rgba(190, 238, 17, 0.28);
+  color: #c5f268;
+}
+
+html[data-theme='dark'] .cart-row-lang {
+  background: rgba(102, 192, 244, 0.16);
+  color: #7cc7f7;
+}
+
+html[data-theme='dark'] .cart-row-price-now,
+html[data-theme='dark'] .dl-card-price-now,
+html[data-theme='dark'] .dl-spotlight-mini-price,
+html[data-theme='dark'] .dl-cal-price-now,
+html[data-theme='dark'] .dl-announce-price,
+html[data-theme='dark'] .dl-cat-rank-price,
+html[data-theme='dark'] .dl-detail-announce-price {
+  color: #beee11;
+}
+
+html[data-theme='dark'] .cart-row-price-old,
+html[data-theme='dark'] .cart-summary-original {
+  color: #738895;
+}
+
+html[data-theme='dark'] .cart-row-del-btn {
+  background: #1c2a3a;
+  border-color: #2d425a;
+  color: #8fa8bf;
+}
+
+html[data-theme='dark'] .cart-row-del-btn:hover {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.44);
+  color: #fca5a5;
+}
+
+html[data-theme='dark'] .cart-summary-total {
+  color: #f1f5f9;
+}
+
+html[data-theme='dark'] .cart-summary-coupon-box {
+  background: #121c28;
+  border: 1px solid rgba(102, 192, 244, 0.28);
+}
+
+html[data-theme='dark'] .cart-summary-coupon-head {
+  color: #f6c453;
+}
+
+html[data-theme='dark'] .cart-summary-coupon-name {
+  color: #dbe7f3;
+}
+
+html[data-theme='dark'] .cart-summary-coupon-sub {
+  color: #8ea5bc;
+}
+
+html[data-theme='dark'] .cart-summary-coupon-price {
+  color: #beee11;
+}
+
+html[data-theme='dark'] .cart-summary-empty-tip {
+  background: #131e2b;
+  border: 1px solid rgba(102, 192, 244, 0.16);
+  color: #9eb5ca;
+}
+
+html[data-theme='dark'] .cart-checkout-btn {
+  border: 1px solid #7ab826;
+  background: linear-gradient(90deg, #5c7e10 0%, #75b022 100%);
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+}
+
+html[data-theme='dark'] .cart-checkout-btn:hover:not(:disabled) {
+  background: linear-gradient(90deg, #699114 0%, #86c729 100%);
+  border-color: #92d435;
+}
+
+/* ===== Crisp, Soft Dark-Mode R18 / All-Ages / Danger / Error Badges (Zero Red Halation) ===== */
+html[data-theme='dark'] .hero-age-pill.r18 {
+  background: rgba(244, 63, 94, 0.16);
+  border: 1px solid rgba(251, 113, 133, 0.38);
+  color: #fda4af;
+}
+
+html[data-theme='dark'] .hero-age-pill.r15 {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.38);
+  color: #fcd34d;
+}
+
+html[data-theme='dark'] .hero-age-pill.all {
+  background: rgba(76, 107, 34, 0.32);
+  border: 1px solid rgba(190, 238, 17, 0.32);
+  color: #c5f268;
+}
+
+html[data-theme='dark'] .action-progress-btn.is-preparing:hover {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+html[data-theme='dark'] .action-progress-btn.is-preparing:hover .action-progress-base {
+  color: #fca5a5;
+}
+
+html[data-theme='dark'] .action-cancel-dl-btn {
+  background: #1b2838;
+  border-color: #2f455e;
+  color: #93adc6;
+}
+
+html[data-theme='dark'] .action-cancel-dl-btn:hover {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fca5a5;
+}
+
+html[data-theme='dark'] .dl-icon-circle-btn.active-r18 {
+  background: rgba(244, 63, 94, 0.18);
+  border-color: rgba(251, 113, 133, 0.44);
+  color: #fda4af;
+}
+
+html[data-theme='dark'] .dl-icon-circle-btn.active-r18:hover {
+  background: rgba(244, 63, 94, 0.28);
+  border-color: rgba(253, 164, 175, 0.6);
+  color: #ffe4e6;
+}
+
+html[data-theme='dark'] .excl-tag-count-badge,
+html[data-theme='dark'] .excl-tag-chip {
+  background: rgba(244, 63, 94, 0.16);
+  border: 1px solid rgba(251, 113, 133, 0.34);
+  color: #fda4af;
+}
+
+html[data-theme='dark'] .excl-tag-chip.custom {
+  background: #1c2a3a;
+  border-color: #324963;
+  color: #cbd5e1;
+}
+
+html[data-theme='dark'] .excl-tag-clear-btn:hover {
+  background: rgba(244, 63, 94, 0.18);
+  color: #fda4af;
+}
+
+html[data-theme='dark'] .lib-ctx-item.danger,
+html[data-theme='dark'] .pl-pop-more-item.danger,
+html[data-theme='dark'] .pm-script-more-item.danger {
+  color: #fca5a5;
+}
+
+html[data-theme='dark'] .lib-ctx-item.danger:hover,
+html[data-theme='dark'] .pl-pop-more-item.danger:hover,
+html[data-theme='dark'] .pm-script-more-item.danger:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fecaca;
+}
+
+html[data-theme='dark'] .native-login-error,
+html[data-theme='dark'] .sse-status-strip.error,
+html[data-theme='dark'] .app-update-error-box {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(248, 113, 113, 0.34);
+  color: #fca5a5;
+}
+
+html[data-theme='dark'] .dl-history-err,
+html[data-theme='dark'] .pm-state-error,
+html[data-theme='dark'] .sse-error-text,
+html[data-theme='dark'] .lib-sync-progress-banner.is-error .lib-sync-progress-pct {
+  color: #fca5a5;
+}
+
+html[data-theme='dark'] .dm-shader-tag.suggested {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(251, 113, 133, 0.34);
+  color: #fda4af;
+}
+
+html[data-theme='dark'] .follow-sale-badge {
+  background: #4c6b22;
+  color: #beee11;
+}
+
+html[data-theme='dark'] .dl-latest-cat-pill.tone-video {
+  background: rgba(236, 72, 153, 0.16);
+  color: #f9a8d4;
+}

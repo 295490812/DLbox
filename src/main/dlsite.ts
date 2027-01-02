@@ -510,7 +510,7 @@ export interface PlayWorkMeta {
   siteId?: string;
   remoteUpdatedAt?: string;
   releaseDate?: string;
-  ageRating?: 'r18' | 'all';
+  ageRating?: 'r18' | 'r15' | 'all';
   seriesId?: string;
   seriesName?: string;
   creators?: { role: string; names: string[] }[];
@@ -932,10 +932,12 @@ function parsePlayWorkItem(w: Record<string, any>): { wid: string; meta: PlayWor
       ? w.regist_date.slice(0, 10)
       : undefined;
 
-  let ageRating: 'r18' | 'all' | undefined;
-  const ageVal = String(w.age_category ?? '').toLowerCase();
+  let ageRating: 'r18' | 'r15' | 'all' | undefined;
+  const ageVal = String(w.age_category ?? '').trim().toLowerCase();
   if (ageVal === 'adult' || ageVal === '3' || ageVal.includes('18')) {
     ageRating = 'r18';
+  } else if (ageVal === 'r15' || ageVal === 'r-15' || ageVal === '2' || ageVal.includes('15')) {
+    ageRating = 'r15';
   } else if (ageVal === 'general' || ageVal === '1' || ageVal === 'all') {
     ageRating = 'all';
   } else if (siteId) {

@@ -181,6 +181,31 @@ export async function initDatabase(): Promise<void> {
     // Ignore migration errors
   }
 
+  // Clean up stale downloading/extracting statuses left behind if the app closed mid-transfer
+  try {
+    const staleStmt = db.prepare(
+      "SELECT work_id, install_dir FROM works WHERE status IN ('downloading', 'extracting')"
+    );
+    const staleRows: Array<{ workId: string; installDir: string }> = [];
+    while (staleStmt.step()) {
+      const row = staleStmt.getAsObject() as { work_id?: string; install_dir?: string };
+      if (row.work_id) {
+        staleRows.push({
+          workId: String(row.work_id),
+          installDir: String(row.install_dir || '')
+        });
+      }
+    }
+    staleStmt.free();
+    for (const item of staleRows) {
+      const restoredStatus =
+        item.installDir && fs.existsSync(item.installDir) ? 'installed' : 'not_installed';
+      db.run('UPDATE works SET status = ? WHERE work_id = ?', [restoredStatus, item.workId]);
+    }
+  } catch {
+    // Ignore stale status cleanup errors
+  }
+
   // One-time migration: default Locale Emulator switch to OFF for all works (per-game toggle remembers ON)
   try {
     const migStmt = db.prepare("SELECT value FROM settings WHERE key = 'migrated_le_default_off'");
