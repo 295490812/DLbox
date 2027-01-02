@@ -110,20 +110,110 @@ export async function translateTexts(
   if (!Array.isArray(texts) || texts.length === 0) return [];
   const targetLang = mapLocaleToGoogleLang(targetLocale);
   const results = new Array<string>(texts.length);
-  let cursor = 0;
 
+  // Deduplicate identical strings and fill already-cached items immediately
+  const uncachedByText = new Map<string, number[]>();
+  for (let i = 0; i < texts.length; i++) {
+    const raw = texts[i] ?? '';
+    if (!raw || !raw.trim()) {
+      results[i] = raw;
+      continue;
+    }
+    const cacheKey = `${targetLang}::${raw}`;
+    const cached = translationCache.get(cacheKey);
+    if (cached !== undefined) {
+      results[i] = cached;
+      continue;
+    }
+    const list = uncachedByText.get(raw);
+    if (list) list.push(i);
+    else uncachedByText.set(raw, [i]);
+  }
+
+  if (uncachedByText.size === 0) return results;
+
+  // Separate short single-line items (pack up to 25 per HTTP request for fast webpage translation)
+  // from multi-line or long paragraphs (translated individually with chunking).
+  const shortBatches: string[][] = [];
+  const longItems: string[] = [];
+  let currentBatch: string[] = [];
+  let currentChars = 0;
+
+  for (const text of uncachedByText.keys()) {
+    if (text.length <= 300 && !text.includes('\n') && !text.includes('\r')) {
+      if (currentBatch.length >= 25 || (currentBatch.length > 0 && currentChars + text.length + 1 > 1200)) {
+        shortBatches.push(currentBatch);
+        currentBatch = [];
+        currentChars = 0;
+      }
+      currentBatch.push(text);
+      currentChars += text.length + 1;
+    } else {
+      longItems.push(text);
+    }
+  }
+  if (currentBatch.length > 0) shortBatches.push(currentBatch);
+
+  const assignResult = (source: string, translated: string) => {
+    translationCache.set(`${targetLang}::${source}`, translated);
+    const indices = uncachedByText.get(source);
+    if (indices) {
+      for (const idx of indices) results[idx] = translated;
+    }
+  };
+
+  type Task = { kind: 'batch'; items: string[] } | { kind: 'single'; text: string };
+  const tasks: Task[] = [
+    ...shortBatches.map((items): Task => ({ kind: 'batch', items })),
+    ...longItems.map((text): Task => ({ kind: 'single', text }))
+  ];
+
+  let cursor = 0;
   const worker = async () => {
-    while (cursor < texts.length) {
-      const idx = cursor++;
-      try {
-        results[idx] = await translateOne(texts[idx], targetLang);
-      } catch {
-        results[idx] = texts[idx];
+    while (cursor < tasks.length) {
+      const task = tasks[cursor++];
+      if (task.kind === 'single') {
+        try {
+          const translated = await translateOne(task.text, targetLang);
+          assignResult(task.text, translated);
+        } catch {
+          assignResult(task.text, task.text);
+        }
+      } else if (task.items.length === 1) {
+        const only = task.items[0];
+        try {
+          const translated = await translateOne(only, targetLang);
+          assignResult(only, translated);
+        } catch {
+          assignResult(only, only);
+        }
+      } else {
+        try {
+          const joined = task.items.join('\n');
+          const translatedJoined = await translateSingleChunk(joined, targetLang);
+          const parts = translatedJoined.split(/\r?\n/);
+          if (parts.length === task.items.length) {
+            for (let i = 0; i < task.items.length; i++) {
+              assignResult(task.items[i], parts[i] || task.items[i]);
+            }
+            continue;
+          }
+        } catch {
+          // Fallback to individual translation below
+        }
+        for (const item of task.items) {
+          try {
+            const translated = await translateOne(item, targetLang);
+            assignResult(item, translated);
+          } catch {
+            assignResult(item, item);
+          }
+        }
       }
     }
   };
 
-  const concurrency = Math.min(4, texts.length);
+  const concurrency = Math.min(4, tasks.length);
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   return results;
 }

@@ -1,0 +1,18 @@
+Third-Party Components bundled under resources/unity-demosaic:
+
+1. BepInEx 6 (Bleeding Edge)
+   - Source: https://github.com/BepInEx/BepInEx
+   - Builds: https://builds.bepinex.dev/projects/bepinex_be
+   - License: LGPL-2.1 (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)
+
+2. AssetsTools.NET (v3.0.6)
+   - Source: https://github.com/nesrak1/AssetsTools.NET
+   - License: MIT
+
+3. Unity Type Tree Package (classdata.tpk / lz4.tpk)
+   - Source: https://github.com/AssetRipper/Tpk
+   - License: MIT / Public TypeTree Dumps
+
+4. UnityDemosaic (v1.9.0)
+   - Source: https://github.com/eikanya/UnityDemosaic
+   - Note: Upstream repository does not declare an open-source license file; keep attribution and verify redistribution permission before publishing public releases.

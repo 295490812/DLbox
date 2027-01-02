@@ -281,7 +281,11 @@ export default function LoginGate() {
                 disabled={submitting}
                 onClick={() => handleOAuth(p.id)}
               >
-                <span className="native-oauth-badge" style={{ color: p.accent }}>
+                <span
+                  className="native-oauth-badge"
+                  data-provider={p.id}
+                  style={{ color: p.accent }}
+                >
                   {p.badge}
                 </span>
                 <span>{p.label}</span>

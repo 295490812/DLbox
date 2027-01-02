@@ -154,10 +154,10 @@ export default function CollectionView({
   const [followSort, setFollowSort] = useState<'default' | 'sale_first' | 'name_a'>('default');
   const [unfollowingKey, setUnfollowingKey] = useState('');
 
-  const loadFollowList = async () => {
+  const loadFollowList = async (forceRefresh = false) => {
     setFollowLoading(true);
     try {
-      const res = await window.dlsiteApi.fetchFollowList();
+      const res = await window.dlsiteApi.fetchFollowList(forceRefresh);
       setFollowItems(res.items || []);
       setFollowFolders(res.folders || []);
       setFollowTotalCount(res.totalCount || res.items?.length || 0);
@@ -171,7 +171,7 @@ export default function CollectionView({
 
   useEffect(() => {
     if (kind === 'wishlist' && wishlistSubTab === 'follow' && !followLoaded && !followLoading) {
-      void loadFollowList();
+      void loadFollowList(false);
     }
   }, [kind, wishlistSubTab, followLoaded, followLoading]);
 
@@ -247,25 +247,29 @@ export default function CollectionView({
   const autoSubmittedRef = useRef(false);
   const completedNotifiedRef = useRef(false);
 
-  const load = async (silent = false) => {
+  const load = async (silent = false, forceRefresh = false) => {
     if (!silent) setLoading(true);
     try {
       if (kind === 'wishlist') {
-        const [data, flags] = await Promise.all([
-          window.dlsiteApi.fetchWishlistData(0),
-          window.dlsiteApi.getCartAndWishlistIds().catch(() => ({ cartIds: [], wishlistIds: [] }))
+        const [data, cartData] = await Promise.all([
+          window.dlsiteApi.fetchWishlistData(0, forceRefresh),
+          window.dlsiteApi.fetchCartData(false).catch(() => ({ items: [], coupons: [] }))
         ]);
         // Always hide already-purchased works
         setItems(data.items.filter((it) => !it.isOwned));
         setTotalCount(data.totalCount);
-        setCoupons(data.coupons || []);
-        setCartedIds(new Set(flags.cartIds.map((id) => id.toUpperCase())));
+        if (data.coupons && data.coupons.length > 0) {
+          setCoupons(data.coupons);
+        }
+        setCartedIds(new Set((cartData.items || []).map((it) => it.workId.toUpperCase())));
         setHasLoadedWishlist(true);
       } else {
-        const data = await window.dlsiteApi.fetchCartData();
+        const data = await window.dlsiteApi.fetchCartData(forceRefresh);
         setCartItems(data.items);
         setItems(data.items);
-        setCoupons(data.coupons || []);
+        if (data.coupons && data.coupons.length > 0) {
+          setCoupons(data.coupons);
+        }
         setTotalCount(data.items.length);
       }
     } finally {
@@ -282,14 +286,59 @@ export default function CollectionView({
     setPage(1);
     setCheckoutMode(false);
     setCheckoutLoading(false);
-    void load();
+    void load(false, false);
   }, [kind]);
 
   useEffect(() => {
     if (syncToken > 0) {
-      void load(true);
+      void load(true, true);
     }
   }, [syncToken]);
+
+  useEffect(() => {
+    const offCoupons = window.dlsiteApi.onCouponsUpdated((nextCoupons) => {
+      if (nextCoupons && nextCoupons.length > 0) {
+        setCoupons(nextCoupons);
+      }
+    });
+    if (kind === 'wishlist') {
+      const offWishlist = window.dlsiteApi.onWishlistUpdated((data) => {
+        setItems(data.items.filter((it) => !it.isOwned));
+        setTotalCount(data.totalCount);
+        if (data.coupons && data.coupons.length > 0) {
+          setCoupons(data.coupons);
+        }
+        setHasLoadedWishlist(true);
+      });
+      const offCart = window.dlsiteApi.onCartUpdated((data) => {
+        setCartedIds(new Set((data.items || []).map((it) => it.workId.toUpperCase())));
+      });
+      const offFollow = window.dlsiteApi.onFollowListUpdated((res) => {
+        setFollowItems(res.items || []);
+        setFollowFolders(res.folders || []);
+        setFollowTotalCount(res.totalCount || res.items?.length || 0);
+        setFollowLoaded(true);
+      });
+      return () => {
+        offCoupons();
+        offWishlist();
+        offCart();
+        offFollow();
+      };
+    }
+    const offCart = window.dlsiteApi.onCartUpdated((data) => {
+      setCartItems(data.items);
+      setItems(data.items);
+      if (data.coupons && data.coupons.length > 0) {
+        setCoupons(data.coupons);
+      }
+      setTotalCount(data.items.length);
+    });
+    return () => {
+      offCoupons();
+      offCart();
+    };
+  }, [kind]);
 
   const startInAppCheckout = () => {
     if (selectedCartItems.length === 0) {
@@ -307,7 +356,7 @@ export default function CollectionView({
   const exitInAppCheckout = () => {
     setCheckoutMode(false);
     setCheckoutLoading(false);
-    void load();
+    void load(false, true);
   };
 
   // Exit checkout webview when switching away from the cart tab so Chromium
@@ -813,9 +862,9 @@ export default function CollectionView({
             disabled={kind === 'wishlist' && wishlistSubTab === 'follow' ? followLoading : loading}
             onClick={() => {
               if (kind === 'wishlist' && wishlistSubTab === 'follow') {
-                void loadFollowList();
+                void loadFollowList(true);
               } else {
-                void load();
+                void load(false, true);
               }
             }}
           >

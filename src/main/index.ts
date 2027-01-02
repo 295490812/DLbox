@@ -99,16 +99,22 @@ try {
 import {
   addToCart,
   addToWishlist,
+  clearAllAccountCaches,
   fetchCart,
   fetchCartData,
   fetchFollowList,
+  fetchOwnedCoupons,
   fetchUpgradeNotifications,
   fetchWishlist,
   fetchWishlistData,
+  getCachedCartSnapshot,
+  getCachedFollowListSnapshot,
+  getCachedWishlistSnapshot,
   getCartAndWishlistIds,
   getUserProfile,
   removeFromCart,
   removeFromWishlist,
+  setActiveCouponAccount,
   setCartItemSelected,
   unfollowCreator
 } from './dlsiteAccount';
@@ -142,6 +148,7 @@ import {
   fetchStoreCategoryRanking,
   fetchStoreFeed,
   fetchStoreHome,
+  fetchStoreLatestReleaseGroups,
   fetchStoreReleaseCalendar,
   fetchStoreWorkDetail,
   followCircle,
@@ -164,7 +171,7 @@ import {
   uninstallWork,
   unregisterDownloadController
 } from './downloader';
-import { launchWork } from './launcher';
+import { getRunningWorkIds, launchWork, stopWork } from './launcher';
 import {
   fetchWorkActivationKey,
   getSoftDenchiStatus,
@@ -172,6 +179,16 @@ import {
   openSoftDenchiMeter,
   saveWorkActivationKey
 } from './softdenchi';
+import {
+  applyStaticDemosaic,
+  inspectUnityDemosaic,
+  installDynamicDemosaic,
+  openDemosaicTexturesDir,
+  restoreStaticDemosaic,
+  scanStaticDemosaic,
+  toggleDynamicDemosaic,
+  uninstallDynamicDemosaic
+} from './unityDemosaic';
 import { backupSavesToVault, getSaveVaultInfo, restoreSavesBeforeLaunch } from './saveVault';
 import {
   copyLocalImageToCoverCache,
@@ -854,10 +871,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle('settings:save', async (_e, partial: Partial<AppSettings>) => {
     const updated = saveSettings(partial);
     await applyProxySettings(updated);
-    if (partial.r18Enabled !== undefined || partial.locale !== undefined) {
+    if (
+      partial.r18Enabled !== undefined ||
+      partial.locale !== undefined ||
+      partial.excludedTags !== undefined
+    ) {
       clearStoreCache();
     }
     if (partial.locale !== undefined) {
+      clearAllAccountCaches();
       await syncDlsiteLocaleCookie(updated.locale);
       rebuildTrayMenu(updated.locale);
       for (const win of BrowserWindow.getAllWindows()) {
@@ -940,6 +962,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('dlsite:loginWithPassword', async (_e, loginId: string, password: string): Promise<LoginResult> => {
     const res = await loginWithPassword(loginId, password);
     if (res.ok) {
+      setActiveCouponAccount(loginId);
       await createMainWindow('main-loggedin', true);
       void backfillCienCovers();
       if (loginWindow && !loginWindow.isDestroyed()) {
@@ -963,6 +986,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('dlsite:logout', async () => {
     clearStoreCache();
     clearPlayRuntimeCaches();
+    clearAllAccountCaches();
     await logoutDlsite();
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindowPreloadedOnly = false;
@@ -1024,6 +1048,11 @@ function registerIpcHandlers(): void {
     fetchStoreHome(site, floor)
   );
   ipcMain.handle(
+    'store:latestReleaseGroups',
+    (_e, site: StoreSite, floor: StoreFloor, beforeJstDate: string, daysCount?: number) =>
+      fetchStoreLatestReleaseGroups(site, floor, beforeJstDate, daysCount)
+  );
+  ipcMain.handle(
     'store:feed',
     (_e, site: StoreSite, mode: StoreFeedMode, query?: string, filters?: StoreSearchFilters) =>
       fetchStoreFeed(site, mode, query, filters)
@@ -1047,6 +1076,8 @@ function registerIpcHandlers(): void {
           fetchedAt: new Date().toISOString()
         },
         {
+          title: detail.title,
+          coverUrl: detail.coverUrl,
           fileSize: detail.fileSize,
           circleName: detail.circleName
         }
@@ -1124,41 +1155,138 @@ function registerIpcHandlers(): void {
     (_e, site: StoreSite, seriesId: string, seriesName?: string, page?: number) =>
       fetchSeriesProfile(site, seriesId, seriesName, page)
   );
-  ipcMain.handle('store:followCircle', (_e, site: StoreSite, makerId: string) =>
-    followCircle(site, makerId)
-  );
+  ipcMain.handle('store:followCircle', async (_e, site: StoreSite, makerId: string) => {
+    const res = await followCircle(site, makerId);
+    if (res.ok) {
+      setTimeout(() => {
+        void fetchFollowList({ forceRefresh: true })
+          .then((data) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('account:followListUpdated', data);
+            }
+          })
+          .catch(() => {});
+      }, 800);
+    }
+    return res;
+  });
   ipcMain.handle('translate:texts', (_e, texts: string[], targetLocale: AppLocale) =>
     translateTexts(texts, targetLocale)
   );
   ipcMain.handle('cien:feed', (_e, mode: CienFeedMode, query?: string) => fetchCienFeed(mode, query));
   ipcMain.handle('account:profile', () => getUserProfile());
   ipcMain.handle('account:upgrades', () => fetchUpgradeNotifications());
-  ipcMain.handle('account:wishlist', () => fetchWishlist());
-  ipcMain.handle('account:wishlistData', (_e, limit?: number) => fetchWishlistData(limit));
-  ipcMain.handle('account:followList', () => fetchFollowList());
-  ipcMain.handle('account:unfollowCreator', (_e, followKey: string, site?: StoreSite) =>
-    unfollowCreator(followKey, site)
+  ipcMain.handle('account:coupons', (_e, forceRefresh?: boolean) =>
+    fetchOwnedCoupons({
+      forceRefresh: Boolean(forceRefresh),
+      enrichTargets: false,
+      onBackgroundUpdate: (items) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('account:couponsUpdated', items);
+        }
+      }
+    })
   );
+  ipcMain.handle('account:wishlist', () => fetchWishlist());
+  ipcMain.handle('account:wishlistData', (_e, limit?: number, forceRefresh?: boolean) =>
+    fetchWishlistData({
+      limit,
+      forceRefresh: Boolean(forceRefresh),
+      onBackgroundUpdate: (data) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('account:wishlistUpdated', data);
+        }
+      }
+    })
+  );
+  ipcMain.handle('account:followList', (_e, forceRefresh?: boolean) =>
+    fetchFollowList({
+      forceRefresh: Boolean(forceRefresh),
+      onBackgroundUpdate: (data) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('account:followListUpdated', data);
+        }
+      }
+    })
+  );
+  ipcMain.handle('account:unfollowCreator', async (_e, followKey: string, site?: StoreSite) => {
+    const res = await unfollowCreator(followKey, site);
+    if (res.ok) {
+      const snap = getCachedFollowListSnapshot();
+      if (snap && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('account:followListUpdated', snap);
+      }
+    }
+    return res;
+  });
   ipcMain.handle('account:cart', () => fetchCart());
-  ipcMain.handle('account:cartData', () => fetchCartData());
+  ipcMain.handle('account:cartData', (_e, forceRefresh?: boolean) =>
+    fetchCartData({
+      forceRefresh: Boolean(forceRefresh),
+      onBackgroundUpdate: (data) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('account:cartUpdated', data);
+        }
+      }
+    })
+  );
   ipcMain.handle(
     'account:setCartSelected',
-    (_e, workId: string, selected: boolean, site?: StoreSite, actionUrl?: string) =>
-      setCartItemSelected(workId, selected, site, actionUrl)
+    async (_e, workId: string, selected: boolean, site?: StoreSite, actionUrl?: string) => {
+      const res = await setCartItemSelected(workId, selected, site, actionUrl);
+      if (res.ok) {
+        const snap = getCachedCartSnapshot();
+        if (snap && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('account:cartUpdated', snap);
+        }
+      }
+      return res;
+    }
   );
   ipcMain.handle('account:cartAndWishlistIds', () => getCartAndWishlistIds());
-  ipcMain.handle('account:addToCart', (_e, workId: string, site: StoreSite) =>
-    addToCart(workId, site)
+  ipcMain.handle('account:addToCart', async (_e, workId: string, site: StoreSite) => {
+    const res = await addToCart(workId, site);
+    if (res.ok) {
+      const snap = getCachedCartSnapshot();
+      if (snap && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('account:cartUpdated', snap);
+      }
+    }
+    return res;
+  });
+  ipcMain.handle(
+    'account:removeFromCart',
+    async (_e, workId: string, site: StoreSite, deleteUrl?: string) => {
+      const res = await removeFromCart(workId, site, deleteUrl);
+      if (res.ok) {
+        const snap = getCachedCartSnapshot();
+        if (snap && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('account:cartUpdated', snap);
+        }
+      }
+      return res;
+    }
   );
-  ipcMain.handle('account:removeFromCart', (_e, workId: string, site: StoreSite, deleteUrl?: string) =>
-    removeFromCart(workId, site, deleteUrl)
-  );
-  ipcMain.handle('account:addToWishlist', (_e, workId: string, site: StoreSite) =>
-    addToWishlist(workId, site)
-  );
-  ipcMain.handle('account:removeFromWishlist', (_e, workId: string, site: StoreSite) =>
-    removeFromWishlist(workId, site)
-  );
+  ipcMain.handle('account:addToWishlist', async (_e, workId: string, site: StoreSite) => {
+    const res = await addToWishlist(workId, site);
+    if (res.ok) {
+      const snap = getCachedWishlistSnapshot();
+      if (snap && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('account:wishlistUpdated', snap);
+      }
+    }
+    return res;
+  });
+  ipcMain.handle('account:removeFromWishlist', async (_e, workId: string, site: StoreSite) => {
+    const res = await removeFromWishlist(workId, site);
+    if (res.ok) {
+      const snap = getCachedWishlistSnapshot();
+      if (snap && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('account:wishlistUpdated', snap);
+      }
+    }
+    return res;
+  });
 
   ipcMain.handle('dlsite:addById', async (_e, workId: string) => {
     const meta = await fetchWorkMetadata(workId);
@@ -1660,9 +1788,38 @@ function registerIpcHandlers(): void {
       options?: { forceLocaleEmulator?: boolean; skipSoftDenchiCheck?: boolean }
     ) => launchWork(workId, mainWindow, options)
   );
+  ipcMain.handle('work:stop', (_e, workId: string) => stopWork(workId));
+  ipcMain.handle('work:runningIds', () => getRunningWorkIds());
   ipcMain.handle('softdenchi:status', () => getSoftDenchiStatus());
   ipcMain.handle('softdenchi:install', () => installSoftDenchiRuntime());
   ipcMain.handle('softdenchi:openMeter', () => openSoftDenchiMeter());
+  ipcMain.handle('demosaic:inspect', (_e, workId: string) => inspectUnityDemosaic(workId));
+  ipcMain.handle('demosaic:installDynamic', (_e, workId: string) => installDynamicDemosaic(workId));
+  ipcMain.handle('demosaic:toggleDynamic', (_e, workId: string, enabled: boolean) =>
+    toggleDynamicDemosaic(workId, enabled)
+  );
+  ipcMain.handle('demosaic:uninstallDynamic', (_e, workId: string) =>
+    uninstallDynamicDemosaic(workId)
+  );
+  ipcMain.handle('demosaic:openTexturesDir', (_e, workId: string) =>
+    openDemosaicTexturesDir(workId)
+  );
+  ipcMain.handle('demosaic:scanStatic', (_e, workId: string) => scanStaticDemosaic(workId));
+  ipcMain.handle(
+    'demosaic:applyStatic',
+    (
+      _e,
+      workId: string,
+      targets: {
+        relPath: string;
+        isBundle: boolean;
+        bundleEntryName: string;
+        pathId: number;
+        shaderName: string;
+      }[]
+    ) => applyStaticDemosaic(workId, targets)
+  );
+  ipcMain.handle('demosaic:restoreStatic', (_e, workId: string) => restoreStaticDemosaic(workId));
   ipcMain.handle('work:fetchActivationKey', (_e, workId: string, forceRefresh?: boolean) =>
     fetchWorkActivationKey(workId, Boolean(forceRefresh), (updated) => {
       if (mainWindow && !mainWindow.isDestroyed()) {

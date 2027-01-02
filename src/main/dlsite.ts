@@ -521,14 +521,30 @@ function pickLocalizedPlayText(val: unknown): string {
   if (typeof val === 'string') return val.trim();
   if (val && typeof val === 'object') {
     const rec = val as Record<string, unknown>;
-    for (const k of ['zh_CN', 'zh_TW', 'ja_JP', 'en_US']) {
-      if (typeof rec[k] === 'string' && rec[k].trim()) return (rec[k] as string).trim();
+    for (const k of ['zh_CN', 'zh_TW', 'ja_JP', 'en_US', 'ja', 'en']) {
+      const candidate = rec[k];
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+      if (candidate && typeof candidate === 'object') {
+        const nested = pickLocalizedPlayText(candidate);
+        if (nested) return nested;
+      }
     }
     for (const v of Object.values(rec)) {
       if (typeof v === 'string' && v.trim()) return v.trim();
+      if (v && typeof v === 'object') {
+        const nested = pickLocalizedPlayText(v);
+        if (nested) return nested;
+      }
     }
   }
   return '';
+}
+
+function isBareOfficialIdTitle(title: string | undefined, workId: string): boolean {
+  const t = (title || '').trim();
+  if (!t) return true;
+  if (t.toUpperCase() === workId.trim().toUpperCase()) return true;
+  return /^[RVB]J\d{6,9}$/i.test(t);
 }
 
 const PLAY_AUTH_CHECK_TIMEOUT_MS = 10_000;
@@ -882,7 +898,9 @@ function parsePlayTags(raw: unknown): StoreWorkTag[] {
 function parsePlayWorkItem(w: Record<string, any>): { wid: string; meta: PlayWorkMeta } | null {
   const wid = String(w.workno || w.work_id || w.id || '').toUpperCase();
   if (!wid) return null;
-  const title = pickLocalizedPlayText(w.name || w.work_name);
+  const title = pickLocalizedPlayText(
+    w.name || w.work_name || w.title || w.work_name_masked
+  );
   const circleName = pickLocalizedPlayText(w.maker?.name || w.maker_name);
   const makerIdRaw = String(w.maker_id || w.maker?.id || '').trim().toUpperCase();
   const makerId = makerIdRaw || undefined;
@@ -1214,9 +1232,16 @@ export async function syncOwnedLibrary(
     missingFromManiax.length > 0 ? await fetchBatchInfoAjax(missingFromManiax, 'home') : {};
   const stillMissing = missingFromManiax.filter((id) => !homeStats[id]?.work_name);
   if (stillMissing.length > 0) {
-    emit('meta_store', 86, `正在从 AI 站补全 ${stillMissing.length} 部作品信息...`);
+    emit('meta_store', 84, `正在从美少女游戏/电子书/AI 站补全 ${stillMissing.length} 部作品信息...`);
   }
-  const aiStats = stillMissing.length > 0 ? await fetchBatchInfoAjax(stillMissing, 'ai') : {};
+  const [proStats, booksStats, aiStats] =
+    stillMissing.length > 0
+      ? await Promise.all([
+          fetchBatchInfoAjax(stillMissing, 'pro').catch(() => ({} as typeof maniaxStats)),
+          fetchBatchInfoAjax(stillMissing, 'books').catch(() => ({} as typeof maniaxStats)),
+          fetchBatchInfoAjax(stillMissing, 'ai').catch(() => ({} as typeof maniaxStats))
+        ])
+      : [{}, {}, {}];
 
   let added = 0;
   let updated = 0;
@@ -1229,7 +1254,7 @@ export async function syncOwnedLibrary(
     const id = allIds[idx];
     const existing = getWork(id);
     const playMeta = playMetaMap.get(id);
-    const stat = maniaxStats[id] || homeStats[id] || aiStats[id];
+    const stat = maniaxStats[id] || homeStats[id] || proStats[id] || booksStats[id] || aiStats[id];
     const htmlFallback = userbuyMeta.get(id);
 
     let title = playMeta?.title || stat?.work_name?.trim() || htmlFallback?.title || '';
@@ -1356,6 +1381,7 @@ export async function syncOwnedLibrary(
 }
 
 let hydratePlayMetaInFlight: Promise<{ updated: number }> | null = null;
+const bareTitleAttemptedIds = new Set<string>();
 
 /**
  * Silently backfills full persistent WorkDetailMeta (creators, series, official localized tags,
@@ -1457,8 +1483,15 @@ export async function hydrateLibraryPlayMeta(
       (w) =>
         w.isOwned &&
         /^[RVB]J\d{6,9}$/i.test(w.workId) &&
-        !w.detailMeta?.fetchedAt
+        (!w.detailMeta?.fetchedAt ||
+          (isBareOfficialIdTitle(w.title, w.workId) &&
+            !bareTitleAttemptedIds.has(w.workId.toUpperCase())))
     );
+    for (const w of missing) {
+      if (isBareOfficialIdTitle(w.title, w.workId)) {
+        bareTitleAttemptedIds.add(w.workId.toUpperCase());
+      }
+    }
     if (missing.length === 0) return { updated };
 
     let dirtySinceFlush = 0;
@@ -1492,6 +1525,8 @@ export async function hydrateLibraryPlayMeta(
           const retry = await fetchLightProductDetailMeta(w.workId, siteHint);
           if (retry && !retry.rateLimited) {
             const saved = mergeWorkDetailMeta(w.workId, retry.detailMeta, {
+              title: retry.title,
+              coverUrl: retry.coverUrl,
               fileSize: retry.fileSize,
               circleName: retry.circleName,
               skipPersist: true
@@ -1508,6 +1543,8 @@ export async function hydrateLibraryPlayMeta(
 
         if (res) {
           const saved = mergeWorkDetailMeta(w.workId, res.detailMeta, {
+            title: res.title,
+            coverUrl: res.coverUrl,
             fileSize: res.fileSize,
             circleName: res.circleName,
             skipPersist: true

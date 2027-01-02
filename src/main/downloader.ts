@@ -1115,7 +1115,11 @@ export async function installOrUpdateWork(
 
   try {
     if (!archivePath) {
-      const downloadingWork = upsertWork({ workId: id, status: 'downloading' });
+      const downloadingWork = upsertWork({
+        workId: id,
+        status: 'downloading',
+        installedAt: new Date().toISOString()
+      });
       emitWorkUpdated(win, downloadingWork);
       emitProgress(win, {
         workId: id,
@@ -1560,6 +1564,12 @@ export async function scanLocalLibrary(
           : detectBestExecutable(fullDir);
       const detectedSave = detectGameSaveLocation(fullDir, exePath);
 
+      let dirMtimeIso = '';
+      try {
+        dirMtimeIso = fs.statSync(fullDir).mtime.toISOString();
+      } catch {
+        dirMtimeIso = '';
+      }
       upsertWork({
         ...meta,
         workId: workIdFromName,
@@ -1567,7 +1577,7 @@ export async function scanLocalLibrary(
         installDir: fullDir,
         exePath,
         installedVersion: existing?.installedVersion || meta.remoteUpdatedAt || new Date().toISOString(),
-        installedAt: existing?.installedAt || new Date().toISOString(),
+        installedAt: existing?.installedAt || dirMtimeIso,
         saveEngine: existing?.saveSourcePath ? existing.saveEngine : detectedSave.engine,
         saveSourcePath: existing?.saveSourcePath || detectedSave.savePath
       });
@@ -1603,13 +1613,19 @@ export async function scanLocalLibrary(
             installDir: fullDir,
             exePath
           };
+      let matchedDirMtimeIso = '';
+      try {
+        matchedDirMtimeIso = fs.statSync(fullDir).mtime.toISOString();
+      } catch {
+        matchedDirMtimeIso = '';
+      }
       upsertWork({
         workId: matched.workId,
         status: 'installed',
         installDir: hasDifferentExistingDir ? matched.installDir : mergedVer.installDir,
         exePath: hasDifferentExistingDir ? matched.exePath || exePath : mergedVer.exePath,
         versions: mergedVer.versions,
-        installedAt: matched.installedAt || new Date().toISOString(),
+        installedAt: matched.installedAt || matchedDirMtimeIso,
         saveEngine: matched.saveSourcePath ? matched.saveEngine : detectedSave.engine,
         saveSourcePath: matched.saveSourcePath || detectedSave.savePath
       });

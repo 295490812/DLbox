@@ -1,12 +1,13 @@
 {
   "name": "dlbox",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "DLbox — Steam-like Windows desktop client for DLsite",
   "main": "dist-electron/main/index.js",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"npm run build:electron && wait-on http://127.0.0.1:5173 && electron .\"",
     "build:electron": "node scripts/build-electron.mjs",
     "build:video-host": "node scripts/build-video-host.mjs",
+    "build:unity-patcher": "node scripts/build-unity-patcher.mjs",
     "build:renderer": "vite build",
     "build": "npm run build:renderer && npm run build:electron",
     "typecheck": "tsc --noEmit",
@@ -50,6 +51,10 @@
       {
         "from": "resources/softdenchi",
         "to": "softdenchi"
+      },
+      {
+        "from": "resources/unity-demosaic",
+        "to": "unity-demosaic"
       }
     ],
     "win": {

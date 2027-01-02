@@ -66,10 +66,12 @@ function getDefaultSettings(): AppSettings {
     proxyUrl: 'http://127.0.0.1:7890',
     r18Enabled: true,
     locale: installerPrefs?.locale || 'zh-cn',
+    theme: 'light',
     gamesDir: installerPrefs?.downloadDir || path.join(baseDataDir, 'Games'),
     savesDir: path.join(baseDataDir, 'Saves'),
     localeEmulatorPath: '',
     sevenZipPath: '',
+    excludedTags: [],
     videoQualityPref: 'highest',
     videoVolume: 1,
     videoUpscalePref: 'off'
@@ -561,7 +563,13 @@ export function touchWorkLastPlayed(workId: string): WorkRecord | null {
 export function mergeWorkDetailMeta(
   workId: string,
   patch: WorkDetailMeta,
-  extra?: { fileSize?: string; circleName?: string; skipPersist?: boolean }
+  extra?: {
+    title?: string;
+    coverUrl?: string;
+    fileSize?: string;
+    circleName?: string;
+    skipPersist?: boolean;
+  }
 ): WorkRecord | null {
   const existing = getWork(workId);
   if (!existing) return null;
@@ -571,9 +579,22 @@ export function mergeWorkDetailMeta(
       : patch.fetchedAt
         ? []
         : existing.tags;
+  const existingTitle = (existing.title || '').trim();
+  const isBareIdTitle =
+    !existingTitle ||
+    existingTitle.toUpperCase() === existing.workId.toUpperCase() ||
+    /^[RVB]J\d{6,9}$/i.test(existingTitle);
+  const nextTitle =
+    isBareIdTitle && extra?.title && extra.title.trim() ? extra.title.trim() : existing.title;
+  const nextCover =
+    !existing.coverUrl && extra?.coverUrl && extra.coverUrl.trim()
+      ? extra.coverUrl.trim()
+      : existing.coverUrl;
   return upsertWork(
     {
       workId: existing.workId,
+      title: nextTitle,
+      coverUrl: nextCover,
       tags: tagNames,
       fileSize: extra?.fileSize && !existing.fileSize ? extra.fileSize : existing.fileSize,
       circleName: extra?.circleName && !existing.circleName ? extra.circleName : existing.circleName,

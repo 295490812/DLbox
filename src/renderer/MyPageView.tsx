@@ -22,20 +22,27 @@ import {
   Ticket,
   User
 } from 'lucide-react';
-import type { UpgradeNotification, UserProfile } from '../shared/types';
+import type { OwnedCoupon, UpgradeNotification, UserProfile } from '../shared/types';
+import CouponsView from './CouponsView';
 
 interface MyPageViewProps {
   profile: UserProfile;
-  subView: 'home' | 'upgrade';
-  onChangeSubView: (view: 'home' | 'upgrade') => void;
+  subView: 'home' | 'upgrade' | 'coupons';
+  onChangeSubView: (view: 'home' | 'upgrade' | 'coupons') => void;
   upgrades: UpgradeNotification[];
   loadingUpgrades: boolean;
   onRefreshUpgrades: () => void;
+  coupons: OwnedCoupon[];
+  loadingCoupons: boolean;
+  onRefreshCoupons: () => void;
   onOpenLibrary: () => void;
   onOpenLibraryWork: (workId: string) => void;
   onOpenWishlist: () => void;
+  onOpenCart: () => void;
   onOpenFollowList: () => void;
   onOpenUpgrades: () => void;
+  onOpenCoupons: () => void;
+  onOpenCouponTargetUrl: (url: string) => void;
   onOpenPointsPage: (url?: string) => void;
   onRefreshProfile: () => void;
 }
@@ -57,11 +64,17 @@ export default function MyPageView({
   upgrades,
   loadingUpgrades,
   onRefreshUpgrades,
+  coupons,
+  loadingCoupons,
+  onRefreshCoupons,
   onOpenLibrary,
   onOpenLibraryWork,
   onOpenWishlist,
+  onOpenCart,
   onOpenFollowList,
   onOpenUpgrades,
+  onOpenCoupons,
+  onOpenCouponTargetUrl,
   onOpenPointsPage,
   onRefreshProfile
 }: MyPageViewProps) {
@@ -197,8 +210,8 @@ export default function MyPageView({
           desc: '查看账户内可用的折扣与满减券',
           tone: 'rose',
           icon: <Ticket size={20} />,
-          isWeb: true,
-          onClick: () => onOpenPointsPage('https://www.dlsite.com/home/mypage/coupon/list')
+          badge: coupons.length > 0 ? `${coupons.length}` : undefined,
+          onClick: onOpenCoupons
         }
       ]
     },
@@ -247,6 +260,22 @@ export default function MyPageView({
       </div>
     </div>
   );
+
+  if (subView === 'coupons') {
+    return (
+      <CouponsView
+        coupons={coupons}
+        loading={loadingCoupons}
+        onRefresh={onRefreshCoupons}
+        onBackToMyPage={() => onChangeSubView('home')}
+        onOpenCart={onOpenCart}
+        onOpenTargetUrl={onOpenCouponTargetUrl}
+        onOpenOfficialPage={() =>
+          onOpenPointsPage('https://www.dlsite.com/maniax/mypage/coupon/list')
+        }
+      />
+    );
+  }
 
   if (subView === 'upgrade') {
     const installedCount = upgrades.filter((u) => u.isInstalled).length;

@@ -8,6 +8,17 @@
       if (window.location.hash === '#login') {
         document.documentElement.classList.add('login-transparent-mode');
       }
+      try {
+        var pref = localStorage.getItem('dlbox_theme_pref') || 'light';
+        var resolved =
+          pref === 'dark' ||
+          (pref === 'system' &&
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches)
+            ? 'dark'
+            : 'light';
+        document.documentElement.dataset.theme = resolved;
+      } catch (e) {}
     </script>
   </head>
   <body>

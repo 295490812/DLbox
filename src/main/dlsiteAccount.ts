@@ -1,7 +1,15 @@
-import { BrowserWindow, session } from 'electron';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { app, BrowserWindow, session } from 'electron';
 import type {
   CartItem,
   CartPageData,
+  CouponDetailBlock,
+  CouponDetailLink,
+  CouponDetailSection,
+  CouponFeaturedWork,
+  CouponFloorCategory,
   FollowListData,
   FollowListFolder,
   FollowListItem,
@@ -19,6 +27,7 @@ import {
   ensureAdultCookie,
   extractProductIdsFromHtml,
   fetchBatchInfoAjax,
+  fetchSingleProduct,
   hydrateWorkIds
 } from './store';
 
@@ -622,28 +631,24 @@ async function fetchWishlistIds(): Promise<string[]> {
     'https://www.dlsite.com/home/mypage/wishlist'
   ];
 
+  const htmls = await Promise.all(urls.map((url) => fetchAuthedHtml(url).catch(() => '')));
   const seen = new Set<string>();
   const ids: string[] = [];
 
-  for (const url of urls) {
-    try {
-      const html = await fetchAuthedHtml(url);
-      if (!html) continue;
-      for (const id of extractProductIdsFromHtml(html, 60)) {
-        if (!seen.has(id)) {
-          seen.add(id);
-          ids.push(id);
-        }
+  for (const html of htmls) {
+    if (!html) continue;
+    for (const id of extractProductIdsFromHtml(html, 60)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
       }
-    } catch {
-      // Ignore
     }
   }
   return ids;
 }
 
 async function fetchCartIds(): Promise<string[]> {
-  const entries = await fetchParsedCartEntries();
+  const { entries } = await fetchParsedCartEntries();
   if (entries.length > 0) {
     return entries.map((e) => e.workId);
   }
@@ -653,21 +658,17 @@ async function fetchCartIds(): Promise<string[]> {
     'https://www.dlsite.com/home/cart'
   ];
 
+  const htmls = await Promise.all(urls.map((url) => fetchAuthedHtml(url).catch(() => '')));
   const seen = new Set<string>();
   const ids: string[] = [];
 
-  for (const url of urls) {
-    try {
-      const html = await fetchAuthedHtml(url);
-      if (!html) continue;
-      for (const id of extractCartIdsFromHtml(html)) {
-        if (!seen.has(id)) {
-          seen.add(id);
-          ids.push(id);
-        }
+  for (const html of htmls) {
+    if (!html) continue;
+    for (const id of extractCartIdsFromHtml(html)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
       }
-    } catch {
-      // Ignore
     }
   }
   return ids;
@@ -677,7 +678,20 @@ export async function getCartAndWishlistIds(): Promise<{
   cartIds: string[];
   wishlistIds: string[];
 }> {
-  const [cartIds, wishlistIds] = await Promise.all([fetchCartIds(), fetchWishlistIds()]);
+  const now = Date.now();
+  const cachedCartIds =
+    cartCache && now - cartCache.fetchedAt < ACCOUNT_MEM_CACHE_TTL_MS
+      ? cartCache.data.items.map((it) => it.workId.toUpperCase())
+      : null;
+  const cachedWishlistIds =
+    wishlistCache && now - wishlistCache.fetchedAt < ACCOUNT_MEM_CACHE_TTL_MS
+      ? wishlistCache.data.items.map((it) => it.workId.toUpperCase())
+      : null;
+
+  const [cartIds, wishlistIds] = await Promise.all([
+    cachedCartIds ? Promise.resolve(cachedCartIds) : fetchCartIds(),
+    cachedWishlistIds ? Promise.resolve(cachedWishlistIds) : fetchWishlistIds()
+  ]);
   return { cartIds, wishlistIds };
 }
 
@@ -686,14 +700,439 @@ export async function fetchWishlist(): Promise<StoreWorkItem[]> {
   return hydrateWorkIds(ids.slice(0, 50), 'maniax', 8);
 }
 
+const ALL_COUPON_CATEGORIES: CouponFloorCategory[] = [
+  'doujin',
+  'comic',
+  'game',
+  'app',
+  'ai',
+  'female'
+];
+
+const COUPON_CACHE_TTL_MS = 3 * 60 * 1000;
+const COUPON_DISK_SWR_TTL_MS = 24 * 60 * 60 * 1000;
+const ACCOUNT_MEM_CACHE_TTL_MS = 3 * 60 * 1000;
+const ACCOUNT_DISK_SWR_TTL_MS = 24 * 60 * 60 * 1000;
+
+const WISHLIST_CACHE_FILE = 'wishlist-cache.json';
+const CART_CACHE_FILE = 'cart-cache.json';
+const FOLLOWLIST_CACHE_FILE = 'followlist-cache.json';
+
+let baseCouponsCache: { fetchedAt: number; items: OwnedCoupon[] } | null = null;
+let enrichedCouponsCache: { fetchedAt: number; items: OwnedCoupon[] } | null = null;
+let inFlightBaseCoupons: Promise<OwnedCoupon[]> | null = null;
+let inFlightEnrichCoupons: Promise<OwnedCoupon[]> | null = null;
+
+let wishlistCache: { fetchedAt: number; data: WishlistData } | null = null;
+let inFlightWishlist: Promise<WishlistData | null> | null = null;
+let wishlistMutationEpoch = 0;
+
+let cartCache: { fetchedAt: number; data: CartPageData } | null = null;
+let inFlightCart: Promise<CartPageData | null> | null = null;
+let cartMutationEpoch = 0;
+
+let followListCache: { fetchedAt: number; data: FollowListData } | null = null;
+let inFlightFollowList: Promise<FollowListData | null> | null = null;
+let followListMutationEpoch = 0;
+
+let activeAccountHash = '';
+
+function hashAccountId(loginId: string): string {
+  const norm = loginId.trim().toLowerCase();
+  if (!norm) return '';
+  return crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
+}
+
+function getAccountDiskCachePath(fileName: string): string {
+  return path.join(app.getPath('userData'), 'DLsiteClientData', fileName);
+}
+
+function getCouponsDiskCachePath(): string {
+  return getAccountDiskCachePath('coupons-cache.json');
+}
+
+function readAccountDiskCache<T>(
+  fileName: string
+): { accountHash?: string; fetchedAt: number; data: T } | null {
+  try {
+    const p = getAccountDiskCachePath(fileName);
+    if (!fs.existsSync(p)) return null;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as {
+      accountHash?: string;
+      fetchedAt?: number;
+      data?: T;
+    };
+    if (!raw || typeof raw.fetchedAt !== 'number' || raw.data === undefined || raw.data === null) {
+      return null;
+    }
+    if (activeAccountHash && raw.accountHash && raw.accountHash !== activeAccountHash) {
+      return null;
+    }
+    return { accountHash: raw.accountHash, fetchedAt: raw.fetchedAt, data: raw.data };
+  } catch {
+    return null;
+  }
+}
+
+function writeAccountDiskCache<T>(fileName: string, data: T): void {
+  try {
+    const p = getAccountDiskCachePath(fileName);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(
+      p,
+      JSON.stringify({
+        accountHash: activeAccountHash || undefined,
+        fetchedAt: Date.now(),
+        data
+      }),
+      'utf8'
+    );
+  } catch {
+    // Ignore disk cache write errors
+  }
+}
+
+function deleteAccountDiskCache(fileName: string): void {
+  try {
+    const p = getAccountDiskCachePath(fileName);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {
+    // Ignore
+  }
+}
+
+function readCouponsDiskCache(): { accountHash?: string; fetchedAt: number; items: OwnedCoupon[] } | null {
+  try {
+    const p = getCouponsDiskCachePath();
+    if (!fs.existsSync(p)) return null;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as {
+      accountHash?: string;
+      fetchedAt?: number;
+      items?: OwnedCoupon[];
+    };
+    if (!raw || typeof raw.fetchedAt !== 'number' || !Array.isArray(raw.items)) return null;
+    if (activeAccountHash && raw.accountHash && raw.accountHash !== activeAccountHash) {
+      return null;
+    }
+    return { accountHash: raw.accountHash, fetchedAt: raw.fetchedAt, items: raw.items };
+  } catch {
+    return null;
+  }
+}
+
+function writeCouponsDiskCache(items: OwnedCoupon[]): void {
+  try {
+    const p = getCouponsDiskCachePath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(
+      p,
+      JSON.stringify({
+        accountHash: activeAccountHash || undefined,
+        fetchedAt: Date.now(),
+        items
+      }),
+      'utf8'
+    );
+  } catch {
+    // Ignore disk cache write errors
+  }
+}
+
+export function setActiveCouponAccount(loginId?: string): void {
+  const nextHash = loginId ? hashAccountId(loginId) : '';
+  if (!nextHash) return;
+  const existingHashes = [
+    readCouponsDiskCache()?.accountHash,
+    readAccountDiskCache<WishlistData>(WISHLIST_CACHE_FILE)?.accountHash,
+    readAccountDiskCache<CartPageData>(CART_CACHE_FILE)?.accountHash,
+    readAccountDiskCache<FollowListData>(FOLLOWLIST_CACHE_FILE)?.accountHash
+  ].filter(Boolean) as string[];
+  if (existingHashes.some((h) => h !== nextHash)) {
+    clearAllAccountCaches();
+  }
+  activeAccountHash = nextHash;
+}
+
+export function clearOwnedCouponsCache(): void {
+  baseCouponsCache = null;
+  enrichedCouponsCache = null;
+  inFlightBaseCoupons = null;
+  inFlightEnrichCoupons = null;
+  deleteAccountDiskCache('coupons-cache.json');
+}
+
+export function clearAllAccountCaches(): void {
+  clearOwnedCouponsCache();
+  wishlistMutationEpoch += 1;
+  wishlistCache = null;
+  inFlightWishlist = null;
+  cartMutationEpoch += 1;
+  cartCache = null;
+  inFlightCart = null;
+  followListMutationEpoch += 1;
+  followListCache = null;
+  inFlightFollowList = null;
+  deleteAccountDiskCache(WISHLIST_CACHE_FILE);
+  deleteAccountDiskCache(CART_CACHE_FILE);
+  deleteAccountDiskCache(FOLLOWLIST_CACHE_FILE);
+}
+
+function decodeHtmlEntitiesBasic(s: string): string {
+  return s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) && code > 0 ? String.fromCharCode(code) : '';
+    });
+}
+
 function normalizeCouponText(s: string): string {
-  return s.replace(/[\s\u3000]+/g, ' ').trim();
+  return decodeHtmlEntitiesBasic(s).replace(/[\s\u3000]+/g, ' ').trim();
+}
+
+function extractDiscountInfo(
+  text: string
+): { discountText: string; discountKind: 'percent' | 'amount' | 'other'; discountValue: number } {
+  const percentMatch =
+    text.match(/(\d{1,2})\s*%\s*OFF/i) ||
+    text.match(/(\d{1,2})\s*%\s*(?:割引|折扣|オフ)/i) ||
+    text.match(/(?:^|\s)(\d{1,2})%(?:\s|$)/);
+  if (percentMatch?.[1]) {
+    const val = Number(percentMatch[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 99) {
+      return {
+        discountText: `${val}%OFF`,
+        discountKind: 'percent',
+        discountValue: val
+      };
+    }
+  }
+
+  const amountMatch =
+    text.match(/([0-9,]+)\s*(円|日元|JPY|pt|ポイント)\s*(?:OFF|割引|引き|减|立减|オフ)/i) ||
+    text.match(/(?:¥|￥)\s*([0-9,]+)\s*(?:OFF|割引|引き|减|立减|オフ)?/i);
+  if (amountMatch?.[1]) {
+    const rawNum = Number(amountMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(rawNum) && rawNum > 0) {
+      const unit = amountMatch[2] || '円';
+      const labelUnit = /pt|ポイント/i.test(unit) ? 'pt' : /日元/i.test(unit) ? '日元' : '円';
+      return {
+        discountText: `${rawNum.toLocaleString('en-US')}${labelUnit}OFF`,
+        discountKind: 'amount',
+        discountValue: rawNum
+      };
+    }
+  }
+
+  return {
+    discountText: '优惠券',
+    discountKind: 'other',
+    discountValue: 0
+  };
+}
+
+function parseCouponExpireMs(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const s = normalizeCouponText(raw);
+  // Matches: 2027/1/7 23:59:59, 2027-01-07 23:59, 2027年1月7日 23時59分, 2027/1/7
+  const m = s.match(
+    /(\d{4})\s*[\/\-年]\s*(\d{1,2})\s*[\/\-月]\s*(\d{1,2})\s*日?(?:\s*(?:\([^)]*\))?\s*(\d{1,2})\s*[:：時时]\s*(\d{1,2})(?:\s*[:：分]\s*(\d{1,2}))?)?/
+  );
+  if (!m) return undefined;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = m[4] !== undefined ? Number(m[4]) : 23;
+  const minute = m[5] !== undefined ? Number(m[5]) : 59;
+  const second = m[6] !== undefined ? Number(m[6]) : 59;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined;
+  // DLsite coupon deadlines are in JST (UTC+9)
+  const utcMs = Date.UTC(year, month - 1, day, hour - 9, minute, second);
+  return Number.isFinite(utcMs) ? utcMs : undefined;
+}
+
+function extractUsageLimitText(text: string): string | undefined {
+  if (
+    /不限使用次数|不限使用次數|可重复使用[，,、\s]*不限次数|可重複使用[，,、\s]*不限次數|回数制限なし|回数無制限|何度でも(?:利用|使用)|Unlimited(?:\s+uses?)?/i.test(
+      text
+    )
+  ) {
+    return '不限使用次数';
+  }
+  const m = text.match(
+    /(仅限使用?\s*\d+\s*次|限定使用?\s*\d+\s*次|最多使用?\s*\d+\s*次|剩余\s*\d+\s*次|剩餘\s*\d+\s*次|残り\s*\d+\s*回|\d+\s*回限り|\d+\s*回まで(?:使用可)?|Use\s+up\s+to\s+\d+\s+times?)/i
+  );
+  return m?.[1] ? normalizeCouponText(m[1]) : undefined;
+}
+
+function extractExpiresText(text: string): string | undefined {
+  const m =
+    text.match(
+      /(\d{4}\s*[\/\-年]\s*\d{1,2}\s*[\/\-月]\s*\d{1,2}日?(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?(?:\s*\(JST\))?(?:\s*(?:截止|まで|有効|有效|迄))?)/i
+    ) ||
+    text.match(/(\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}[^\s]{0,20})/);
+  return m?.[1] ? normalizeCouponText(m[1]) : undefined;
+}
+
+function inferCouponCategories(
+  title: string,
+  detailText: string,
+  targetUrls: string[] = [],
+  metaHint = '',
+  siteScopes: string[] = []
+): CouponFloorCategory[] {
+  const cats = new Set<CouponFloorCategory>();
+  const hintLower = `${metaHint} ${siteScopes.join(' ')}`.toLowerCase();
+  const urlLower = targetUrls.join(' ').toLowerCase();
+  const textCombined = `${title} ${detailText}`;
+
+  const addFromSiteCode = (code: string) => {
+    const c = code.trim().toLowerCase();
+    if (!c) return;
+    if (c === 'maniax' || c === 'home' || c === 'doujin' || c === 'maniax-touch' || c === 'home-touch') {
+      cats.add('doujin');
+    } else if (c === 'books' || c === 'comic' || c === 'comipo' || c === 'manga') {
+      cats.add('comic');
+    } else if (c === 'pro' || c === 'soft' || c === 'pc' || c === 'game' || c === 'bishoujo') {
+      cats.add('game');
+    } else if (c === 'appx' || c === 'app' || c === 'mobile' || c === 'smartphone') {
+      cats.add('app');
+    } else if (c === 'ai' || c === 'aix') {
+      cats.add('ai');
+    } else if (c === 'girls' || c === 'bl' || c === 'garumani' || c === 'otome' || c === 'female' || c === 'girls-pro') {
+      cats.add('female');
+    }
+  };
+
+  for (const s of siteScopes) addFromSiteCode(s);
+
+  // Explicit metadata tokens (from JSON floor/site fields or DOM dataset/classes)
+  if (/\b(?:maniax|home|doujin)\b/i.test(hintLower) || /\/(?:maniax|home)\/(?!mypage)/i.test(urlLower)) {
+    cats.add('doujin');
+  }
+  if (/\b(?:books|comic|comipo|manga)\b/i.test(hintLower) || /\/(?:books|comic)\/(?!mypage)|comipo/i.test(urlLower)) {
+    cats.add('comic');
+  }
+  if (/\b(?:pro|soft|bishoujo|pcgame)\b/i.test(hintLower) || /\/(?:pro|soft)\/(?!mypage)/i.test(urlLower)) {
+    cats.add('game');
+  }
+  if (/\b(?:appx|app|smartphone|mobile)\b/i.test(hintLower) || /\/(?:appx|app)\/(?!mypage)/i.test(urlLower)) {
+    cats.add('app');
+  }
+  if (/\b(?:ai|aix)\b/i.test(hintLower) || /\/ai\/(?!mypage)/i.test(urlLower)) {
+    cats.add('ai');
+  }
+  if (/\b(?:girls|bl|garumani|otome|female)\b/i.test(hintLower) || /\/(?:girls|bl|garumani)\/(?!mypage)/i.test(urlLower)) {
+    cats.add('female');
+  }
+
+  // Keyword checks on title + detail text
+  const isBroad =
+    /全站|全フロア|すべての作品|全作品|対象フロア全|全商品|全品类|all\s*floors|all\s*works|翻译作品|翻訳作品|公式翻訳/i.test(
+      textCombined
+    );
+
+  if (cats.size === 0 || !isBroad) {
+    if (/同人|doujin/i.test(textCombined)) cats.add('doujin');
+    if (/成人漫画|电子书|電子書籍|comipo|コミポ|コミックフロア|漫画フロア|(?<![A-Za-z])漫画(?![A-Za-z])/i.test(textCombined)) {
+      cats.add('comic');
+    }
+    if (/美少女游戏|美少女ゲーム|PC\s*软件|PC\s*ソフト|PC\s*游戏|PC\s*ゲーム/i.test(textCombined)) {
+      cats.add('game');
+    }
+    if (/手机游戏|スマホゲーム|スマートフォン|アプリ|Android\s*ゲーム/i.test(textCombined)) {
+      cats.add('app');
+    }
+    if (/AI\s*生成|AI\s*作品|AI\s*フロア/i.test(textCombined)) {
+      cats.add('ai');
+    }
+    if (/女性向|乙女|がるまに|(?<![A-Za-z])BL(?![A-Za-z])|(?<![A-Za-z])TL(?![A-Za-z])/i.test(textCombined)) {
+      cats.add('female');
+    }
+  }
+
+  // Broad coupons (or coupons without explicit floor restriction) apply across all 6 floors
+  if (cats.size === 0 || (isBroad && cats.size <= 1 && !/仅限|限定|のみ|only/i.test(title))) {
+    return [...ALL_COUPON_CATEGORIES];
+  }
+
+  return ALL_COUPON_CATEGORIES.filter((c) => cats.has(c));
+}
+
+function collectCleanDetailLinks(links: { href: string; text: string }[]): CouponDetailLink[] {
+  const seen = new Set<string>();
+  const out: CouponDetailLink[] = [];
+  for (const l of links) {
+    const rawHref = (l.href || '').trim();
+    if (!rawHref || /^javascript:/i.test(rawHref) || rawHref === '#') continue;
+    const url = rawHref.startsWith('//')
+      ? `https:${rawHref}`
+      : rawHref.startsWith('/')
+        ? `https://www.dlsite.com${rawHref}`
+        : rawHref;
+    if (!/^https?:\/\//i.test(url)) continue;
+    if (/\/mypage\/coupon(?:\/|$|\?)/i.test(url)) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const label = normalizeCouponText(l.text || '') || '查看适用作品';
+    out.push({ label, url });
+  }
+  return out;
+}
+
+function cleanDetailLines(
+  rawLines: string[],
+  title: string,
+  expiresAt?: string,
+  discountText?: string,
+  usageLimitText?: string
+): string[] {
+  const skipSet = new Set<string>([
+    'new',
+    '详细内容',
+    '詳細内容',
+    '詳細',
+    '詳細を見る',
+    '詳しく見る',
+    '閉じる',
+    '收起',
+    'details',
+    'close'
+  ]);
+  const normTitle = normalizeCouponText(title).toLowerCase();
+  const normExpire = expiresAt ? normalizeCouponText(expiresAt).toLowerCase() : '';
+  const normDiscount = discountText ? normalizeCouponText(discountText).toLowerCase() : '';
+  const normUsage = usageLimitText ? normalizeCouponText(usageLimitText).toLowerCase() : '';
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawLines) {
+    const line = normalizeCouponText(raw);
+    if (!line || line.length < 2) continue;
+    const lower = line.toLowerCase();
+    if (skipSet.has(lower)) continue;
+    if (lower === normTitle || lower === normExpire || lower === normDiscount || lower === normUsage) continue;
+    if (/^\d{1,2}%\s*off(?:\s*coupon)?$/i.test(line) || /^coupon$/i.test(line)) continue;
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    result.push(line);
+  }
+  return result.slice(0, 20);
 }
 
 function pickBestCouponTargetUrl(links: { href: string; text: string }[]): string | undefined {
   const valid = links
     .map((l) => ({
-      href: l.href.startsWith('/') ? `https://www.dlsite.com${l.href}` : l.href,
+      href: l.href.startsWith('//')
+        ? `https:${l.href}`
+        : l.href.startsWith('/')
+          ? `https://www.dlsite.com${l.href}`
+          : l.href,
       text: normalizeCouponText(l.text)
     }))
     .filter(
@@ -707,7 +1146,7 @@ function pickBestCouponTargetUrl(links: { href: string; text: string }[]): strin
   const priorityMatchers: ((l: { href: string; text: string }) => boolean)[] = [
     (l) => /\/work\/=\/product_id\/[RVB]J\d+/i.test(l.href),
     (l) => /\/circle\/profile\//i.test(l.href),
-    (l) => /查看对象作品|対象作品|作品詳細|詳細ページ/i.test(l.text),
+    (l) => /查看对象作品|対象作品|适用作品|作品詳細|詳細ページ/i.test(l.text),
     (l) => /\/(?:fsr|campaign|coupon)\//i.test(l.href) || /coupon_id|series_id|maker_id/i.test(l.href),
     (l) => /dlsite\.com|comipo/i.test(l.href)
   ];
@@ -742,7 +1181,7 @@ function parseCouponConditions(
   // Minimum price (e.g. 500円以上 / 满500日元 / 1,000円以上)
   const minPriceMatch =
     combined.match(/([0-9,]+)\s*(?:円|日元|JPY)\s*(?:以上|起)/i) ||
-    combined.match(/满\s*([0-9,]+)\s*(?:円|日元|JPY)?/i);
+    combined.match(/满\s*([0-9,]+)\s*(?:円|日元|JPY)/i);
   if (minPriceMatch?.[1]) {
     const n = Number(minPriceMatch[1].replace(/,/g, ''));
     if (!Number.isNaN(n) && n > 0) out.minPriceJpy = n;
@@ -805,7 +1244,7 @@ function parseCouponConditions(
       scopes.add('maniax');
       scopes.add('home');
     }
-    if (/PC\s*软件|PC\s*ソフト|美少女ゲーム/i.test(combined)) {
+    if (/PC\s*软件|PC\s*ソフト|美少女ゲーム|美少女游戏/i.test(combined)) {
       scopes.add('pro');
       scopes.add('soft');
     }
@@ -815,6 +1254,10 @@ function parseCouponConditions(
     }
     if (/AI\s*生成|AI作品/i.test(combined)) {
       scopes.add('ai');
+    }
+    if (/女性向|乙女|がるまに|\bBL\b|\bTL\b/i.test(combined)) {
+      scopes.add('girls');
+      scopes.add('bl');
     }
   }
   if (scopes.size > 0) out.siteScopes = [...scopes];
@@ -870,51 +1313,354 @@ function parseCouponConditions(
   return out;
 }
 
-function parseCouponsFromHtml(html: string): OwnedCoupon[] {
+function parseCouponsFromJson(payload: unknown, sourceSite: StoreSite): OwnedCoupon[] {
+  const candidates: Record<string, unknown>[] = [];
+  const visit = (node: unknown, depth = 0) => {
+    if (!node || depth > 4) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const obj = item as Record<string, unknown>;
+          const hasTitle =
+            typeof obj.coupon_name === 'string' ||
+            typeof obj.name === 'string' ||
+            typeof obj.title === 'string' ||
+            typeof obj.coupon_title === 'string';
+          const hasCouponHint =
+            'coupon_id' in obj ||
+            'discount_rate' in obj ||
+            'discount_price' in obj ||
+            'discount_amount' in obj ||
+            'discount_value' in obj ||
+            'limit_date' in obj ||
+            'expire_date' in obj ||
+            'valid_end_date' in obj ||
+            'end_date' in obj;
+          if (hasTitle && hasCouponHint) {
+            candidates.push(obj);
+            continue;
+          }
+        }
+        visit(item, depth + 1);
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node as Record<string, unknown>;
+      for (const val of Object.values(obj)) {
+        if (val && typeof val === 'object') {
+          visit(val, depth + 1);
+        }
+      }
+    }
+  };
+  visit(payload);
+
   const coupons: OwnedCoupon[] = [];
   const seen = new Set<string>();
-  const cardBlocks = html.split(/class="[^"]*(?:coupon_item|coupon_box|coupon_card|couponList__item)[^"]*"/i).slice(1);
+  for (let i = 0; i < candidates.length; i++) {
+    const obj = candidates[i];
+    const title = normalizeCouponText(
+      String(obj.coupon_name || obj.coupon_title || obj.title || obj.name || '')
+    );
+    if (!title) continue;
+
+    const rawId = String(obj.coupon_id || obj.id || obj.code || `json-${sourceSite}-${i}`).trim();
+    const dedupKey = `${rawId}|${title}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const rawDescParts: string[] = [];
+    for (const k of ['description', 'detail', 'details', 'note', 'notice', 'comment', 'summary', 'conditions', 'condition', 'usage_condition']) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) {
+        rawDescParts.push(...v.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '\n').split(/\r?\n/));
+      } else if (Array.isArray(v)) {
+        for (const sub of v) {
+          if (typeof sub === 'string' && sub.trim()) rawDescParts.push(sub);
+        }
+      }
+    }
+
+    const rawLinks: { href: string; text: string }[] = [];
+    for (const k of ['url', 'target_url', 'link', 'campaign_url', 'work_url', 'list_url', 'search_url']) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) {
+        rawLinks.push({ href: v.trim(), text: '查看适用作品' });
+      }
+    }
+    if (Array.isArray(obj.links)) {
+      for (const l of obj.links) {
+        if (l && typeof l === 'object') {
+          const lo = l as Record<string, unknown>;
+          const href = String(lo.href || lo.url || '');
+          const text = String(lo.text || lo.label || lo.title || '');
+          if (href) rawLinks.push({ href, text });
+        }
+      }
+    }
+
+    // Discount info from structured fields first, then fallback to text parsing
+    let discountInfo = extractDiscountInfo(`${title} ${rawDescParts.join(' ')}`);
+    const rawRate = Number(obj.discount_rate ?? obj.rate ?? obj.discount_percent ?? 0);
+    const rawAmount = Number(obj.discount_price ?? obj.discount_amount ?? obj.discount_yen ?? 0);
+    const rawType = String(obj.discount_type || '').toLowerCase();
+    const rawVal = Number(obj.discount_value ?? obj.value ?? 0);
+    if (Number.isFinite(rawRate) && rawRate > 0 && rawRate <= 99) {
+      discountInfo = { discountText: `${rawRate}%OFF`, discountKind: 'percent', discountValue: rawRate };
+    } else if (Number.isFinite(rawAmount) && rawAmount > 0) {
+      discountInfo = {
+        discountText: `${rawAmount.toLocaleString('en-US')}円OFF`,
+        discountKind: 'amount',
+        discountValue: rawAmount
+      };
+    } else if (Number.isFinite(rawVal) && rawVal > 0) {
+      if (rawType.includes('percent') || rawType.includes('rate') || (rawVal <= 95 && discountInfo.discountKind !== 'amount')) {
+        discountInfo = { discountText: `${rawVal}%OFF`, discountKind: 'percent', discountValue: rawVal };
+      } else {
+        discountInfo = {
+          discountText: `${rawVal.toLocaleString('en-US')}円OFF`,
+          discountKind: 'amount',
+          discountValue: rawVal
+        };
+      }
+    }
+
+    const rawExpire = String(
+      obj.limit_date ||
+        obj.expire_date ||
+        obj.expired_at ||
+        obj.valid_end_date ||
+        obj.end_date ||
+        obj.expires_at ||
+        ''
+    ).trim();
+    const expiresAt = rawExpire
+      ? /截止|まで|JST/i.test(rawExpire)
+        ? normalizeCouponText(rawExpire)
+        : `${normalizeCouponText(rawExpire)} (JST)截止`
+      : extractExpiresText(`${title} ${rawDescParts.join(' ')}`);
+    const expiresAtMs = parseCouponExpireMs(expiresAt || rawExpire);
+
+    const isNew = Boolean(
+      obj.is_new ||
+        obj.new_flag ||
+        obj.isNew ||
+        Number(obj.new_flg) === 1 ||
+        String(obj.badge || '').toUpperCase() === 'NEW'
+    );
+
+    let usageLimitText: string | undefined;
+    if (obj.is_unlimited === true || Number(obj.is_unlimited) === 1 || Number(obj.max_use_count) === 0 || Number(obj.use_limit) === 0) {
+      usageLimitText = '不限使用次数';
+    } else if (typeof obj.usage_limit_text === 'string' && obj.usage_limit_text.trim()) {
+      usageLimitText = normalizeCouponText(obj.usage_limit_text);
+    } else if (Number(obj.remaining_count ?? obj.usable_count ?? 0) > 0) {
+      usageLimitText = `剩余 ${Number(obj.remaining_count ?? obj.usable_count)} 次`;
+    } else if (Number(obj.max_use_count ?? obj.limit_count ?? 0) > 0) {
+      const cnt = Number(obj.max_use_count ?? obj.limit_count);
+      usageLimitText = cnt === 1 ? '仅限使用1次' : `最多使用${cnt}次`;
+    } else {
+      usageLimitText = extractUsageLimitText(`${title} ${rawDescParts.join(' ')}`);
+    }
+
+    const floorTokens: string[] = [];
+    for (const k of ['site_id', 'site_ids', 'floor', 'floors', 'target_floors', 'target_sites', 'categories', 'category', 'site']) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) {
+        floorTokens.push(v.trim());
+      } else if (Array.isArray(v)) {
+        for (const item of v) {
+          if (typeof item === 'string' && item.trim()) floorTokens.push(item.trim());
+          else if (item && typeof item === 'object') {
+            const io = item as Record<string, unknown>;
+            const s = String(io.site_id || io.id || io.code || io.name || '');
+            if (s) floorTokens.push(s);
+          }
+        }
+      }
+    }
+
+    const detailLinks = collectCleanDetailLinks(rawLinks);
+    const targetUrl = pickBestCouponTargetUrl(rawLinks);
+    const allUrls = detailLinks.map((l) => l.url);
+    const plainJoined = normalizeCouponText(rawDescParts.join(' '));
+    const parsedCond = parseCouponConditions(title, plainJoined, allUrls);
+    const detailLines = cleanDetailLines(
+      rawDescParts,
+      title,
+      expiresAt,
+      discountInfo.discountText,
+      usageLimitText
+    );
+    const categories = inferCouponCategories(
+      title,
+      plainJoined,
+      allUrls,
+      floorTokens.join(' '),
+      parsedCond.siteScopes || []
+    );
+
+    let badgeImageUrl = typeof obj.image_url === 'string'
+      ? obj.image_url
+      : typeof obj.icon_url === 'string'
+        ? obj.icon_url
+        : typeof obj.img_url === 'string'
+          ? obj.img_url
+          : undefined;
+    if (badgeImageUrl?.startsWith('//')) badgeImageUrl = `https:${badgeImageUrl}`;
+    else if (badgeImageUrl?.startsWith('/')) badgeImageUrl = `https://www.dlsite.com${badgeImageUrl}`;
+
+    const isAdult = Boolean(
+      obj.is_adult ||
+        obj.is_r18 ||
+        Number(obj.adult_flg) === 1 ||
+        sourceSite === 'maniax' ||
+        parsedCond.r18Only ||
+        floorTokens.some((t) => /^(?:maniax|books|pro|appx|girls|bl)$/i.test(t))
+    );
+
+    coupons.push({
+      id: rawId,
+      title,
+      discountText: discountInfo.discountText,
+      discountKind: discountInfo.discountKind,
+      discountValue: discountInfo.discountValue,
+      isNew,
+      usageLimitText,
+      expiresAt,
+      expiresAtMs,
+      isAdult,
+      categories,
+      badgeImageUrl,
+      conditionText: plainJoined.slice(0, 260),
+      detailLines,
+      detailLinks,
+      targetUrl,
+      ...parsedCond
+    });
+  }
+
+  return coupons;
+}
+
+function extractEmbeddedCouponsJsonFromHtml(html: string, sourceSite: StoreSite): OwnedCoupon[] {
+  const patterns = [
+    /(?:window\.__INITIAL_STATE__|window\.__NUXT__|couponList|couponsData|initialCoupons)\s*=\s*(\{[\s\S]{20,200000}?\}|\[[\s\S]{20,200000}?\])\s*;/i,
+    /data-coupons="([^"]{20,200000})"/i,
+    /:coupons="([^"]{20,200000})"/i
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (!m?.[1]) continue;
+    try {
+      const raw = decodeHtmlEntitiesBasic(m[1]);
+      const parsed = JSON.parse(raw);
+      const list = parseCouponsFromJson(parsed, sourceSite);
+      if (list.length > 0) return list;
+    } catch {
+      // Ignore malformed JSON snippet
+    }
+  }
+  return [];
+}
+
+function parseCouponsFromHtml(html: string, sourceSite: StoreSite = 'home'): OwnedCoupon[] {
+  const embedded = extractEmbeddedCouponsJsonFromHtml(html, sourceSite);
+  if (embedded.length > 0) return embedded;
+
+  const coupons: OwnedCoupon[] = [];
+  const seen = new Set<string>();
+  const cardBlocks = html
+    .split(/class="[^"]*(?:coupon_item|coupon_box|coupon_card|couponList__item|coupon_list_item)[^"]*"/i)
+    .slice(1);
 
   for (let i = 0; i < cardBlocks.length; i++) {
-    const block = cardBlocks[i].slice(0, 6000);
-    const plain = normalizeCouponText(
-      block
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ')
-    );
+    const block = cardBlocks[i].slice(0, 12000);
+    const metaHint = block.slice(0, 300);
+    const cleanedHtml = block
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ');
+    const lineSplitText = cleanedHtml
+      .replace(/<(?:br\s*\/?|\/(?:p|div|li|dt|dd|tr|h[1-6]|section|article))>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ');
+    const rawLines = lineSplitText
+      .split(/\r?\n/)
+      .map((s) => normalizeCouponText(s))
+      .filter(Boolean);
+    const plain = normalizeCouponText(lineSplitText);
     if (!plain || plain.length < 4) continue;
 
     const titleMatch =
-      block.match(/class="[^"]*(?:coupon_name|coupon_title|title)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|p|h[1-6]|span|a)>/i) ||
+      block.match(/class="[^"]*(?:coupon_name|coupon_title|item_title|title)[^"]*"[^>]*>([\s\S]*?)<\/(?:div|p|h[1-6]|span|a)>/i) ||
       block.match(/<(?:h3|h4|strong)[^>]*>([\s\S]*?)<\/(?:h3|h4|strong)>/i);
     const title = titleMatch
       ? normalizeCouponText(titleMatch[1].replace(/<[^>]+>/g, ' '))
-      : plain.slice(0, 60);
+      : rawLines.find((l) => l.length >= 6 && !/^(?:NEW|\d+%OFF|不限使用次数|詳細|详细内容)$/i.test(l)) ||
+        plain.slice(0, 60);
     if (!title || seen.has(title)) continue;
     seen.add(title);
 
-    const discountMatch = plain.match(/(\d+%\s*OFF|\d+\s*(?:円|日元|pt)\s*(?:OFF|割引|减))/i);
-    const expireMatch = plain.match(/(\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2}[^\s]*)/);
+    const discountInfo = extractDiscountInfo(`${title} ${plain}`);
+    const expiresAt = extractExpiresText(plain);
+    const expiresAtMs = parseCouponExpireMs(expiresAt);
+    const usageLimitText = extractUsageLimitText(plain);
+    const isNew =
+      /class="[^"]*(?:badge_new|icon_new|coupon_new|is_new|label_new)[^"]*"/i.test(block) ||
+      /(?:^|[\s>])NEW(?:[\s<]|$)/.test(plain);
+
+    const imgMatch =
+      block.match(/<img[^>]+(?:data-src|data-original|src)="([^"]+)"/i);
+    let badgeImageUrl = imgMatch?.[1]?.trim();
+    if (badgeImageUrl) {
+      if (badgeImageUrl.startsWith('//')) badgeImageUrl = `https:${badgeImageUrl}`;
+      else if (badgeImageUrl.startsWith('/')) badgeImageUrl = `https://www.dlsite.com${badgeImageUrl}`;
+      if (/spacer|blank|1x1|loading/i.test(badgeImageUrl)) badgeImageUrl = undefined;
+    }
 
     const links: { href: string; text: string }[] = [];
     for (const m of block.matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
       const href = m[1];
-      const text = m[2].replace(/<[^>]+>/g, ' ').trim();
+      const text = normalizeCouponText(m[2].replace(/<[^>]+>/g, ' '));
       links.push({ href, text });
     }
+    const detailLinks = collectCleanDetailLinks(links);
     const targetUrl = pickBestCouponTargetUrl(links);
-    const allUrls = links
-      .map((l) => (l.href.startsWith('/') ? `https://www.dlsite.com${l.href}` : l.href))
-      .filter((u) => /^https?:\/\//i.test(u));
+    const allUrls = detailLinks.map((l) => l.url);
 
     const parsedCond = parseCouponConditions(title, plain, allUrls);
-    coupons.push({
-      id: `coupon-${i}-${title.slice(0, 16)}`,
+    const detailLines = cleanDetailLines(
+      rawLines,
       title,
-      discountText: discountMatch?.[1] || '优惠券',
-      expiresAt: expireMatch?.[1],
-      conditionText: plain.slice(0, 220),
+      expiresAt,
+      discountInfo.discountText,
+      usageLimitText
+    );
+    const categories = inferCouponCategories(
+      title,
+      plain,
+      allUrls,
+      metaHint,
+      parsedCond.siteScopes || []
+    );
+
+    const couponIdMatch = block.match(/data-coupon[-_]?id="([^"]+)"/i);
+    coupons.push({
+      id: couponIdMatch?.[1] || `coupon-${sourceSite}-${i}-${title.slice(0, 16)}`,
+      title,
+      discountText: discountInfo.discountText,
+      discountKind: discountInfo.discountKind,
+      discountValue: discountInfo.discountValue,
+      isNew,
+      usageLimitText,
+      expiresAt,
+      expiresAtMs,
+      isAdult: sourceSite === 'maniax' || Boolean(parsedCond.r18Only),
+      categories,
+      badgeImageUrl,
+      conditionText: plain.slice(0, 260),
+      detailLines,
+      detailLinks,
       targetUrl,
       ...parsedCond
     });
@@ -922,16 +1668,67 @@ function parseCouponsFromHtml(html: string): OwnedCoupon[] {
   return coupons;
 }
 
+async function fetchCouponsAjaxForSite(site: StoreSite): Promise<OwnedCoupon[]> {
+  try {
+    const res = await session.defaultSession.fetch(
+      `https://www.dlsite.com/${site}/mypage/coupon/list/ajax`,
+      {
+        credentials: 'include',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `https://www.dlsite.com/${site}/mypage/coupon/list`
+        }
+      }
+    );
+    if (!res.ok) return [];
+    const text = (await res.text()).trim();
+    if (!text) return [];
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        const json = JSON.parse(text);
+        const fromJson = parseCouponsFromJson(json, site);
+        if (fromJson.length > 0) return fromJson;
+        if (json && typeof json === 'object') {
+          for (const val of Object.values(json as Record<string, unknown>)) {
+            if (typeof val === 'string' && val.includes('<')) {
+              const fromHtml = parseCouponsFromHtml(val, site);
+              if (fromHtml.length > 0) return fromHtml;
+            }
+          }
+        }
+      } catch {
+        // Fallback to HTML parser
+      }
+    }
+    if (text.includes('<')) {
+      return parseCouponsFromHtml(text, site);
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
 async function fetchCouponsViaHiddenWindow(): Promise<OwnedCoupon[]> {
   return new Promise((resolve) => {
     let settled = false;
+    let triedManiaxFallback = false;
+    let loadCount = 0;
+    let isNavigating = false;
+    const visitedPageUrls = new Set<string>();
+    const collectedAllPages: OwnedCoupon[] = [];
+    const seenRealCouponIds = new Set<string>();
+
     const win = new BrowserWindow({
       show: false,
-      width: 1100,
-      height: 800,
+      width: 1280,
+      height: 920,
       webPreferences: {
         contextIsolation: true,
-        nodeIntegration: false
+        nodeIntegration: false,
+        backgroundThrottling: false
       }
     });
 
@@ -942,80 +1739,1016 @@ async function fetchCouponsViaHiddenWindow(): Promise<OwnedCoupon[]> {
       resolve(list);
     };
 
-    const timer = setTimeout(() => finish([]), 8500);
+    const timer = setTimeout(() => finish(collectedAllPages), 20000);
+    let activeLoadSeq = 0;
 
-    win.webContents.on('did-finish-load', async () => {
+    win.webContents.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        isNavigating = true;
+      }
+    });
+
+    // Trigger on dom-ready instead of did-finish-load so we don't block waiting for
+    // dozens of badge/cover images, fonts, and analytics scripts to download.
+    win.webContents.on('dom-ready', async () => {
+      isNavigating = false;
+      const mySeq = ++activeLoadSeq;
       try {
-        for (let attempt = 0; attempt < 6; attempt++) {
-          if (settled || win.isDestroyed()) return;
-          const rawCoupons = (await win.webContents.executeJavaScript(`
-            (() => {
-              const items = Array.from(document.querySelectorAll(
-                '[class*="coupon_item"], [class*="coupon_box"], [class*="coupon_card"], .coupon_list > li, .coupon_list_item, tr.coupon'
-              ));
-              const out = [];
-              for (const el of items) {
-                const text = (el.textContent || el.innerText || '').replace(/[\\s\\u3000]+/g, ' ').trim();
-                if (!text || text.length < 4) continue;
-                const titleEl = el.querySelector('[class*="name"], [class*="title"], h3, h4, strong');
-                const title = titleEl ? (titleEl.textContent || '').replace(/[\\s\\u3000]+/g, ' ').trim() : text.slice(0, 60);
-                const links = Array.from(el.querySelectorAll('a[href]')).map((a) => ({
-                  href: a.href || a.getAttribute('href') || '',
-                  text: (a.textContent || '').replace(/[\\s\\u3000]+/g, ' ').trim()
-                }));
-                out.push({ title, text: text.slice(0, 360), links });
-              }
-              return out;
-            })()
-          `)) as { title: string; text: string; links: { href: string; text: string }[] }[];
+        loadCount += 1;
+        if (loadCount > 12) {
+          clearTimeout(timer);
+          finish(collectedAllPages);
+          return;
+        }
+        const currentUrl = win.webContents.getURL();
+        if (/\/login(?:\/|$|\?)/i.test(currentUrl)) {
+          clearTimeout(timer);
+          finish(collectedAllPages);
+          return;
+        }
+        visitedPageUrls.add(currentUrl.split('#')[0]);
 
-          if (Array.isArray(rawCoupons) && rawCoupons.length > 0) {
-            clearTimeout(timer);
-            const seen = new Set<string>();
-            const mapped: OwnedCoupon[] = [];
-            for (let i = 0; i < rawCoupons.length; i++) {
-              const r = rawCoupons[i];
-              if (!r.title || seen.has(r.title)) continue;
-              seen.add(r.title);
-              const discountMatch = r.text.match(/(\d+%\s*OFF|\d+\s*(?:円|日元|pt)\s*(?:OFF|割引|减))/i);
-              const expireMatch = r.text.match(/(\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2}[^\s]*)/);
-              const targetUrl = pickBestCouponTargetUrl(r.links || []);
-              const allUrls = (r.links || []).map((l) => l.href).filter((u) => /^https?:\/\//i.test(u));
-              const cond = parseCouponConditions(r.title, r.text, allUrls);
-              mapped.push({
-                id: `dom-coupon-${i}`,
-                title: r.title,
-                discountText: discountMatch?.[1] || '优惠券',
-                expiresAt: expireMatch?.[1],
-                conditionText: r.text.slice(0, 220),
-                targetUrl,
-                ...cond
+        const pageIndex = visitedPageUrls.size;
+
+        // Run in-page stabilization, R18/floor toggle activation, "show more" expansion, and full extraction
+        const extractResult = (await win.webContents.executeJavaScript(`
+          (async () => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const norm = (s) => String(s || '').replace(/[\\s\\u3000]+/g, ' ').trim();
+            const absUrl = (u) => {
+              const raw = String(u || '').trim();
+              if (!raw || /^javascript:/i.test(raw) || raw === '#') return '';
+              if (raw.startsWith('//')) return 'https:' + raw;
+              if (raw.startsWith('/')) return 'https://www.dlsite.com' + raw;
+              return /^https?:\\/\\//i.test(raw) ? raw : '';
+            };
+            const isNotHidden = (el) => {
+              if (!el) return false;
+              let cur = el;
+              for (let d = 0; d < 6 && cur && cur !== document.body; d++) {
+                const st = window.getComputedStyle(cur);
+                if (st.display === 'none' || st.visibility === 'hidden') return false;
+                cur = cur.parentElement;
+              }
+              return true;
+            };
+            const dedupeOutermost = (els) => {
+              const arr = Array.from(new Set(els));
+              return arr.filter((el) => !arr.some((other) => other !== el && other.contains(el)));
+            };
+
+            const detailTriggerRe = /^(?:详细内容|詳細内容|詳細|詳細を見る|詳しく見る|Details?)(?:\\s*[▾▼⌄▴▲⌃vV^])?$/i;
+
+            const findCouponCards = () => {
+              const candidateSets = [];
+              const cardSelectors = [
+                '.coupon_list > li',
+                '[class*="coupon_list"] > li',
+                '[class*="couponList"] > li',
+                '[class*="coupon_item"]',
+                '[class*="coupon_card"]',
+                '[class*="couponList__item"]',
+                '.coupon_list_item',
+                'tr.coupon',
+                '[data-coupon-id]'
+              ];
+
+              const looksLikeCouponCard = (el) => {
+                if (el.closest('header, nav, footer')) return false;
+                if (!isNotHidden(el)) return false;
+                const t = norm(el.textContent);
+                if (t.length < 8) return false;
+                return (
+                  /20\\d{2}[\\/\\-年]\\d{1,2}[\\/\\-月]\\d{1,2}/.test(t) ||
+                  /OFF|割引|折扣|引き|优惠券|優惠券|クーポン|coupon|详细内容|詳細内容|Details/i.test(t)
+                );
+              };
+
+              for (const sel of cardSelectors) {
+                const raw = Array.from(document.querySelectorAll(sel)).filter(looksLikeCouponCard);
+                const outer = dedupeOutermost(raw);
+                if (outer.length > 0) candidateSets.push(outer);
+              }
+
+              // Anchor strategy: find every "详细内容 / 詳細内容 / Details" toggle and climb to its card container
+              const triggers = Array.from(document.querySelectorAll('a, button, summary, span, div, p')).filter((el) => {
+                if (el.children.length > 2) return false;
+                if (!isNotHidden(el)) return false;
+                const t = norm(el.textContent);
+                return t.length >= 2 && t.length <= 16 && detailTriggerRe.test(t);
+              });
+              if (triggers.length > 0) {
+                const cards = [];
+                for (const trig of triggers) {
+                  let cur = trig.parentElement;
+                  let picked = null;
+                  for (let depth = 0; depth < 8 && cur && cur !== document.body; depth++) {
+                    const trigCount = triggers.filter((x) => cur.contains(x)).length;
+                    if (trigCount > 1) break;
+                    const txt = norm(cur.textContent);
+                    const hasCouponSignals =
+                      Boolean(cur.querySelector('img')) ||
+                      /OFF|割引|折扣|优惠券|優惠券|クーポン|20\\d{2}[\\/\\-年]/i.test(txt);
+                    if (hasCouponSignals && isNotHidden(cur)) {
+                      picked = cur;
+                      if (cur.tagName === 'LI' || cur.tagName === 'ARTICLE' || cur.tagName === 'TR') break;
+                    }
+                    cur = cur.parentElement;
+                  }
+                  if (picked) cards.push(picked);
+                }
+                const outerAnchor = dedupeOutermost(cards);
+                if (outerAnchor.length > 0) candidateSets.push(outerAnchor);
+              }
+
+              if (candidateSets.length === 0) return [];
+              // Pick the strategy that finds the largest valid non-nested set of coupon cards
+              candidateSets.sort((a, b) => b.length - a.length);
+              return candidateSets[0];
+            };
+
+            const isGreenishBg = (el) => {
+              let cur = el;
+              for (let d = 0; d < 3 && cur && cur !== document.body; d++) {
+                const bg = window.getComputedStyle(cur).backgroundColor || '';
+                const m = bg.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i);
+                if (m) {
+                  const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+                  if (g > 110 && g > r + 20 && g > b + 20) return true;
+                }
+                cur = cur.parentElement;
+              }
+              return false;
+            };
+
+            const ensureR18AndAllFloorsEnabled = async () => {
+              let toggled = false;
+              const isR18Text = (s) => /R18|成人/i.test(s || '');
+
+              // 1) Standard <input type="checkbox"> controls (R18 + 6 floor categories)
+              const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+              for (const cb of checkboxes) {
+                const label = cb.closest('label') || (cb.id ? document.querySelector('label[for="' + cb.id + '"]') : null) || cb.parentElement;
+                const txt = norm(label?.textContent || cb.name || cb.value || '');
+                const shouldCheck =
+                  isR18Text(txt) ||
+                  /同人|漫画|漫畫|マンガ|コミック|游戏|遊戲|ゲーム|手机|手機|スマホ|AI|女性|乙女|BL|doujin|comic|game|app|female/i.test(txt);
+                if (shouldCheck && !cb.checked) {
+                  cb.click();
+                  toggled = true;
+                }
+              }
+
+              // 2) Custom button/label/link R18 toggle (if DLsite renders "显示R18优惠券" without an <input>)
+              const hasR18Checkbox = checkboxes.some((cb) => {
+                const label = cb.closest('label') || (cb.id ? document.querySelector('label[for="' + cb.id + '"]') : null) || cb.parentElement;
+                return isR18Text(norm(label?.textContent || cb.name || cb.value || ''));
+              });
+              if (!hasR18Checkbox) {
+                const r18Btn = Array.from(document.querySelectorAll('button, a, label, [role="switch"], [role="checkbox"], div, span')).find((el) => {
+                  if (el.children.length > 3 || !isNotHidden(el)) return false;
+                  const txt = norm(el.textContent);
+                  return txt.length >= 4 && txt.length <= 24 && /(?:显示R18|顯示R18|R18クーポン|Show R18|成人.*优惠券)/i.test(txt);
+                });
+                if (r18Btn) {
+                  const cls = String(r18Btn.className || '').toLowerCase();
+                  const ariaChecked = r18Btn.getAttribute('aria-checked') || r18Btn.getAttribute('aria-pressed');
+                  const alreadyOn =
+                    ariaChecked === 'true' ||
+                    isGreenishBg(r18Btn) ||
+                    /(?:^|\\s|_|-)(?:active|checked|selected|on)(?:$|\\s|_|-)/i.test(cls);
+                  if (!alreadyOn) {
+                    const beforeCount = findCouponCards().length;
+                    r18Btn.click();
+                    toggled = true;
+                    await wait(300);
+                    const afterCount = findCouponCards().length;
+                    // Safety rollback if clicking accidentally turned R18 OFF (fewer cards)
+                    if (beforeCount > 0 && afterCount < beforeCount) {
+                      r18Btn.click();
+                      await wait(220);
+                    }
+                  }
+                }
+              }
+              return toggled;
+            };
+
+            // Wait for SPA / coupon list & filters to mount and stabilize
+            let stableRounds = 0;
+            let lastCount = -1;
+            let everEnabledToggles = false;
+            const explicitlyEmptyRe = /没有持有的优惠券|没有可用的优惠券|お持ちのクーポンはありません|利用可能なクーポンはありません|You have no coupons|No coupons available/i;
+
+            for (let round = 0; round < 24; round++) {
+              const didToggle = await ensureR18AndAllFloorsEnabled();
+              if (didToggle) {
+                everEnabledToggles = true;
+                stableRounds = 0;
+                lastCount = -1;
+                await wait(220);
+                continue;
+              }
+
+              const curCount = findCouponCards().length;
+              if (curCount > 0) {
+                const loadMoreBtn = Array.from(document.querySelectorAll('button, a')).find((el) => {
+                  if (!isNotHidden(el)) return false;
+                  const txt = norm(el.textContent);
+                  return txt.length >= 2 && txt.length <= 20 && /^(?:查看更多|显示更多|加载更多|もっと見る|さらに表示|Show more|Load more)$/i.test(txt);
+                });
+                if (loadMoreBtn) {
+                  try {
+                    loadMoreBtn.click();
+                    stableRounds = 0;
+                    lastCount = -1;
+                    await wait(220);
+                    continue;
+                  } catch {}
+                }
+              }
+
+              if (curCount > 0 && curCount === lastCount) {
+                stableRounds += 1;
+                if (stableRounds >= (everEnabledToggles ? 2 : 1)) break;
+              } else {
+                stableRounds = 0;
+                lastCount = curCount;
+              }
+
+              if (curCount === 0 && round >= 6 && explicitlyEmptyRe.test(norm(document.body?.innerText || ''))) {
+                break;
+              }
+              await wait(90);
+            }
+
+            let items = findCouponCards();
+            const bodyText = norm(document.body?.innerText || '');
+            const explicitlyEmpty = explicitlyEmptyRe.test(bodyText);
+            if (items.length === 0) {
+              return { out: [], explicitlyEmpty, nextPageUrl: '' };
+            }
+
+            // Expand every collapsed "详细内容 / 詳細内容 / Details" section
+            const detailHeadingRe = /(?:优惠券内容|優惠券內容|クーポン内容|使用条件|使用條件|利用条件|Coupon Details|Conditions)/i;
+            let expandedAny = false;
+            for (const el of items) {
+              const alreadyHasVisibleDetail = Array.from(el.querySelectorAll('dt, th, div, span, p')).some((n) => {
+                const t = norm(n.textContent);
+                return t.length <= 20 && detailHeadingRe.test(t) && isNotHidden(n);
+              });
+              if (alreadyHasVisibleDetail) continue;
+              const triggers = Array.from(el.querySelectorAll('button, a, summary, [role="button"], [class*="detail"], [class*="accordion"], [class*="toggle"], span, div')).filter((n) => {
+                if (n.children.length > 3) return false;
+                const t = norm(n.textContent);
+                return t.length >= 2 && t.length <= 16 && detailTriggerRe.test(t) && isNotHidden(n);
+              });
+              if (triggers.length > 0) {
+                try {
+                  triggers[0].click();
+                  expandedAny = true;
+                } catch {}
+              }
+            }
+            if (expandedAny) {
+              await wait(60);
+              items = findCouponCards();
+            }
+
+            const extractRichBlocks = (container) => {
+              const blocks = [];
+              let buf = '';
+              let bufBold = false;
+              let prevWasBreak = false;
+
+              const flushBuf = () => {
+                const clean = buf.replace(/[\\t\\u3000 ]+/g, ' ').trim();
+                buf = '';
+                if (!clean) return;
+                if (blocks.length === 0) {
+                  const stripped = clean.replace(/^[：:]\\s*/, '').trim();
+                  if (!stripped) return;
+                  blocks.push({ kind: bufBold ? 'bold' : 'text', text: stripped });
+                } else {
+                  blocks.push({ kind: bufBold ? 'bold' : 'text', text: clean });
+                }
+                prevWasBreak = false;
+              };
+
+              const pushSpacer = () => {
+                if (blocks.length > 0 && blocks[blocks.length - 1].kind !== 'spacer') {
+                  blocks.push({ kind: 'spacer' });
+                }
+              };
+
+              const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'UL', 'OL', 'SECTION', 'ARTICLE', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+
+              const walk = (node, inBold) => {
+                if (!node) return;
+                if (node.nodeType === 3) {
+                  const raw = String(node.nodeValue || '');
+                  const lines = raw.split(/\\r?\\n/);
+                  for (let i = 0; i < lines.length; i++) {
+                    const part = lines[i];
+                    const hasChars = part.trim().length > 0;
+                    if (hasChars) {
+                      if (buf && bufBold !== inBold) flushBuf();
+                      bufBold = inBold;
+                      buf += (buf ? ' ' : '') + part.trim();
+                      prevWasBreak = false;
+                    }
+                    if (i < lines.length - 1) {
+                      if (buf.trim()) {
+                        flushBuf();
+                        prevWasBreak = true;
+                      } else if (prevWasBreak) {
+                        pushSpacer();
+                        prevWasBreak = false;
+                      }
+                    }
+                  }
+                  return;
+                }
+                if (node.nodeType !== 1) return;
+                const tag = node.tagName;
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+                const st = window.getComputedStyle(node);
+                if (st.display === 'none' || st.visibility === 'hidden') return;
+
+                if (tag === 'BR') {
+                  if (buf.trim()) {
+                    flushBuf();
+                    prevWasBreak = true;
+                  } else if (prevWasBreak) {
+                    pushSpacer();
+                    prevWasBreak = false;
+                  } else {
+                    prevWasBreak = true;
+                  }
+                  return;
+                }
+
+                if (tag === 'A') {
+                  const href = absUrl(node.href || node.getAttribute('href') || '');
+                  const linkText = norm(node.textContent);
+                  if (href && linkText) {
+                    flushBuf();
+                    blocks.push({ kind: 'link', text: linkText, url: href });
+                    prevWasBreak = false;
+                    return;
+                  }
+                }
+
+                const fw = Number(st.fontWeight) || 400;
+                const nextBold = inBold || tag === 'STRONG' || tag === 'B' || fw >= 600;
+                const isBlock = BLOCK_TAGS.has(tag) || st.display === 'block' || st.display === 'list-item';
+
+                if (isBlock && buf.trim()) {
+                  flushBuf();
+                }
+
+                const beforeCount = blocks.length;
+                for (const child of Array.from(node.childNodes)) {
+                  walk(child, nextBold);
+                }
+                if (isBlock) {
+                  if (buf.trim()) flushBuf();
+                  const marginBottom = parseFloat(st.marginBottom || '0') || 0;
+                  if (blocks.length > beforeCount && marginBottom >= 10) {
+                    pushSpacer();
+                  }
+                }
+              };
+
+              walk(container, false);
+              flushBuf();
+
+              while (blocks.length > 0 && blocks[blocks.length - 1].kind === 'spacer') {
+                blocks.pop();
+              }
+              if (blocks.length > 0 && (blocks[0].kind === 'text' || blocks[0].kind === 'bold')) {
+                blocks[0].text = String(blocks[0].text || '').replace(/^[：:]\\s*/, '').trim();
+                if (!blocks[0].text) blocks.shift();
+              }
+              return blocks;
+            };
+
+            const extractDetailSections = (cardEl) => {
+              const sections = [];
+              const sectionLabelRe = /^(?:优惠券内容|優惠券內容|クーポン内容|使用条件|使用條件|利用条件|对象作品|對象作品|対象作品|注意事项|注意事項|适用范围|適用範圍|対象フロア|Coupon Details|Conditions|Notes?)[：:]?$/i;
+
+              const dts = Array.from(cardEl.querySelectorAll('dt'));
+              for (const dt of dts) {
+                const label = norm(dt.textContent).replace(/[：:]\\s*$/, '');
+                if (!label || label.length > 24 || !sectionLabelRe.test(label)) continue;
+                let dd = dt.nextElementSibling;
+                while (dd && dd.tagName !== 'DD') dd = dd.nextElementSibling;
+                if (!dd) continue;
+                const blocks = extractRichBlocks(dd);
+                if (blocks.length > 0) {
+                  sections.push({ label, blocks, container: dd });
+                }
+              }
+              if (sections.length > 0) return sections;
+
+              const rows = Array.from(cardEl.querySelectorAll('tr'));
+              for (const tr of rows) {
+                const cells = Array.from(tr.children).filter((c) => c.tagName === 'TH' || c.tagName === 'TD');
+                if (cells.length < 2) continue;
+                const label = norm(cells[0].textContent).replace(/[：:]\\s*$/, '');
+                if (!label || label.length > 24 || !sectionLabelRe.test(label)) continue;
+                const blocks = extractRichBlocks(cells[1]);
+                if (blocks.length > 0) {
+                  sections.push({ label, blocks, container: cells[1] });
+                }
+              }
+              if (sections.length > 0) return sections;
+
+              const labelNodes = Array.from(cardEl.querySelectorAll('div, span, p, th, dt, h4, h5, label')).filter((n) => {
+                if (n.children.length > 1) return false;
+                const t = norm(n.textContent);
+                return t.length >= 2 && t.length <= 20 && sectionLabelRe.test(t);
+              });
+              for (const ln of labelNodes) {
+                const label = norm(ln.textContent).replace(/[：:]\\s*$/, '');
+                let sibling = ln.nextElementSibling;
+                if (!sibling && ln.parentElement && ln.parentElement.children.length === 1) {
+                  sibling = ln.parentElement.nextElementSibling;
+                }
+                if (!sibling) continue;
+                const blocks = extractRichBlocks(sibling);
+                if (blocks.length > 0) {
+                  sections.push({ label, blocks, container: sibling });
+                }
+              }
+              return sections;
+            };
+
+            const extractFeaturedWorks = (cardEl, detailContainers) => {
+              const results = [];
+              const seenUrls = new Set();
+              const featuredImgNodes = new Set();
+              const cardRect = cardEl.getBoundingClientRect();
+
+              const pushWorkLink = (a, img) => {
+                const href = absUrl(a.href || a.getAttribute('href') || '');
+                const coverUrl = absUrl(
+                  img.currentSrc ||
+                    img.getAttribute('src') ||
+                    img.getAttribute('data-src') ||
+                    img.getAttribute('data-original') ||
+                    img.src ||
+                    ''
+                );
+                if (!href || !coverUrl || /spacer|blank|1x1|loading|arrow|icon_close/i.test(coverUrl)) return;
+                if (seenUrls.has(coverUrl)) return;
+                seenUrls.add(coverUrl);
+                featuredImgNodes.add(img);
+                const workIdMatch = href.match(/product_id\\/([RVB]J\\d{6,9})/i) || coverUrl.match(/([RVB]J\\d{6,9})/i);
+                const title = norm(img.getAttribute('alt') || a.getAttribute('title') || a.textContent || '');
+                results.push({
+                  workId: workIdMatch ? workIdMatch[1].toUpperCase() : undefined,
+                  coverUrl,
+                  url: href,
+                  title: title && title.length <= 120 ? title : undefined
+                });
+              };
+
+              const anchors = Array.from(cardEl.querySelectorAll('a[href]')).filter(
+                (a) => !detailContainers.some((dc) => dc.contains(a))
+              );
+              for (const a of anchors) {
+                const href = absUrl(a.href || a.getAttribute('href') || '');
+                if (!href) continue;
+                const img = a.querySelector('img');
+                if (!img) continue;
+                const imgRect = img.getBoundingClientRect();
+                const isWorkLink = /\\/work\\/=|product_id\\/[RVB]J\\d{6,9}|dlsite\\.com\\/[^/]+\\/work/i.test(href);
+                const isPickupArea = Boolean(
+                  a.closest('[class*="pickup"], [class*="recommend"], [class*="featured"], [class*="work_list"], [class*="thumb_list"], [class*="target_work"]')
+                );
+                const isOnRightHalf = cardRect.width > 240 && imgRect.width >= 40 && imgRect.left - cardRect.left > cardRect.width * 0.35;
+                if (isWorkLink || isPickupArea || isOnRightHalf) {
+                  pushWorkLink(a, img);
+                }
+              }
+
+              if (results.length === 0) {
+                const pickupImgs = Array.from(cardEl.querySelectorAll('img')).filter((img) => {
+                  if (detailContainers.some((dc) => dc.contains(img))) return false;
+                  const rect = img.getBoundingClientRect();
+                  return cardRect.width > 240 && rect.width >= 48 && rect.left - cardRect.left > cardRect.width * 0.4;
+                });
+                for (const img of pickupImgs) {
+                  const a = img.closest('a[href]');
+                  if (a) pushWorkLink(a, img);
+                }
+              }
+
+              return {
+                featuredWorks: results.slice(0, 4),
+                featuredImgNodes
+              };
+            };
+
+            const pickBestBadgeImage = (cardEl, detailContainers, featuredImgNodes) => {
+              const cardRect = cardEl.getBoundingClientRect();
+              const imgs = Array.from(cardEl.querySelectorAll('img')).filter((img) => {
+                if (detailContainers.some((dc) => dc.contains(img))) return false;
+                if (featuredImgNodes && featuredImgNodes.has(img)) return false;
+                const parentA = img.closest('a[href]');
+                if (parentA && /\\/work\\/=|product_id\\/[RVB]J\\d{6,9}/i.test(parentA.href || parentA.getAttribute('href') || '')) {
+                  return false;
+                }
+                const src = absUrl(img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-original') || img.src || '');
+                if (!src || /spacer|blank|1x1|loading|arrow|chevron|icon_close/i.test(src)) return false;
+                const rect = img.getBoundingClientRect();
+                if (rect.width > 0 && rect.width < 32 && rect.height > 0 && rect.height < 32) return false;
+                return true;
+              });
+              if (imgs.length > 0) {
+                imgs.sort((a, b) => {
+                  const ra = a.getBoundingClientRect();
+                  const rb = b.getBoundingClientRect();
+                  const leftA = ra.width > 0 ? ra.left - cardRect.left : 9999;
+                  const leftB = rb.width > 0 ? rb.left - cardRect.left : 9999;
+                  if (Math.abs(leftA - leftB) > 24) return leftA - leftB;
+                  const areaA = Math.max(ra.width * ra.height, (a.naturalWidth || 0) * (a.naturalHeight || 0));
+                  const areaB = Math.max(rb.width * rb.height, (b.naturalWidth || 0) * (b.naturalHeight || 0));
+                  return areaB - areaA;
+                });
+                const best = imgs[0];
+                return absUrl(best.currentSrc || best.getAttribute('src') || best.getAttribute('data-src') || best.getAttribute('data-original') || best.src || '');
+              }
+              const nodes = Array.from(cardEl.querySelectorAll('div, span, figure')).filter((n) => !detailContainers.some((dc) => dc.contains(n)));
+              for (const n of nodes) {
+                const rect = n.getBoundingClientRect();
+                if (rect.width < 48 || rect.height < 48) continue;
+                if (cardRect.width > 240 && rect.left - cardRect.left > cardRect.width * 0.4) continue;
+                const bg = window.getComputedStyle(n).backgroundImage || '';
+                const m = bg.match(/url\\(["']?([^"')]+)["']?\\)/i);
+                if (m && m[1]) {
+                  const u = absUrl(m[1]);
+                  if (u && !/spacer|blank|1x1|arrow/i.test(u)) return u;
+                }
+              }
+              return '';
+            };
+
+            const getCardSignature = (cardEl, fallbackIdx) => {
+              const cid = cardEl.getAttribute('data-coupon-id') || cardEl.getAttribute('data-id') || '';
+              if (cid) return 'id:' + cid;
+              return 'idx:' + fallbackIdx + ':' + norm(cardEl.textContent).slice(0, 100);
+            };
+
+            const out = [];
+            for (let idx = 0; idx < items.length; idx++) {
+              const el = items[idx];
+              const rawText = (el.innerText || el.textContent || '').trim();
+              const text = norm(rawText);
+              if (!text || text.length < 4) continue;
+
+              const sectionObjs = extractDetailSections(el);
+              const detailContainers = sectionObjs.map((s) => s.container).filter(Boolean);
+              const detailSections = sectionObjs.map((s) => ({ label: s.label, blocks: s.blocks }));
+
+              const inDetail = (node) => detailContainers.some((dc) => dc === node || dc.contains(node));
+
+              const { featuredWorks, featuredImgNodes } = extractFeaturedWorks(el, detailContainers);
+              const imageUrl = pickBestBadgeImage(el, detailContainers, featuredImgNodes);
+
+              const headerShortTexts = Array.from(el.querySelectorAll('span, li, div, p, em, i, strong')).filter((n) => {
+                if (inDetail(n) || n.children.length > 0) return false;
+                const t = norm(n.textContent);
+                return t.length >= 2 && t.length <= 24;
+              }).map((n) => norm(n.textContent));
+
+              const isNew = headerShortTexts.some((t) => /^NEW$/i.test(t));
+              const isExpiringSoon = headerShortTexts.some((t) =>
+                /^(?:有效期即将结束|有效期即將結束|もうすぐ終了|期限間近|間もなく終了|Expiring\\s+soon)$/i.test(t)
+              );
+              const discountBadge = headerShortTexts.find((t) =>
+                /^\\d{1,2}%\\s*OFF$/i.test(t) || /^[0-9,]+\\s*(?:円|日元|JPY|pt)\\s*(?:OFF|割引|减)$/i.test(t)
+              ) || '';
+              const usageBadge = headerShortTexts.find((t) =>
+                /^(?:不限使用次数|不限使用次數|回数制限なし|回数無制限|無制限|Unlimited(?:\\s+uses?)?|仅限使用?\\s*\\d+\\s*次|最多使用?\\s*\\d+\\s*次|剩余\\s*\\d+\\s*次|残り\\s*\\d+\\s*回|\\d+\\s*回限り|\\d+\\s*回まで)$/i.test(t)
+              ) || '';
+
+              let primaryAction = null;
+              const headerLinks = Array.from(el.querySelectorAll('a[href]')).filter((a) => !inDetail(a) && !a.querySelector('img'));
+              for (const a of headerLinks) {
+                const href = absUrl(a.href || a.getAttribute('href') || '');
+                const label = norm(a.textContent).replace(/[>›»]+$/, '').trim();
+                if (!href || !label || /\\/mypage\\/coupon(?:\\/|$|\\?)/i.test(href)) continue;
+                if (detailTriggerRe.test(label)) continue;
+                if (/查看对象作品|查看對象作品|対象作品|适用作品|対象商品|View eligible|作品/i.test(label)) {
+                  primaryAction = { label, url: href };
+                  break;
+                }
+              }
+
+              const headerLines = [];
+              const titleCandidates = Array.from(el.querySelectorAll('[class*="coupon_name"], [class*="coupon_title"], [class*="item_title"], [class*="name"], [class*="title"], h2, h3, h4, p, div')).filter((n) => {
+                if (inDetail(n)) return false;
+                if (n.closest('a') && primaryAction && norm(n.textContent).includes(primaryAction.label)) return false;
+                const t = norm(n.textContent);
+                if (!t || t.length < 4 || t.length > 180) return false;
+                if (/^(?:NEW|有效期即将结束|有效期即將結束|もうすぐ終了|对象作品精选[！!]?|対象作品ピックアップ[！!]?|\\d{1,2}%\\s*OFF|COUPON|不限使用次数|不限使用次數|回数制限なし|详细内容|詳細内容|詳細|查看对象作品|対象作品)$/i.test(t)) return false;
+                if (/^20\\d{2}[\\/\\-年]\\d{1,2}[\\/\\-月]\\d{1,2}/.test(t)) return false;
+                if (detailTriggerRe.test(t)) return false;
+                return true;
+              });
+
+              let title = '';
+              const namedTitle = titleCandidates.find((n) =>
+                /coupon_name|coupon_title|item_title|title|name/i.test(String(n.className || '')) &&
+                !n.querySelector('[class*="detail"], dl, table')
+              );
+              if (namedTitle) {
+                title = norm(namedTitle.textContent);
+              } else {
+                const rawTopLines = rawText.split(/\\r?\\n/).map(norm).filter(Boolean);
+                for (const l of rawTopLines) {
+                  if (/^(?:优惠券内容|優惠券內容|クーポン内容|使用条件|使用條件|利用条件)/i.test(l)) break;
+                  if (detailTriggerRe.test(l)) break;
+                  headerLines.push(l);
+                }
+                title = headerLines.find((l) =>
+                  l.length >= 6 &&
+                  !/^(?:NEW|有效期即将结束|有效期即將結束|もうすぐ終了|对象作品精选|対象作品ピックアップ|\\d{1,2}%\\s*OFF|COUPON|不限使用次数|不限使用次數|回数制限なし|查看对象作品|対象作品)/i.test(l) &&
+                  !/^20\\d{2}[\\/\\-年]\\d{1,2}[\\/\\-月]\\d{1,2}/.test(l)
+                ) || text.slice(0, 80);
+              }
+
+              const expireLine = (
+                rawText.split(/\\r?\\n/).map(norm).find((l) =>
+                  /20\\d{2}[\\/\\-年]\\d{1,2}[\\/\\-月]\\d{1,2}/.test(l) &&
+                  l.length <= 48
+                ) || ''
+              );
+
+              const links = Array.from(el.querySelectorAll('a[href]')).map((a) => ({
+                href: absUrl(a.href || a.getAttribute('href') || ''),
+                text: norm(a.textContent).replace(/[>›»]+$/, '').trim()
+              })).filter((l) => l.href);
+
+              const dataAttrs = Object.entries(el.dataset || {})
+                .map(([k, v]) => k + '=' + v)
+                .join(' ');
+              const metaHint = String(el.className || '') + ' ' + dataAttrs;
+              const couponId = el.getAttribute('data-coupon-id') || el.getAttribute('data-id') || '';
+
+              el.setAttribute('data-dlbox-card-idx', String(idx));
+              const sig = getCardSignature(el, idx);
+              out.push({
+                domIdx: idx,
+                sig,
+                couponId,
+                title,
+                discountBadge,
+                usageBadge,
+                isNew,
+                isExpiringSoon,
+                expireLine,
+                primaryAction,
+                featuredWorks,
+                detailSections,
+                text: text.slice(0, 2000),
+                lines: rawText.split(/\\r?\\n/).map(norm).filter(Boolean).slice(0, 40),
+                links,
+                imageUrl,
+                metaHint,
+                probedCategories: []
               });
             }
-            finish(mapped);
+
+            // Probe official 6 floor checkboxes for exact category classification
+            const floorCheckboxes = [];
+            for (const cb of Array.from(document.querySelectorAll('input[type="checkbox"]'))) {
+              const labelEl = cb.closest('label') || (cb.id ? document.querySelector('label[for="' + cb.id + '"]') : null) || cb.parentElement;
+              const txt = norm(labelEl?.textContent || cb.name || cb.value || '');
+              if (!txt || /R18|成人/i.test(txt)) continue;
+              let cat = '';
+              if (/手机游戏|手機遊戲|スマホ|mobile|app/i.test(txt)) cat = 'app';
+              else if (/AI/i.test(txt)) cat = 'ai';
+              else if (/女性向|女性向け|female|women/i.test(txt)) cat = 'female';
+              else if (/同人|doujin/i.test(txt)) cat = 'doujin';
+              else if (/漫画|漫畫|マンガ|コミック|comic/i.test(txt)) cat = 'comic';
+              else if (/游戏|遊戲|ゲーム|game|PC/i.test(txt)) cat = 'game';
+              if (cat && !floorCheckboxes.some((x) => x.cat === cat)) {
+                floorCheckboxes.push({ cat, cb });
+              }
+            }
+
+            if (floorCheckboxes.length >= 2 && out.length > 0) {
+              try {
+                for (const f of floorCheckboxes) {
+                  if (f.cb.checked) f.cb.click();
+                }
+                await wait(15);
+
+                const catMap = new Map();
+                for (const f of floorCheckboxes) {
+                  if (!f.cb.checked) f.cb.click();
+                  await wait(15);
+                  const visibleCards = findCouponCards();
+                  for (const vc of visibleCards) {
+                    const attrIdx = vc.getAttribute('data-dlbox-card-idx');
+                    if (attrIdx !== null && attrIdx !== '') {
+                      const k = Number(attrIdx);
+                      if (!catMap.has(k)) catMap.set(k, new Set());
+                      catMap.get(k).add(f.cat);
+                      continue;
+                    }
+                    const vt = norm(vc.textContent);
+                    for (const rec of out) {
+                      if (vt.includes(rec.title)) {
+                        if (!catMap.has(rec.domIdx)) catMap.set(rec.domIdx, new Set());
+                        catMap.get(rec.domIdx).add(f.cat);
+                      }
+                    }
+                  }
+                  if (f.cb.checked) f.cb.click();
+                }
+
+                for (const f of floorCheckboxes) {
+                  if (!f.cb.checked) f.cb.click();
+                }
+
+                const matchedCount = out.filter((r) => (catMap.get(r.domIdx)?.size || 0) > 0).length;
+                if (matchedCount >= Math.ceil(out.length * 0.5)) {
+                  for (const rec of out) {
+                    const set = catMap.get(rec.domIdx);
+                    if (set && set.size > 0) {
+                      rec.probedCategories = Array.from(set);
+                    }
+                  }
+                }
+              } catch {
+                for (const f of floorCheckboxes) {
+                  try { if (!f.cb.checked) f.cb.click(); } catch {}
+                }
+              }
+            }
+
+            // Detect pagination next page link (e.g. /page/2, ?page=2, or Next / 下一页 / 次へ)
+            let nextPageUrl = '';
+            const curPageMatch = window.location.href.match(/(?:\\/page\\/|[?&]page=)(\\d+)/i);
+            const curPageNum = curPageMatch ? Number(curPageMatch[1]) : 1;
+            const pagerLinks = Array.from(document.querySelectorAll('a[rel="next"], [class*="page"] a[href], [class*="pager"] a[href], [class*="pagination"] a[href]'));
+            for (const a of pagerLinks) {
+              if (!isNotHidden(a)) continue;
+              const href = absUrl(a.href || a.getAttribute('href') || '');
+              if (!href || !/\\/mypage\\/coupon\\/list/i.test(href)) continue;
+              const txt = norm(a.textContent);
+              const pm = href.match(/(?:\\/page\\/|[?&]page=)(\\d+)/i);
+              const targetPageNum = pm ? Number(pm[1]) : 0;
+              if (
+                a.getAttribute('rel') === 'next' ||
+                /^(?:下一页|下一頁|次へ|次のページ|Next|>|›|»)$/i.test(txt) ||
+                targetPageNum === curPageNum + 1
+              ) {
+                nextPageUrl = href.split('#')[0];
+                break;
+              }
+            }
+
+            return { out, explicitlyEmpty, nextPageUrl };
+          })()
+        `)) as {
+          out: {
+            domIdx?: number;
+            sig?: string;
+            couponId?: string;
+            title: string;
+            discountBadge?: string;
+            usageBadge?: string;
+            isNew?: boolean;
+            isExpiringSoon?: boolean;
+            expireLine?: string;
+            primaryAction?: CouponDetailLink | null;
+            featuredWorks?: CouponFeaturedWork[];
+            detailSections?: CouponDetailSection[];
+            text: string;
+            lines: string[];
+            links: { href: string; text: string }[];
+            imageUrl?: string;
+            metaHint?: string;
+            probedCategories?: CouponFloorCategory[];
+          }[];
+          explicitlyEmpty: boolean;
+          nextPageUrl?: string;
+        };
+
+        if (mySeq !== activeLoadSeq) return;
+        const rawCoupons = extractResult?.out || [];
+        if (Array.isArray(rawCoupons) && rawCoupons.length > 0) {
+          for (let i = 0; i < rawCoupons.length; i++) {
+            const r = rawCoupons[i];
+            if (!r.title) continue;
+            // Only deduplicate across pages when a real official couponId exists;
+            // keep multiple identical-title coupons on the same page intact.
+            if (r.couponId) {
+              if (seenRealCouponIds.has(r.couponId)) continue;
+              seenRealCouponIds.add(r.couponId);
+            }
+
+            const discountInfo = extractDiscountInfo(
+              `${r.discountBadge || ''} ${r.title} ${r.text}`
+            );
+            const expiresAt = r.expireLine || extractExpiresText(r.text);
+            const expiresAtMs = parseCouponExpireMs(expiresAt);
+            const detailTextJoined = (r.detailSections || [])
+              .flatMap((sec) => sec.blocks.map((b) => b.text || ''))
+              .join(' ');
+            const usageLimitText =
+              (r.usageBadge ? normalizeCouponText(r.usageBadge) : undefined) ||
+              extractUsageLimitText(`${r.title} ${detailTextJoined} ${r.text}`);
+            const isNew = Boolean(r.isNew);
+
+            const detailLinks = collectCleanDetailLinks(r.links || []);
+            const targetUrl =
+              r.primaryAction?.url || pickBestCouponTargetUrl(r.links || []);
+            const allUrls = detailLinks.map((l) => l.url);
+            const cond = parseCouponConditions(
+              r.title,
+              detailTextJoined || r.text,
+              allUrls
+            );
+
+            const detailLines =
+              r.detailSections && r.detailSections.length > 0
+                ? r.detailSections.flatMap((sec) =>
+                    sec.blocks
+                      .filter((b) => b.kind !== 'spacer' && b.text)
+                      .map((b) => b.text!)
+                  )
+                : cleanDetailLines(
+                    r.lines || [],
+                    r.title,
+                    expiresAt,
+                    discountInfo.discountText,
+                    usageLimitText
+                  );
+
+            const categories =
+              r.probedCategories && r.probedCategories.length > 0
+                ? ALL_COUPON_CATEGORIES.filter((c) => r.probedCategories!.includes(c))
+                : inferCouponCategories(
+                    r.title,
+                    detailTextJoined || r.text,
+                    allUrls,
+                    r.metaHint || '',
+                    cond.siteScopes || []
+                  );
+
+            let badgeImageUrl = r.imageUrl || undefined;
+            if (badgeImageUrl && /spacer|blank|1x1|loading/i.test(badgeImageUrl)) {
+              badgeImageUrl = undefined;
+            }
+
+            collectedAllPages.push({
+              id: r.couponId || `dom-coupon-p${pageIndex}-${i}-${r.title.slice(0, 12)}`,
+              title: r.title,
+              discountText: r.discountBadge || discountInfo.discountText,
+              discountKind: discountInfo.discountKind,
+              discountValue: discountInfo.discountValue,
+              isNew,
+              isExpiringSoon: Boolean(r.isExpiringSoon),
+              usageLimitText,
+              expiresAt,
+              expiresAtMs,
+              isAdult: Boolean(cond.r18Only || /maniax|adult|r18/i.test(r.metaHint || '')),
+              categories,
+              badgeImageUrl,
+              primaryAction: r.primaryAction || undefined,
+              featuredWorks:
+                r.featuredWorks && r.featuredWorks.length > 0 ? r.featuredWorks : undefined,
+              conditionText: (detailTextJoined || r.text).slice(0, 260),
+              detailSections:
+                r.detailSections && r.detailSections.length > 0 ? r.detailSections : undefined,
+              detailLines,
+              detailLinks,
+              targetUrl,
+              ...cond
+            });
+          }
+
+          // Follow pagination if another page exists
+          const nextUrl = extractResult?.nextPageUrl || '';
+          if (nextUrl && !visitedPageUrls.has(nextUrl) && visitedPageUrls.size < 10) {
+            void win.loadURL(nextUrl);
             return;
           }
-          await new Promise((r) => setTimeout(r, 450));
+
+          clearTimeout(timer);
+          finish(collectedAllPages);
+          return;
+        }
+
+        if (collectedAllPages.length === 0 && !triedManiaxFallback && /\/home\//i.test(currentUrl)) {
+          triedManiaxFallback = true;
+          void win.loadURL('https://www.dlsite.com/maniax/mypage/coupon/list');
+          return;
         }
         clearTimeout(timer);
-        finish([]);
+        finish(collectedAllPages);
       } catch {
+        // If clicking the R18 toggle or pager triggered a navigation reload, let the next did-finish-load finish it
+        if (!win.isDestroyed() && (isNavigating || win.webContents.isLoading())) {
+          return;
+        }
         clearTimeout(timer);
-        finish([]);
+        finish(collectedAllPages);
       }
     });
 
     win.webContents.on('did-fail-load', () => {
+      if (collectedAllPages.length === 0 && !triedManiaxFallback) {
+        triedManiaxFallback = true;
+        void win.loadURL('https://www.dlsite.com/maniax/mypage/coupon/list');
+        return;
+      }
       clearTimeout(timer);
-      finish([]);
+      finish(collectedAllPages);
     });
 
     void win.loadURL('https://www.dlsite.com/home/mypage/coupon/list');
   });
 }
 
+function mergeCouponLists(lists: OwnedCoupon[][]): OwnedCoupon[] {
+  const byKey = new Map<string, OwnedCoupon>();
+  const order: string[] = [];
+
+  for (const list of lists) {
+    for (const c of list) {
+      const key = `${normalizeCouponText(c.title).toLowerCase()}|${(c.discountText || '').toLowerCase()}|${c.expiresAtMs || c.expiresAt || ''}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, { ...c });
+        order.push(key);
+      } else {
+        const mergedCats = new Set<CouponFloorCategory>([
+          ...(existing.categories || []),
+          ...(c.categories || [])
+        ]);
+        const mergedScopes = new Set<string>([
+          ...(existing.siteScopes || []),
+          ...(c.siteScopes || [])
+        ]);
+        const mergedLinksMap = new Map<string, CouponDetailLink>();
+        for (const l of [...(existing.detailLinks || []), ...(c.detailLinks || [])]) {
+          if (!mergedLinksMap.has(l.url)) mergedLinksMap.set(l.url, l);
+        }
+        const bestDetailLines =
+          (c.detailLines?.length || 0) > (existing.detailLines?.length || 0)
+            ? c.detailLines
+            : existing.detailLines;
+        const bestDetailSections =
+          (c.detailSections?.length || 0) > (existing.detailSections?.length || 0)
+            ? c.detailSections
+            : existing.detailSections;
+
+        byKey.set(key, {
+          ...existing,
+          id: existing.id.startsWith('coupon-') && !c.id.startsWith('coupon-') ? c.id : existing.id,
+          isNew: existing.isNew || c.isNew,
+          isExpiringSoon: existing.isExpiringSoon || c.isExpiringSoon,
+          usageLimitText: existing.usageLimitText || c.usageLimitText,
+          expiresAt:
+            (c.expiresAt?.length || 0) > (existing.expiresAt?.length || 0)
+              ? c.expiresAt
+              : existing.expiresAt,
+          expiresAtMs: existing.expiresAtMs || c.expiresAtMs,
+          isAdult: existing.isAdult || c.isAdult,
+          badgeImageUrl: existing.badgeImageUrl || c.badgeImageUrl,
+          primaryAction: existing.primaryAction || c.primaryAction,
+          featuredWorks:
+            (c.featuredWorks?.length || 0) > (existing.featuredWorks?.length || 0)
+              ? c.featuredWorks
+              : existing.featuredWorks,
+          targetUrl: existing.targetUrl || c.targetUrl,
+          conditionText:
+            (c.conditionText?.length || 0) > (existing.conditionText?.length || 0)
+              ? c.conditionText
+              : existing.conditionText,
+          detailSections: bestDetailSections,
+          detailLines: bestDetailLines,
+          detailLinks: [...mergedLinksMap.values()],
+          categories: mergedCats.size > 0 ? ALL_COUPON_CATEGORIES.filter((x) => mergedCats.has(x)) : existing.categories,
+          siteScopes: mergedScopes.size > 0 ? [...mergedScopes] : existing.siteScopes
+        });
+      }
+    }
+  }
+
+  return order.map((k) => byKey.get(k)!);
+}
+
 async function enrichCouponsWithTargetWorkIds(coupons: OwnedCoupon[]): Promise<OwnedCoupon[]> {
-  const targetsToFetch = coupons
+  const cloned = coupons.map((c) => ({ ...c }));
+  const targetsToFetch = cloned
     .filter(
       (c) =>
         (!c.workIds || c.workIds.length === 0) &&
@@ -1060,8 +2793,8 @@ async function enrichCouponsWithTargetWorkIds(coupons: OwnedCoupon[]): Promise<O
 
   // Guard restricted/PR/campaign coupons that still have no extractable constraints
   // so they don't falsely match every unrelated work in the wishlist
-  for (const c of coupons) {
-    const combined = `${c.title} ${c.conditionText}`;
+  for (const c of cloned) {
+    const combined = `${c.title} ${c.conditionText || ''}`;
     const isBroad = /全站|全フロア|すべての作品|全作品|対象フロア全|全商品/i.test(combined);
     const hasAnyConstraint =
       (c.workIds && c.workIds.length > 0) ||
@@ -1079,20 +2812,168 @@ async function enrichCouponsWithTargetWorkIds(coupons: OwnedCoupon[]): Promise<O
     }
   }
 
-  return coupons;
+  return cloned;
 }
 
-export async function fetchOwnedCoupons(): Promise<OwnedCoupon[]> {
-  const status = await getLoginStatus();
-  if (!status.loggedIn) return [];
-  await ensureAdultCookie();
-
-  const html = await fetchAuthedHtml('https://www.dlsite.com/home/mypage/coupon/list');
-  let parsed = html ? parseCouponsFromHtml(html) : [];
-  if (parsed.length === 0) {
-    parsed = await fetchCouponsViaHiddenWindow();
+async function fetchBaseOwnedCoupons(forceRefresh = false): Promise<OwnedCoupon[]> {
+  const now = Date.now();
+  if (!forceRefresh && baseCouponsCache && now - baseCouponsCache.fetchedAt < COUPON_CACHE_TTL_MS) {
+    return baseCouponsCache.items;
   }
-  return enrichCouponsWithTargetWorkIds(parsed);
+  if (!forceRefresh && inFlightBaseCoupons) {
+    return inFlightBaseCoupons;
+  }
+
+  const run = (async (): Promise<OwnedCoupon[]> => {
+    const status = await getLoginStatus();
+    if (!status.loggedIn) return [];
+    await ensureAdultCookie();
+
+    // Primary channel: rendered DOM via hidden window (preserves official badge images,
+    // exact "不限使用次数" badges, expanded "优惠券内容 / 使用条件" rich text & 6-floor mapping)
+    let merged = await fetchCouponsViaHiddenWindow().catch(() => [] as OwnedCoupon[]);
+
+    // Fallback channels if hidden window yielded empty
+    if (merged.length === 0) {
+      const [maniaxAjax, homeAjax] = await Promise.all([
+        fetchCouponsAjaxForSite('maniax'),
+        fetchCouponsAjaxForSite('home')
+      ]);
+      merged = mergeCouponLists([maniaxAjax, homeAjax]);
+    }
+
+    if (merged.length === 0) {
+      const [maniaxHtml, homeHtml] = await Promise.all([
+        fetchAuthedHtml('https://www.dlsite.com/maniax/mypage/coupon/list').catch(() => ''),
+        fetchAuthedHtml('https://www.dlsite.com/home/mypage/coupon/list').catch(() => '')
+      ]);
+      const maniaxParsed = maniaxHtml ? parseCouponsFromHtml(maniaxHtml, 'maniax') : [];
+      const homeParsed = homeHtml ? parseCouponsFromHtml(homeHtml, 'home') : [];
+      merged = mergeCouponLists([maniaxParsed, homeParsed]);
+    }
+
+    baseCouponsCache = { fetchedAt: Date.now(), items: merged };
+    if (merged.length > 0) {
+      writeCouponsDiskCache(merged);
+    }
+    return merged;
+  })();
+
+  inFlightBaseCoupons = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightBaseCoupons === run) {
+      inFlightBaseCoupons = null;
+    }
+  }
+}
+
+export async function fetchOwnedCoupons(options?: {
+  forceRefresh?: boolean;
+  enrichTargets?: boolean;
+  onBackgroundUpdate?: (items: OwnedCoupon[]) => void;
+}): Promise<OwnedCoupon[]> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const enrichTargets = options?.enrichTargets ?? true;
+
+  if (forceRefresh) {
+    enrichedCouponsCache = null;
+  }
+
+  const now = Date.now();
+  if (
+    enrichTargets &&
+    !forceRefresh &&
+    enrichedCouponsCache &&
+    now - enrichedCouponsCache.fetchedAt < COUPON_CACHE_TTL_MS
+  ) {
+    return enrichedCouponsCache.items;
+  }
+
+  // Instant SWR return from disk cache when opening the Coupons view (non-forced)
+  if (!forceRefresh && !enrichTargets) {
+    if (baseCouponsCache && now - baseCouponsCache.fetchedAt < COUPON_CACHE_TTL_MS) {
+      return baseCouponsCache.items;
+    }
+    const disk = readCouponsDiskCache();
+    if (disk && disk.items.length > 0 && now - disk.fetchedAt < COUPON_DISK_SWR_TTL_MS) {
+      baseCouponsCache = { fetchedAt: now, items: disk.items };
+      const bgPromise = inFlightBaseCoupons || fetchBaseOwnedCoupons(true);
+      void bgPromise
+        .then((fresh) => {
+          if (fresh.length > 0) {
+            options?.onBackgroundUpdate?.(fresh);
+          }
+        })
+        .catch(() => {});
+      return disk.items;
+    }
+  }
+
+  const base = await fetchBaseOwnedCoupons(forceRefresh);
+  if (!enrichTargets || base.length === 0) {
+    return base;
+  }
+
+  if (!forceRefresh && inFlightEnrichCoupons) {
+    return inFlightEnrichCoupons;
+  }
+  const enrichRun = (async (): Promise<OwnedCoupon[]> => {
+    const enriched = await enrichCouponsWithTargetWorkIds(base);
+    enrichedCouponsCache = { fetchedAt: Date.now(), items: enriched };
+    if (enriched.length > 0) {
+      writeCouponsDiskCache(enriched);
+    }
+    return enriched;
+  })();
+  inFlightEnrichCoupons = enrichRun;
+  try {
+    return await enrichRun;
+  } finally {
+    if (inFlightEnrichCoupons === enrichRun) {
+      inFlightEnrichCoupons = null;
+    }
+  }
+}
+
+function getFastCouponsForCollection(onEnriched?: (items: OwnedCoupon[]) => void): OwnedCoupon[] {
+  const now = Date.now();
+  if (enrichedCouponsCache && now - enrichedCouponsCache.fetchedAt < COUPON_CACHE_TTL_MS) {
+    return enrichedCouponsCache.items;
+  }
+  let immediate: OwnedCoupon[] = [];
+  if (baseCouponsCache && now - baseCouponsCache.fetchedAt < COUPON_CACHE_TTL_MS) {
+    immediate = baseCouponsCache.items;
+  } else {
+    const disk = readCouponsDiskCache();
+    if (disk && disk.items.length > 0 && now - disk.fetchedAt < COUPON_DISK_SWR_TTL_MS) {
+      immediate = disk.items;
+    }
+  }
+  // Warm/enrich coupons strictly in the background so Wishlist & Cart never block on hidden window + 10 HTML pages
+  if (!inFlightEnrichCoupons) {
+    void fetchOwnedCoupons({ forceRefresh: false, enrichTargets: true })
+      .then((enriched) => {
+        if (enriched.length > 0) {
+          if (wishlistCache) {
+            wishlistCache = {
+              fetchedAt: wishlistCache.fetchedAt,
+              data: { ...wishlistCache.data, coupons: enriched }
+            };
+          }
+          if (cartCache) {
+            cartCache = {
+              fetchedAt: cartCache.fetchedAt,
+              data: { ...cartCache.data, coupons: enriched }
+            };
+          }
+          onEnriched?.(enriched);
+        }
+      })
+      .catch(() => {});
+  }
+  return immediate;
 }
 
 interface WishlistHtmlEntry {
@@ -1324,14 +3205,45 @@ async function fetchAllWishlistEntriesForSite(
   return { entries: allEntries, reportedTotal, bulkbuyTitles };
 }
 
-export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
+function filterOutLocallyOwnedWishlist(data: WishlistData): WishlistData {
+  const filtered = (data.items || []).filter((it) => {
+    if (it.isOwned) return false;
+    const local = getWork(it.workId);
+    if (local?.isOwned || local?.status === 'installed') return false;
+    return true;
+  });
+  const latestCoupons =
+    enrichedCouponsCache?.items ||
+    baseCouponsCache?.items ||
+    data.coupons ||
+    [];
+  return {
+    items: filtered,
+    totalCount: filtered.length,
+    coupons: latestCoupons.length > 0 ? latestCoupons : data.coupons || []
+  };
+}
+
+async function fetchWishlistDataFresh(_limit = 0): Promise<WishlistData | null> {
+  const startEpoch = wishlistMutationEpoch;
   await ensureAdultCookie();
 
-  const [coupons, maniaxRes, homeFirstHtml] = await Promise.all([
-    fetchOwnedCoupons().catch(() => [] as OwnedCoupon[]),
+  const [maniaxRes, homeFirstHtml] = await Promise.all([
     fetchAllWishlistEntriesForSite('maniax', 30),
     fetchAuthedHtml('https://www.dlsite.com/home/mypage/wishlist/=/per_page/100/page/1').catch(() => '')
   ]);
+
+  if (startEpoch !== wishlistMutationEpoch) {
+    return null;
+  }
+
+  // If both endpoints failed completely (offline / session expired), avoid clobbering disk cache
+  if (maniaxRes.entries.length === 0 && maniaxRes.reportedTotal === 0 && !homeFirstHtml) {
+    const status = await getLoginStatus().catch(() => ({ loggedIn: false }));
+    if (!status.loggedIn) return null;
+  }
+
+  const coupons = getFastCouponsForCollection();
 
   const entryMap = new Map<string, WishlistHtmlEntry>();
   const orderedIds: string[] = [];
@@ -1475,11 +3387,79 @@ export async function fetchWishlistData(_limit = 0): Promise<WishlistData> {
     });
   }
 
-  return {
+  if (startEpoch !== wishlistMutationEpoch) {
+    return null;
+  }
+
+  const data: WishlistData = {
     items: finalItems,
     totalCount: finalItems.length,
     coupons
   };
+  wishlistCache = { fetchedAt: Date.now(), data };
+  writeAccountDiskCache(WISHLIST_CACHE_FILE, data);
+  return data;
+}
+
+function runInFlightWishlistFetch(limit = 0, forceNew = false): Promise<WishlistData | null> {
+  if (!forceNew && inFlightWishlist) {
+    return inFlightWishlist;
+  }
+  const run = fetchWishlistDataFresh(limit);
+  inFlightWishlist = run;
+  void run.finally(() => {
+    if (inFlightWishlist === run) {
+      inFlightWishlist = null;
+    }
+  });
+  return run;
+}
+
+export async function fetchWishlistData(
+  options?:
+    | number
+    | {
+        limit?: number;
+        forceRefresh?: boolean;
+        onBackgroundUpdate?: (data: WishlistData) => void;
+      }
+): Promise<WishlistData> {
+  const limit = typeof options === 'number' ? options : options?.limit ?? 0;
+  const forceRefresh = typeof options === 'object' ? Boolean(options?.forceRefresh) : false;
+  const onBackgroundUpdate = typeof options === 'object' ? options?.onBackgroundUpdate : undefined;
+
+  const now = Date.now();
+  if (!forceRefresh) {
+    if (wishlistCache && now - wishlistCache.fetchedAt < ACCOUNT_MEM_CACHE_TTL_MS) {
+      return filterOutLocallyOwnedWishlist(wishlistCache.data);
+    }
+    const disk = readAccountDiskCache<WishlistData>(WISHLIST_CACHE_FILE);
+    if (disk && disk.data && Array.isArray(disk.data.items) && now - disk.fetchedAt < ACCOUNT_DISK_SWR_TTL_MS) {
+      const immediate = filterOutLocallyOwnedWishlist(disk.data);
+      wishlistCache = { fetchedAt: now, data: immediate };
+      void runInFlightWishlistFetch(limit, false)
+        .then((fresh) => {
+          if (fresh) {
+            onBackgroundUpdate?.(fresh);
+          }
+        })
+        .catch(() => {});
+      return immediate;
+    }
+  }
+
+  const fresh = await runInFlightWishlistFetch(limit, forceRefresh);
+  if (fresh) {
+    return fresh;
+  }
+  if (wishlistCache) {
+    return filterOutLocallyOwnedWishlist(wishlistCache.data);
+  }
+  const fallbackDisk = readAccountDiskCache<WishlistData>(WISHLIST_CACHE_FILE);
+  if (fallbackDisk?.data) {
+    return filterOutLocallyOwnedWishlist(fallbackDisk.data);
+  }
+  return { items: [], totalCount: 0, coupons: getFastCouponsForCollection() };
 }
 
 interface ParsedCartEntry {
@@ -1550,36 +3530,37 @@ function parseCartEntriesFromHtml(html: string): ParsedCartEntry[] {
   return results;
 }
 
-async function fetchParsedCartEntries(): Promise<ParsedCartEntry[]> {
+async function fetchParsedCartEntries(): Promise<{
+  entries: ParsedCartEntry[];
+  fetchedAny: boolean;
+}> {
   await ensureAdultCookie();
   const urls = ['https://www.dlsite.com/maniax/cart', 'https://www.dlsite.com/home/cart'];
+  const htmls = await Promise.all(urls.map((url) => fetchAuthedHtml(url).catch(() => '')));
   const byId = new Map<string, ParsedCartEntry>();
+  let fetchedAny = false;
 
-  for (const url of urls) {
-    try {
-      const html = await fetchAuthedHtml(url);
-      if (!html) continue;
-      for (const entry of parseCartEntriesFromHtml(html)) {
-        const existing = byId.get(entry.workId);
-        if (!existing) {
-          byId.set(entry.workId, entry);
-        } else if (!existing.selectedForCheckout && entry.selectedForCheckout) {
-          byId.set(entry.workId, entry);
-        } else {
-          byId.set(entry.workId, {
-            ...existing,
-            moveLaterUrl: existing.moveLaterUrl || entry.moveLaterUrl,
-            moveCartUrl: existing.moveCartUrl || entry.moveCartUrl,
-            deleteUrl: existing.deleteUrl || entry.deleteUrl
-          });
-        }
+  for (const html of htmls) {
+    if (!html) continue;
+    fetchedAny = true;
+    for (const entry of parseCartEntriesFromHtml(html)) {
+      const existing = byId.get(entry.workId);
+      if (!existing) {
+        byId.set(entry.workId, entry);
+      } else if (!existing.selectedForCheckout && entry.selectedForCheckout) {
+        byId.set(entry.workId, entry);
+      } else {
+        byId.set(entry.workId, {
+          ...existing,
+          moveLaterUrl: existing.moveLaterUrl || entry.moveLaterUrl,
+          moveCartUrl: existing.moveCartUrl || entry.moveCartUrl,
+          deleteUrl: existing.deleteUrl || entry.deleteUrl
+        });
       }
-    } catch {
-      // Ignore
     }
   }
 
-  return Array.from(byId.values());
+  return { entries: Array.from(byId.values()), fetchedAny };
 }
 
 async function execCartActionGet(url: string, site: StoreSite = 'maniax'): Promise<boolean> {
@@ -1596,18 +3577,238 @@ async function execCartActionGet(url: string, site: StoreSite = 'maniax'): Promi
   return res.ok;
 }
 
-export async function fetchCartData(): Promise<CartPageData> {
-  const [entries, coupons] = await Promise.all([
-    fetchParsedCartEntries(),
-    fetchOwnedCoupons().catch(() => [] as OwnedCoupon[])
+function hydrateCartCouponsFromCache(data: CartPageData): CartPageData {
+  const latestCoupons =
+    enrichedCouponsCache?.items ||
+    baseCouponsCache?.items ||
+    data.coupons ||
+    [];
+  return {
+    items: data.items || [],
+    coupons: latestCoupons.length > 0 ? latestCoupons : data.coupons || []
+  };
+}
+
+async function hydrateSingleAccountItem(
+  workId: string,
+  site: StoreSite = 'maniax'
+): Promise<StoreWorkItem> {
+  const id = workId.toUpperCase();
+  const [single, statsMap] = await Promise.all([
+    fetchSingleProduct(site, id).catch(() => null),
+    fetchBatchInfoAjax([id], site).catch(() => ({} as Record<string, any>))
   ]);
+  const stat = statsMap?.[id];
+  const siteId: StoreSite =
+    stat?.site_id === 'home' || single?.siteId === 'home' ? 'home' : 'maniax';
+  let coverUrl = stat?.work_image || single?.coverUrl || '';
+  if (coverUrl.startsWith('//')) coverUrl = `https:${coverUrl}`;
+
+  const price =
+    typeof stat?.price === 'number' && stat.price >= 0 ? stat.price : single?.price || 0;
+  const officialPrice =
+    typeof stat?.official_price === 'number' && stat.official_price > 0
+      ? stat.official_price
+      : single?.officialPrice || price;
+  const priceCny = Number(stat?.locale_price?.zh_CN || 0) || single?.priceCny || undefined;
+  const officialPriceCny =
+    Number(stat?.locale_official_price?.zh_CN || 0) || single?.officialPriceCny || undefined;
+  const discountRate =
+    typeof stat?.discount_rate === 'number' && stat.discount_rate > 0
+      ? stat.discount_rate
+      : single?.discountRate ||
+        (officialPrice > price && officialPrice > 0
+          ? Math.round(((officialPrice - price) / officialPrice) * 100)
+          : 0);
+  const isTranslated = Boolean(
+    single?.isTranslated ||
+      stat?.translation_info?.is_child ||
+      stat?.translation_info?.original_workno ||
+      (stat?.translation_info?.lang && stat.translation_info.lang.toUpperCase() !== 'JPN')
+  );
+  const bulkbuyKey =
+    (typeof stat?.bulkbuy_key === 'string' && stat.bulkbuy_key) || single?.bulkbuyKey || undefined;
+  const bulkbuyTitle =
+    single?.bulkbuyTitle || (bulkbuyKey ? bulkbuyTitleCache.get(bulkbuyKey) : undefined);
+
+  return {
+    workId: id,
+    title: stat?.work_name || single?.title || id,
+    circleName: single?.circleName || '',
+    makerId: stat?.maker_id || single?.makerId,
+    siteId,
+    bulkbuyKey,
+    bulkbuyTitle,
+    workType: stat?.work_type
+      ? mapWishlistWorkType(stat.work_type)
+      : single?.workType || 'other',
+    dlsiteTypeCode: stat?.work_type || single?.dlsiteTypeCode || '',
+    coverUrl,
+    sampleImages: single?.sampleImages || [],
+    productUrl:
+      single?.productUrl || `https://www.dlsite.com/${siteId}/work/=/product_id/${id}.html`,
+    price,
+    officialPrice,
+    priceCny,
+    officialPriceCny,
+    discountRate,
+    dlCount: typeof stat?.dl_count === 'number' ? stat.dl_count : single?.dlCount,
+    rateAverage:
+      typeof stat?.rate_average_2dp === 'number' ? stat.rate_average_2dp : single?.rateAverage,
+    rateCount: typeof stat?.rate_count === 'number' ? stat.rate_count : single?.rateCount,
+    reviewCount: typeof stat?.review_count === 'number' ? stat.review_count : single?.reviewCount,
+    tags: single?.tags || [],
+    summary: single?.summary || '',
+    remoteUpdatedAt: single?.remoteUpdatedAt || '',
+    isOwned: false,
+    isTranslated
+  };
+}
+
+export function getCachedWishlistSnapshot(): WishlistData | null {
+  const raw =
+    wishlistCache?.data ||
+    readAccountDiskCache<WishlistData>(WISHLIST_CACHE_FILE)?.data;
+  return raw ? filterOutLocallyOwnedWishlist(raw) : null;
+}
+
+export function getCachedCartSnapshot(): CartPageData | null {
+  const raw =
+    cartCache?.data ||
+    readAccountDiskCache<CartPageData>(CART_CACHE_FILE)?.data;
+  return raw ? hydrateCartCouponsFromCache(raw) : null;
+}
+
+export function getCachedFollowListSnapshot(): FollowListData | null {
+  return (
+    followListCache?.data ||
+    readAccountDiskCache<FollowListData>(FOLLOWLIST_CACHE_FILE)?.data ||
+    null
+  );
+}
+
+function patchCartCacheInPlace(updater: (items: CartItem[]) => CartItem[]): CartPageData | null {
+  cartMutationEpoch += 1;
+  inFlightCart = null;
+  const current =
+    cartCache?.data ||
+    readAccountDiskCache<CartPageData>(CART_CACHE_FILE)?.data;
+  if (!current) return null;
+  const nextData: CartPageData = hydrateCartCouponsFromCache({
+    items: updater(current.items || []),
+    coupons: current.coupons || []
+  });
+  cartCache = { fetchedAt: Date.now(), data: nextData };
+  writeAccountDiskCache(CART_CACHE_FILE, nextData);
+  return nextData;
+}
+
+function patchCartCachePrepend(item: CartItem): CartPageData {
+  cartMutationEpoch += 1;
+  inFlightCart = null;
+  const current =
+    cartCache?.data ||
+    readAccountDiskCache<CartPageData>(CART_CACHE_FILE)?.data;
+  const hadBase = Boolean(current);
+  const id = item.workId.toUpperCase();
+  const baseItems = (current?.items || []).filter((it) => it.workId.toUpperCase() !== id);
+  const nextData: CartPageData = hydrateCartCouponsFromCache({
+    items: [item, ...baseItems],
+    coupons: current?.coupons || getFastCouponsForCollection()
+  });
+  cartCache = { fetchedAt: Date.now(), data: nextData };
+  if (hadBase) {
+    writeAccountDiskCache(CART_CACHE_FILE, nextData);
+  }
+  return nextData;
+}
+
+function patchWishlistCachePrepend(item: StoreWorkItem): WishlistData {
+  wishlistMutationEpoch += 1;
+  inFlightWishlist = null;
+  const current =
+    wishlistCache?.data ||
+    readAccountDiskCache<WishlistData>(WISHLIST_CACHE_FILE)?.data;
+  const hadBase = Boolean(current);
+  const id = item.workId.toUpperCase();
+  const baseItems = (current?.items || []).filter((it) => it.workId.toUpperCase() !== id);
+  const nextItems = [item, ...baseItems];
+  const nextData: WishlistData = filterOutLocallyOwnedWishlist({
+    items: nextItems,
+    totalCount: nextItems.length,
+    coupons: current?.coupons || getFastCouponsForCollection()
+  });
+  wishlistCache = { fetchedAt: Date.now(), data: nextData };
+  if (hadBase) {
+    writeAccountDiskCache(WISHLIST_CACHE_FILE, nextData);
+  }
+  return nextData;
+}
+
+function patchWishlistCacheRemove(workId: string): WishlistData | null {
+  wishlistMutationEpoch += 1;
+  inFlightWishlist = null;
+  const id = workId.toUpperCase();
+  const current =
+    wishlistCache?.data ||
+    readAccountDiskCache<WishlistData>(WISHLIST_CACHE_FILE)?.data;
+  if (!current) return null;
+  const nextItems = (current.items || []).filter((it) => it.workId.toUpperCase() !== id);
+  const nextData: WishlistData = filterOutLocallyOwnedWishlist({
+    items: nextItems,
+    totalCount: nextItems.length,
+    coupons: current.coupons || []
+  });
+  wishlistCache = { fetchedAt: Date.now(), data: nextData };
+  writeAccountDiskCache(WISHLIST_CACHE_FILE, nextData);
+  return nextData;
+}
+
+function patchFollowListCacheRemove(followKey: string): FollowListData | null {
+  followListMutationEpoch += 1;
+  inFlightFollowList = null;
+  const keyUpper = followKey.toUpperCase();
+  const current =
+    followListCache?.data ||
+    readAccountDiskCache<FollowListData>(FOLLOWLIST_CACHE_FILE)?.data;
+  if (!current) return null;
+  const removed = (current.items || []).find((x) => x.followKey.toUpperCase() === keyUpper);
+  const nextItems = (current.items || []).filter((x) => x.followKey.toUpperCase() !== keyUpper);
+  const nextFolders = (current.folders || []).map((f) =>
+    removed && f.name === removed.folderName ? { ...f, count: Math.max(0, f.count - 1) } : f
+  );
+  const nextData: FollowListData = {
+    items: nextItems,
+    folders: nextFolders,
+    totalCount: Math.max(0, (current.totalCount || current.items.length) - (removed ? 1 : 0))
+  };
+  followListCache = { fetchedAt: Date.now(), data: nextData };
+  writeAccountDiskCache(FOLLOWLIST_CACHE_FILE, nextData);
+  return nextData;
+}
+
+async function fetchCartDataFresh(): Promise<CartPageData | null> {
+  const startEpoch = cartMutationEpoch;
+  const { entries, fetchedAny } = await fetchParsedCartEntries();
+  if (!fetchedAny || startEpoch !== cartMutationEpoch) {
+    return null;
+  }
+
+  const coupons = getFastCouponsForCollection();
 
   if (entries.length === 0) {
-    return { items: [], coupons };
+    if (startEpoch !== cartMutationEpoch) return null;
+    const emptyData: CartPageData = { items: [], coupons };
+    cartCache = { fetchedAt: Date.now(), data: emptyData };
+    writeAccountDiskCache(CART_CACHE_FILE, emptyData);
+    return emptyData;
   }
 
   const ids = entries.map((e) => e.workId);
   const hydrated = await hydrateWorkIds(ids.slice(0, 60), 'maniax', 10);
+  if (startEpoch !== cartMutationEpoch) {
+    return null;
+  }
   const entryMap = new Map(entries.map((e) => [e.workId, e]));
 
   const items: CartItem[] = hydrated.map((w) => {
@@ -1621,7 +3822,64 @@ export async function fetchCartData(): Promise<CartPageData> {
     };
   });
 
-  return { items, coupons };
+  const data: CartPageData = { items, coupons };
+  cartCache = { fetchedAt: Date.now(), data };
+  writeAccountDiskCache(CART_CACHE_FILE, data);
+  return data;
+}
+
+function runInFlightCartFetch(forceNew = false): Promise<CartPageData | null> {
+  if (!forceNew && inFlightCart) {
+    return inFlightCart;
+  }
+  const run = fetchCartDataFresh();
+  inFlightCart = run;
+  void run.finally(() => {
+    if (inFlightCart === run) {
+      inFlightCart = null;
+    }
+  });
+  return run;
+}
+
+export async function fetchCartData(options?: {
+  forceRefresh?: boolean;
+  onBackgroundUpdate?: (data: CartPageData) => void;
+}): Promise<CartPageData> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const now = Date.now();
+
+  if (!forceRefresh) {
+    if (cartCache && now - cartCache.fetchedAt < ACCOUNT_MEM_CACHE_TTL_MS) {
+      return hydrateCartCouponsFromCache(cartCache.data);
+    }
+    const disk = readAccountDiskCache<CartPageData>(CART_CACHE_FILE);
+    if (disk && disk.data && Array.isArray(disk.data.items) && now - disk.fetchedAt < ACCOUNT_DISK_SWR_TTL_MS) {
+      const immediate = hydrateCartCouponsFromCache(disk.data);
+      cartCache = { fetchedAt: now, data: immediate };
+      void runInFlightCartFetch(false)
+        .then((fresh) => {
+          if (fresh) {
+            options?.onBackgroundUpdate?.(fresh);
+          }
+        })
+        .catch(() => {});
+      return immediate;
+    }
+  }
+
+  const fresh = await runInFlightCartFetch(forceRefresh);
+  if (fresh) {
+    return fresh;
+  }
+  if (cartCache) {
+    return hydrateCartCouponsFromCache(cartCache.data);
+  }
+  const fallbackDisk = readAccountDiskCache<CartPageData>(CART_CACHE_FILE);
+  if (fallbackDisk?.data) {
+    return hydrateCartCouponsFromCache(fallbackDisk.data);
+  }
+  return { items: [], coupons: getFastCouponsForCollection() };
 }
 
 export async function fetchCart(): Promise<StoreWorkItem[]> {
@@ -1646,7 +3904,7 @@ export async function setCartItemSelected(
       }
     }
     if (!targetUrl) {
-      const entries = await fetchParsedCartEntries();
+      const { entries } = await fetchParsedCartEntries();
       const found = entries.find((e) => e.workId === id);
       targetUrl = selected ? found?.moveCartUrl : found?.moveLaterUrl;
     }
@@ -1654,6 +3912,11 @@ export async function setCartItemSelected(
     if (targetUrl) {
       const ok = await execCartActionGet(targetUrl, site);
       if (ok) {
+        patchCartCacheInPlace((items) =>
+          items.map((it) =>
+            it.workId.toUpperCase() === id ? { ...it, selectedForCheckout: selected } : it
+          )
+        );
         return {
           ok: true,
           message: selected ? `已勾选 ${id} 加入本次结算` : `已取消勾选 ${id}`
@@ -1665,6 +3928,11 @@ export async function setCartItemSelected(
       // Fallback for moving to active checkout cart
       const res = await postCartAjax(site, { mode: 'cart', obj_nocheck: '1', product_id: id }, false);
       if (res.ok) {
+        patchCartCacheInPlace((items) =>
+          items.map((it) =>
+            it.workId.toUpperCase() === id ? { ...it, selectedForCheckout: selected } : it
+          )
+        );
         return { ok: true, message: `已勾选 ${id} 加入本次结算` };
       }
     }
@@ -1696,6 +3964,11 @@ export async function addToCart(
     if (res.ok) {
       // Automatically park newly added items into DLsite's "buy later" so they appear unchecked in our cart
       await setCartItemSelected(id, false, site).catch(() => {});
+      const hydratedItem = await hydrateSingleAccountItem(id, site);
+      patchCartCachePrepend({
+        ...hydratedItem,
+        selectedForCheckout: false
+      });
       return { ok: true, message: `已将 ${id} 加入购物车（默认未勾选结算）` };
     }
     return { ok: false, message: res.msg || `加入购物车失败 (${id})` };
@@ -1718,6 +3991,7 @@ export async function removeFromCart(
     if (deleteUrl) {
       const ok = await execCartActionGet(deleteUrl, site);
       if (ok) {
+        patchCartCacheInPlace((items) => items.filter((it) => it.workId.toUpperCase() !== id));
         return { ok: true, message: `已将 ${id} 移出购物车` };
       }
     }
@@ -1729,16 +4003,18 @@ export async function removeFromCart(
     );
 
     // Also check if the item lives in "buy later" and remove via its live deleteUrl
-    const entries = await fetchParsedCartEntries().catch(() => []);
+    const { entries } = await fetchParsedCartEntries().catch(() => ({ entries: [] as ParsedCartEntry[], fetchedAny: false }));
     const remaining = entries.find((e) => e.workId === id);
     if (remaining?.deleteUrl) {
       const ok = await execCartActionGet(remaining.deleteUrl, site);
       if (ok) {
+        patchCartCacheInPlace((items) => items.filter((it) => it.workId.toUpperCase() !== id));
         return { ok: true, message: `已将 ${id} 移出购物车` };
       }
     }
 
     if (res.ok) {
+      patchCartCacheInPlace((items) => items.filter((it) => it.workId.toUpperCase() !== id));
       return { ok: true, message: `已将 ${id} 移出购物车` };
     }
     return { ok: false, message: res.msg || `移出购物车失败 (${id})` };
@@ -1767,6 +4043,8 @@ export async function addToWishlist(
       true
     );
     if (res.ok) {
+      const hydratedItem = await hydrateSingleAccountItem(id, site);
+      patchWishlistCachePrepend(hydratedItem);
       return { ok: true, message: `已收藏 ${id}` };
     }
     return { ok: false, message: res.msg || '收藏失败，请确认登录状态有效' };
@@ -1795,6 +4073,7 @@ export async function removeFromWishlist(
       true
     );
     if (res.ok) {
+      patchWishlistCacheRemove(id);
       return { ok: true, message: `已取消收藏 ${id}` };
     }
     return { ok: false, message: res.msg || '取消收藏失败，请确认登录状态有效' };
@@ -2044,10 +4323,11 @@ function parseFollowListHtml(html: string, defaultSite: StoreSite): {
   };
 }
 
-export async function fetchFollowList(): Promise<FollowListData> {
+async function fetchFollowListFresh(): Promise<FollowListData | null> {
+  const startEpoch = followListMutationEpoch;
   const status = await getLoginStatus();
-  if (!status.loggedIn) {
-    return { items: [], folders: [], totalCount: 0 };
+  if (!status.loggedIn || startEpoch !== followListMutationEpoch) {
+    return null;
   }
   await ensureAdultCookie();
 
@@ -2055,6 +4335,7 @@ export async function fetchFollowList(): Promise<FollowListData> {
   const seen = new Set<string>();
   let folders: FollowListFolder[] = [];
   let reportedTotal = 0;
+  let fetchedAny = false;
 
   for (let page = 1; page <= 5; page += 1) {
     const url =
@@ -2063,6 +4344,7 @@ export async function fetchFollowList(): Promise<FollowListData> {
         : `https://www.dlsite.com/maniax/mypage/followlist/=/per_page/100/page/${page}`;
     const html = await fetchAuthedHtml(url).catch(() => '');
     if (!html) break;
+    fetchedAny = true;
 
     const parsed = parseFollowListHtml(html, 'maniax');
     if (page === 1) {
@@ -2088,6 +4370,7 @@ export async function fetchFollowList(): Promise<FollowListData> {
       'https://www.dlsite.com/home/mypage/followlist/=/per_page/100/page/1'
     ).catch(() => '');
     if (homeHtml) {
+      fetchedAny = true;
       const parsed = parseFollowListHtml(homeHtml, 'home');
       folders = parsed.folders;
       reportedTotal = parsed.totalCount;
@@ -2101,11 +4384,69 @@ export async function fetchFollowList(): Promise<FollowListData> {
     }
   }
 
-  return {
+  if (!fetchedAny || startEpoch !== followListMutationEpoch) return null;
+
+  const data: FollowListData = {
     items: allItems,
     folders,
     totalCount: Math.max(reportedTotal, allItems.length)
   };
+  followListCache = { fetchedAt: Date.now(), data };
+  writeAccountDiskCache(FOLLOWLIST_CACHE_FILE, data);
+  return data;
+}
+
+function runInFlightFollowListFetch(forceNew = false): Promise<FollowListData | null> {
+  if (!forceNew && inFlightFollowList) {
+    return inFlightFollowList;
+  }
+  const run = fetchFollowListFresh();
+  inFlightFollowList = run;
+  void run.finally(() => {
+    if (inFlightFollowList === run) {
+      inFlightFollowList = null;
+    }
+  });
+  return run;
+}
+
+export async function fetchFollowList(options?: {
+  forceRefresh?: boolean;
+  onBackgroundUpdate?: (data: FollowListData) => void;
+}): Promise<FollowListData> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const now = Date.now();
+
+  if (!forceRefresh) {
+    if (followListCache && now - followListCache.fetchedAt < ACCOUNT_MEM_CACHE_TTL_MS) {
+      return followListCache.data;
+    }
+    const disk = readAccountDiskCache<FollowListData>(FOLLOWLIST_CACHE_FILE);
+    if (disk && disk.data && Array.isArray(disk.data.items) && now - disk.fetchedAt < ACCOUNT_DISK_SWR_TTL_MS) {
+      followListCache = { fetchedAt: now, data: disk.data };
+      void runInFlightFollowListFetch(false)
+        .then((fresh) => {
+          if (fresh) {
+            options?.onBackgroundUpdate?.(fresh);
+          }
+        })
+        .catch(() => {});
+      return disk.data;
+    }
+  }
+
+  const fresh = await runInFlightFollowListFetch(forceRefresh);
+  if (fresh) {
+    return fresh;
+  }
+  if (followListCache) {
+    return followListCache.data;
+  }
+  const fallbackDisk = readAccountDiskCache<FollowListData>(FOLLOWLIST_CACHE_FILE);
+  if (fallbackDisk?.data) {
+    return fallbackDisk.data;
+  }
+  return { items: [], folders: [], totalCount: 0 };
 }
 
 export async function unfollowCreator(
@@ -2141,6 +4482,7 @@ export async function unfollowCreator(
       } catch {
         // Non-JSON 200 OK response
       }
+      patchFollowListCacheRemove(followKey);
       return { ok: true, message: '已取消关注' };
     }
     return { ok: false, message: `取消关注失败 (HTTP ${res.status})` };

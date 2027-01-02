@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { app, BrowserWindow, clipboard, shell } from 'electron';
 import { getSettings, getWork, mergeWorkDetailMeta, upsertWork } from './db';
 import { detectBestExecutable, hasPlayDrmSignature, isIgnoredAuxiliaryExe } from './downloader';
@@ -11,8 +11,212 @@ import {
   fetchWorkActivationKey,
   getSoftDenchiStatus
 } from './softdenchi';
+import { resolveAsciiLaunchTargetIfNeeded } from './unityDemosaic';
 
-const runningGames = new Set<string>();
+interface RunningGameSession {
+  workId: string;
+  startedAt: number;
+  pid?: number;
+  exeName: string;
+  matchDirs: string[];
+  win?: BrowserWindow | null;
+  pollTimer?: NodeJS.Timeout;
+  settled: boolean;
+  seenProcess: boolean;
+}
+
+const runningGames = new Map<string, RunningGameSession>();
+
+function emitRunningGamesChanged(preferredWin?: BrowserWindow | null): void {
+  const ids = Array.from(runningGames.keys());
+  const targets = new Set<BrowserWindow>();
+  if (preferredWin && !preferredWin.isDestroyed()) {
+    targets.add(preferredWin);
+  }
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!w.isDestroyed()) targets.add(w);
+  }
+  for (const w of targets) {
+    try {
+      w.webContents.send('work:runningChanged', ids);
+    } catch {
+      // ignore closed webContents
+    }
+  }
+}
+
+export function getRunningWorkIds(): string[] {
+  return Array.from(runningGames.keys());
+}
+
+function normalizeMatchDir(dirPath?: string): string {
+  if (!dirPath) return '';
+  try {
+    return path.resolve(dirPath).toLowerCase().replace(/[\\/]+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function findGameProcessPids(session: RunningGameSession): Promise<number[]> {
+  if (process.platform !== 'win32') return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const dirsJson = JSON.stringify(session.matchDirs.filter(Boolean));
+    const exeNameJson = JSON.stringify(session.exeName.toLowerCase());
+    const knownPid = session.pid && session.pid > 0 ? session.pid : 0;
+    const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$dirs = ConvertFrom-Json '${dirsJson.replace(/'/g, "''")}'
+$exeName = ConvertFrom-Json '${exeNameJson.replace(/'/g, "''")}'
+$knownPid = ${knownPid}
+$procs = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -gt 4 }
+$pids = New-Object System.Collections.Generic.HashSet[int]
+foreach ($p in $procs) {
+  $pidVal = [int]$p.ProcessId
+  if ($knownPid -gt 0 -and $pidVal -eq $knownPid) {
+    [void]$pids.Add($pidVal)
+    continue
+  }
+  $ep = if ($p.ExecutablePath) { $p.ExecutablePath.ToLowerInvariant() } else { '' }
+  $matchedDir = $false
+  if ($ep) {
+    foreach ($d in $dirs) {
+      if ($d -and ($ep.StartsWith($d + '\\') -or $ep -eq $d)) {
+        $matchedDir = $true
+        break
+      }
+    }
+  }
+  if ($matchedDir) {
+    [void]$pids.Add($pidVal)
+    continue
+  }
+  if (-not $ep -and $exeName -and $p.Name -and $p.Name.ToLowerInvariant() -eq $exeName) {
+    [void]$pids.Add($pidVal)
+  }
+}
+@($pids) -join ','
+`;
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { windowsHide: true, timeout: 4500 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([]);
+          return;
+        }
+        const parsed = stdout
+          .trim()
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isInteger(n) && n > 4);
+        resolve(parsed);
+      }
+    );
+  });
+}
+
+function killPidTree(pid: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (process.platform === 'win32') {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, (err) => {
+        resolve(!err);
+      });
+    } else {
+      try {
+        process.kill(pid, 'SIGTERM');
+        resolve(true);
+      } catch {
+        resolve(false);
+      }
+    }
+  });
+}
+
+function finalizeRunningSession(session: RunningGameSession, skipRecordIfNeverRan = false): void {
+  if (session.settled) return;
+  session.settled = true;
+  if (session.pollTimer) {
+    clearInterval(session.pollTimer);
+    session.pollTimer = undefined;
+  }
+  if (runningGames.get(session.workId) === session) {
+    runningGames.delete(session.workId);
+  }
+  emitRunningGamesChanged(session.win);
+
+  if (skipRecordIfNeverRan) return;
+
+  const elapsedSec = Math.max(1, Math.round((Date.now() - session.startedAt) / 1000));
+  const latest = getWork(session.workId);
+  if (latest) {
+    backupSavesToVault(session.workId);
+    const after = upsertWork({
+      workId: session.workId,
+      playTimeSec: (latest.playTimeSec || 0) + elapsedSec,
+      lastPlayedAt: new Date().toISOString()
+    });
+    if (session.win && !session.win.isDestroyed()) {
+      session.win.webContents.send('work:updated', after);
+    }
+  }
+}
+
+function startProcessMonitor(session: RunningGameSession): void {
+  if (session.settled || session.pollTimer) return;
+  let probing = false;
+  const check = async () => {
+    if (session.settled || probing) return;
+    probing = true;
+    try {
+      const pids = await findGameProcessPids(session);
+      if (session.settled) return;
+      if (pids.length > 0) {
+        session.seenProcess = true;
+        if (!session.pid || !pids.includes(session.pid)) {
+          session.pid = pids[0];
+        }
+      } else if (session.seenProcess) {
+        finalizeRunningSession(session, false);
+      } else if (Date.now() - session.startedAt > 15_000) {
+        // Grace period elapsed without locating a running game process
+        finalizeRunningSession(session, true);
+      }
+    } finally {
+      probing = false;
+    }
+  };
+  session.pollTimer = setInterval(() => {
+    void check();
+  }, 2500);
+  // First probe shortly after launcher spawns child
+  setTimeout(() => {
+    void check();
+  }, 1200);
+}
+
+export async function stopWork(workId: string): Promise<{ ok: boolean; message: string }> {
+  const id = workId.toUpperCase();
+  const session = runningGames.get(id);
+  if (!session) {
+    emitRunningGamesChanged();
+    return { ok: true, message: '该游戏当前未在运行' };
+  }
+
+  const pidSet = new Set<number>();
+  if (session.pid && session.pid > 4) {
+    pidSet.add(session.pid);
+  }
+  const detectedPids = await findGameProcessPids(session).catch(() => [] as number[]);
+  for (const p of detectedPids) {
+    pidSet.add(p);
+  }
+
+  await Promise.all([...pidSet].map((pid) => killPidTree(pid)));
+  finalizeRunningSession(session, false);
+  return { ok: true, message: '已停止游戏并同步存档' };
+}
 
 function resolveLocaleEmulatorPath(configuredPath?: string): string {
   if (configuredPath && !configuredPath.includes('.asar') && fs.existsSync(configuredPath)) {
@@ -301,9 +505,11 @@ export async function launchWork(
 
   // 2. Build launch command (direct or via Locale Emulator)
   const settings = getSettings();
-  let command = work.exePath;
+  const launchTarget = resolveAsciiLaunchTargetIfNeeded(id, work.exePath);
+  const effectiveExePath = launchTarget.exePath;
+  let command = effectiveExePath;
   let args: string[] = [];
-  const cwd = path.dirname(work.exePath);
+  const cwd = launchTarget.cwd;
   let launchedWithLE = false;
   let fallbackNote = '';
 
@@ -335,13 +541,32 @@ export async function launchWork(
       }
       const profileGuid = resolveLocaleEmulatorProfileGuid(lePath);
       command = lePath;
-      args = profileGuid ? ['-runas', profileGuid, work.exePath] : ['-run', work.exePath];
+      args = profileGuid ? ['-runas', profileGuid, effectiveExePath] : ['-run', effectiveExePath];
       launchedWithLE = true;
     }
   }
 
   const startedAt = Date.now();
-  runningGames.add(id);
+  const matchDirs = Array.from(
+    new Set(
+      [
+        normalizeMatchDir(work.installDir),
+        normalizeMatchDir(path.dirname(work.exePath)),
+        normalizeMatchDir(cwd)
+      ].filter(Boolean)
+    )
+  );
+  const gameSession: RunningGameSession = {
+    workId: id,
+    startedAt,
+    exeName: path.basename(work.exePath),
+    matchDirs,
+    win,
+    settled: false,
+    seenProcess: !launchedWithLE
+  };
+  runningGames.set(id, gameSession);
+  emitRunningGamesChanged(win);
 
   const child = spawn(command, args, {
     cwd,
@@ -359,6 +584,7 @@ export async function launchWork(
     });
   }
 
+  let exitedCleanlyDuringStartup = false;
   const startupCheck = await new Promise<{ ok: boolean; errorMessage?: string }>((resolve) => {
     let settled = false;
     const finish = (res: { ok: boolean; errorMessage?: string }) => {
@@ -371,13 +597,13 @@ export async function launchWork(
     const timer = setTimeout(() => finish({ ok: true }), 600);
 
     child.once('error', (err) => {
-      runningGames.delete(id);
+      finalizeRunningSession(gameSession, true);
       finish({ ok: false, errorMessage: err?.message || '进程启动失败' });
     });
 
     child.once('exit', (code) => {
-      runningGames.delete(id);
       if (typeof code === 'number' && code !== 0) {
+        finalizeRunningSession(gameSession, true);
         const detail = stderrChunks.trim().split(/\r?\n/).find(Boolean);
         finish({
           ok: false,
@@ -386,7 +612,8 @@ export async function launchWork(
             : `启动进程异常退出（退出码 ${code}）`
         });
       } else {
-        // LEProc.exe spawns the target game and exits cleanly with code 0
+        // LEProc.exe or wrapper launcher spawns the real game and exits cleanly with code 0
+        exitedCleanlyDuringStartup = true;
         finish({ ok: true });
       }
     });
@@ -405,6 +632,8 @@ export async function launchWork(
     } catch {
       // ignore
     }
+  } else if (child.pid && child.exitCode === null) {
+    gameSession.pid = child.pid;
   }
 
   spawnedPid = child.pid;
@@ -421,28 +650,27 @@ export async function launchWork(
     win.webContents.send('work:updated', updatedStart);
   }
 
-  if (child.exitCode === null) {
+  if (child.exitCode === null && !launchedWithLE) {
     child.on('error', () => {
-      runningGames.delete(id);
+      finalizeRunningSession(gameSession, false);
     });
 
     child.on('exit', () => {
-      runningGames.delete(id);
-      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const latest = getWork(id);
-      if (latest) {
-        // 3. Automatically back up saves into independent vault AFTER exit
-        backupSavesToVault(id);
-        const after = upsertWork({
-          workId: id,
-          playTimeSec: (latest.playTimeSec || 0) + elapsedSec,
-          lastPlayedAt: new Date().toISOString()
-        });
-        if (win && !win.isDestroyed()) {
-          win.webContents.send('work:updated', after);
-        }
+      // Some games use a short-lived bootstrapper exe that spawns the real game exe in the same folder
+      if (Date.now() - startedAt < 5000) {
+        gameSession.pid = undefined;
+        gameSession.seenProcess = false;
+        startProcessMonitor(gameSession);
+      } else {
+        finalizeRunningSession(gameSession, false);
       }
     });
+  } else if (launchedWithLE || exitedCleanlyDuringStartup) {
+    gameSession.pid = undefined;
+    gameSession.seenProcess = false;
+    startProcessMonitor(gameSession);
+  } else {
+    finalizeRunningSession(gameSession, true);
   }
 
   const baseMessage = fallbackNote

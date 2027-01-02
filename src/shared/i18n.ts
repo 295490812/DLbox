@@ -1018,7 +1018,64 @@ const DICT: Record<string, I18nTuple> = {
   '合集章节': ['合集章節', 'チャプター', 'Chapter'],
   '时间轴微调': ['時間軸微調', 'タイミング調整', 'Timing Sync'],
   '移除外部台本': ['移除外部台本', '外部台本を削除', 'Remove Imported Script'],
-  '打开当前作品': ['開啟目前作品', '再生中の作品を開く', 'Open Current Work']
+  '打开当前作品': ['開啟目前作品', '再生中の作品を開く', 'Open Current Work'],
+
+  // === Native Coupons Management ===
+  '去购物车使用': ['前往購物車使用', 'カートで使う', 'Use in Cart'],
+  '官网页面': ['官網頁面', '公式ページ', 'Official Page'],
+  '使用时请从购物车页面里的【使用优惠券】选择使用。': [
+    '使用時請從購物車頁面裡的【使用優惠券】選擇使用。',
+    'ご利用時はカート画面の【クーポンを使用する】から選択してください。',
+    'Select a coupon from [Use Coupon] on the Cart page at checkout.'
+  ],
+  '折扣幅度最大': ['折扣幅度最大', '割引率・割引額が高い順', 'Highest Discount'],
+  '即将到期': ['即將到期', '有効期限が近い順', 'Expiring Soon'],
+  '最新获得': ['最新獲得', '新着順', 'Newest'],
+  '有效期最长': ['有效期最長', '有効期限が長い順', 'Longest Validity'],
+  '筛选优惠券标题 / 条件...': ['篩選優惠券標題 / 條件...', 'クーポン名・条件で絞り込み...', 'Filter coupon title / conditions...'],
+  '正在读取持有的优惠券...': ['正在讀取持有的優惠券...', '所持クーポンを読み込み中...', 'Loading your coupons...'],
+  '当前账号暂无可用优惠券': ['目前帳號暫無可用優惠券', '現在お持ちのクーポンはありません', 'No available coupons in this account'],
+  '当前筛选条件下没有匹配的优惠券': ['目前篩選條件下沒有符合的優惠券', '条件に一致するクーポンがありません', 'No coupons match the current filters'],
+  '重置筛选': ['重設篩選', 'フィルターをリセット', 'Reset Filters'],
+  '详细内容': ['詳細內容', '詳細内容', 'Details'],
+  '查看适用作品': ['查看適用作品', '対象作品を見る', 'View Eligible Works'],
+  '适用分类：全品类': ['適用分類：全品類', '対象フロア：全フロア', 'Floors: All'],
+  '仅限官方翻译作品': ['僅限官方翻譯作品', '公式翻訳作品限定', 'Official translations only'],
+  '不可与折扣作品叠加': ['不可與折扣作品疊加', 'セール作品併用不可', 'Cannot combine with sales'],
+  'AI生成作品': ['AI生成作品', 'AI生成作品', 'AI Works'],
+  '女性向': ['女性向', '女性向け', 'For Women'],
+  '全选': ['全選', 'すべて選択', 'Select All'],
+  '对象作品精选！': ['對象作品精選！', '対象作品ピックアップ！', 'Featured Works!'],
+  '有效期即将结束': ['有效期即將結束', 'もうすぐ終了', 'Expiring Soon'],
+  '翻译': ['翻譯', '翻訳', 'Translate'],
+  '已开启内置谷歌翻译（作用于商店与 Ci-en）': [
+    '已開啟內建 Google 翻譯（套用於商店與 Ci-en）',
+    'Google 自動翻訳をオンにしました（ストア・Ci-en）',
+    'Google Translate enabled (Store & Ci-en)'
+  ],
+  '已关闭内置谷歌翻译': [
+    '已關閉內建 Google 翻譯',
+    'Google 自動翻訳をオフにしました',
+    'Google Translate disabled'
+  ],
+  '去码': ['去碼', 'モザイク除去', 'Demosaic'],
+  'Unity 去马赛克': ['Unity 去馬賽克', 'Unity モザイク除去', 'Unity Demosaic'],
+  '动态去码': ['動態去碼', '動的除去', 'Dynamic'],
+  '静态去码': ['靜態去碼', '静的パッチ', 'Static Patch'],
+  '当前状态': ['目前狀態', '現在の状態', 'Status'],
+  '匹配组件': ['符合元件', '対象モジュール', 'Components'],
+  '已启用': ['已啟用', '有効', 'Enabled'],
+  '已停用': ['已停用', '無効', 'Disabled'],
+  '一键安装动态去码': ['一鍵安裝動態去碼', '動的モザイク除去をインストール', 'Install Dynamic Demosaic'],
+  '停用动态去码': ['停用動態去碼', '動的除去を無効化', 'Disable Dynamic'],
+  '启用动态去码': ['啟用動態去碼', '動的除去を有効化', 'Enable Dynamic'],
+  '外部贴图目录': ['外部貼圖目錄', '外部テクスチャフォルダ', 'Textures Folder'],
+  '卸载还原': ['解除安裝還原', 'アンインストール', 'Uninstall'],
+  '扫描马赛克 Shader': ['掃描馬賽克 Shader', 'モザイク Shader をスキャン', 'Scan Mosaic Shaders'],
+  '重新扫描 Shader': ['重新掃描 Shader', 'Shader を再スキャン', 'Rescan Shaders'],
+  '还原原始文件': ['還原原始檔案', 'オリジナルに復元', 'Restore Originals'],
+  '推荐': ['推薦', '推奨', 'Suggested'],
+  '已归零': ['已歸零', '適用済み', 'Patched']
 };
 
 type RegexRule = {
@@ -1358,6 +1415,18 @@ const REGEX_RULES: RegexRule[] = [
     tw: (_, off, spd) => `· 偏移 ${off} / 速度 ${spd}`,
     ja: (_, off, spd) => `· オフセット ${off} / 速度 ${spd}`,
     en: (_, off, spd) => `· Offset ${off} / Speed ${spd}`
+  },
+  {
+    re: /^共 (\d+) 张$/,
+    tw: (_, n) => `共 ${n} 張`,
+    ja: (_, n) => `全 ${n} 枚`,
+    en: (_, n) => `${n} total`
+  },
+  {
+    re: /^(\d+) \/ (\d+) 张$/,
+    tw: (_, a, b) => `${a} / ${b} 張`,
+    ja: (_, a, b) => `${a} / ${b} 枚`,
+    en: (_, a, b) => `${a} / ${b}`
   }
 ];
 

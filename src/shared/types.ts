@@ -79,6 +79,50 @@ export interface SoftDenchiStatus {
   installDir?: string;
 }
 
+export type UnityBackend = 'mono' | 'il2cpp';
+export type UnityArch = 'x64' | 'x86';
+
+export interface UnityStaticShaderItem {
+  relPath: string;
+  isBundle: boolean;
+  bundleEntryName: string;
+  pathId: number;
+  shaderName: string;
+  passCount: number;
+  alreadyZero: boolean;
+  suggested: boolean;
+  reason?: string;
+}
+
+export interface UnityStaticScanResult {
+  ok: boolean;
+  message?: string;
+  unityVersion?: string;
+  scannedFiles: number;
+  totalShaders: number;
+  suggestedCount: number;
+  hasAddressablesCatalog: boolean;
+  shaders: UnityStaticShaderItem[];
+}
+
+export interface UnityDemosaicStatus {
+  isUnity: boolean;
+  backend?: UnityBackend;
+  arch?: UnityArch;
+  unityRootDir?: string;
+  dynamicInstalled: boolean;
+  dynamicEnabled: boolean;
+  hasPreExistingBepInEx: boolean;
+  dynamicPluginName?: string;
+  staticPatched: boolean;
+  staticPatchedCount: number;
+  staticPatchedShaders: string[];
+  staticPatchedAt?: string;
+  staticCrcCleared?: boolean;
+  bundledReady: boolean;
+  message?: string;
+}
+
 export interface WorkActivationInfo {
   ok: boolean;
   serialKey: string;
@@ -198,15 +242,24 @@ export interface LocalFolderMatchResult {
 
 export type AppLocale = 'zh-cn' | 'zh-tw' | 'ja-jp' | 'en-us';
 
+export type AppTheme = 'light' | 'dark' | 'system';
+
+export interface ExcludedTagEntry {
+  id?: string;
+  name: string;
+}
+
 export interface AppSettings {
   proxyEnabled: boolean;
   proxyUrl: string;
   r18Enabled: boolean;
   locale: AppLocale;
+  theme?: AppTheme;
   gamesDir: string;
   savesDir: string;
   localeEmulatorPath: string;
   sevenZipPath: string;
+  excludedTags?: ExcludedTagEntry[];
   videoQualityPref?: string;
   videoVolume?: number;
   videoUpscalePref?: string;
@@ -318,7 +371,15 @@ export interface LoginResult {
 }
 
 export type StoreSite = 'maniax' | 'home';
-export type StoreFloor = 'doujin' | 'pro' | 'appx' | 'voice' | 'tool' | 'ai' | 'netgame';
+export type StoreFloor =
+  | 'doujin'
+  | 'books'
+  | 'pro'
+  | 'appx'
+  | 'voice'
+  | 'tool'
+  | 'ai'
+  | 'netgame';
 export type StoreFeedMode =
   | 'ranking'
   | 'new'
@@ -328,6 +389,10 @@ export type StoreFeedMode =
   | 'voice'
   | 'comic'
   | 'cg'
+  | 'comic_book'
+  | 'magazine'
+  | 'oneshot'
+  | 'webtoon'
   | 'announce'
   | 'announce_ranking'
   | 'calendar'
@@ -346,6 +411,7 @@ export type StoreFeedMode =
 
 export type StoreSearchScope =
   | 'all'
+  | 'books'
   | 'pro'
   | 'appx'
   | 'game'
@@ -433,6 +499,8 @@ export interface StoreWorkItem {
   rateCount?: number;
   reviewCount?: number;
   tags: string[];
+  tagIds?: string[];
+  tagAliases?: string[];
   summary: string;
   remoteUpdatedAt: string;
   isOwned: boolean;
@@ -442,6 +510,8 @@ export interface StoreWorkItem {
   categoryLabel?: string;
   saleEndDate?: string;
   isExclusive?: boolean;
+  ageRating?: 'all' | 'r15' | 'r18';
+  authorNote?: string;
 }
 
 export interface StoreWorkContentSection {
@@ -592,6 +662,7 @@ export interface StoreAnnounceWorkItem {
   priceText: string;
   description: string;
   tags: string[];
+  tagIds?: string[];
   wishlistCount?: number;
   hasTrial?: boolean;
 }
@@ -625,12 +696,82 @@ export interface StoreCalendarPageData {
   works: StoreWorkItem[];
 }
 
+export type StoreHomeMoreAction =
+  | {
+      kind: 'category';
+      floor?: StoreFloor;
+      mode: Exclude<StoreFeedMode, 'search'>;
+      label: string;
+      filters?: StoreSearchFilters;
+    }
+  | {
+      kind: 'campaign';
+      floor?: StoreFloor;
+      campaignUrl: string;
+      title?: string;
+    };
+
+export interface StoreHomeSectionTab {
+  key: string;
+  label: string;
+  items: StoreWorkItem[];
+  showRankBadge?: boolean;
+  moreAction?: StoreHomeMoreAction;
+}
+
+export interface StoreHomeCampaignGroup {
+  id: string;
+  title: string;
+  label?: string;
+  periodText?: string;
+  url: string;
+  items: StoreWorkItem[];
+}
+
+export interface StoreHomeReleaseGroup {
+  id: string;
+  title: string;
+  jstDate?: string;
+  batchShortLabel?: string;
+  totalCount?: number;
+  items: StoreWorkItem[];
+}
+
+export interface StoreHomeSection {
+  id: string;
+  title: string;
+  subtitle?: string;
+  headerStyle?: 'default' | 'pink';
+  icon?:
+    | 'star'
+    | 'translate'
+    | 'crown'
+    | 'tag'
+    | 'sparkles'
+    | 'clock'
+    | 'flame'
+    | 'book'
+    | 'gamepad'
+    | 'headphones'
+    | 'wrench';
+  kind: 'slider' | 'tabs' | 'campaign_groups' | 'latest_feed' | 'detailed_tabs';
+  showRankBadge?: boolean;
+  showAgeFilter?: boolean;
+  items?: StoreWorkItem[];
+  tabs?: StoreHomeSectionTab[];
+  campaignGroups?: StoreHomeCampaignGroup[];
+  releaseGroups?: StoreHomeReleaseGroup[];
+  moreLabel?: string;
+  moreAction?: StoreHomeMoreAction;
+}
+
 export interface StoreHomeData {
   ranking: StoreWorkItem[];
   newest: StoreWorkItem[];
   sale: StoreWorkItem[];
   campaign?: StoreCampaignBanner | null;
   campaigns?: StoreCampaignBanner[];
+  sections?: StoreHomeSection[];
 }
 
 export type CienFeedMode = 'following' | 'ranking' | 'search';
@@ -659,12 +800,51 @@ export interface UserProfile {
   points?: number;
 }
 
+export type CouponFloorCategory = 'doujin' | 'comic' | 'game' | 'app' | 'ai' | 'female';
+
+export interface CouponDetailLink {
+  label: string;
+  url: string;
+}
+
+export interface CouponDetailBlock {
+  kind: 'text' | 'bold' | 'link' | 'spacer';
+  text?: string;
+  url?: string;
+}
+
+export interface CouponDetailSection {
+  label: string;
+  blocks: CouponDetailBlock[];
+}
+
+export interface CouponFeaturedWork {
+  workId?: string;
+  coverUrl: string;
+  url: string;
+  title?: string;
+}
+
 export interface OwnedCoupon {
   id: string;
   title: string;
   discountText: string;
+  discountKind?: 'percent' | 'amount' | 'other';
+  discountValue?: number;
+  isNew?: boolean;
+  isExpiringSoon?: boolean;
+  usageLimitText?: string;
   expiresAt?: string;
+  expiresAtMs?: number;
+  isAdult?: boolean;
+  categories?: CouponFloorCategory[];
+  badgeImageUrl?: string;
+  primaryAction?: CouponDetailLink;
+  featuredWorks?: CouponFeaturedWork[];
   conditionText?: string;
+  detailSections?: CouponDetailSection[];
+  detailLines?: string[];
+  detailLinks?: CouponDetailLink[];
   targetUrl?: string;
   makerIds?: string[];
   workIds?: string[];
@@ -848,6 +1028,12 @@ export interface DlsiteClientApi {
 
   // Native Store & Ci-en & Account views
   fetchStoreHome: (site: StoreSite, floor?: StoreFloor) => Promise<StoreHomeData>;
+  fetchStoreLatestReleaseGroups: (
+    site: StoreSite,
+    floor: StoreFloor,
+    beforeJstDate: string,
+    daysCount?: number
+  ) => Promise<StoreHomeReleaseGroup[]>;
   fetchStoreFeed: (
     site: StoreSite,
     mode: StoreFeedMode,
@@ -902,12 +1088,13 @@ export interface DlsiteClientApi {
   fetchCienFeed: (mode: CienFeedMode, query?: string) => Promise<CienFeedResult>;
   getUserProfile: () => Promise<UserProfile>;
   fetchUpgradeNotifications: () => Promise<UpgradeNotification[]>;
+  fetchOwnedCoupons: (forceRefresh?: boolean) => Promise<OwnedCoupon[]>;
   fetchWishlist: () => Promise<StoreWorkItem[]>;
-  fetchWishlistData: (limit?: number) => Promise<WishlistData>;
-  fetchFollowList: () => Promise<FollowListData>;
+  fetchWishlistData: (limit?: number, forceRefresh?: boolean) => Promise<WishlistData>;
+  fetchFollowList: (forceRefresh?: boolean) => Promise<FollowListData>;
   unfollowCreator: (followKey: string, site?: StoreSite) => Promise<{ ok: boolean; message: string }>;
   fetchCart: () => Promise<StoreWorkItem[]>;
-  fetchCartData: () => Promise<CartPageData>;
+  fetchCartData: (forceRefresh?: boolean) => Promise<CartPageData>;
   setCartItemSelected: (
     workId: string,
     selected: boolean,
@@ -1037,9 +1224,46 @@ export interface DlsiteClientApi {
     copiedSerialKey?: boolean;
     needsSoftDenchi?: boolean;
   }>;
+  stopWork: (workId: string) => Promise<{ ok: boolean; message: string }>;
+  getRunningWorkIds: () => Promise<string[]>;
   getSoftDenchiStatus: () => Promise<SoftDenchiStatus>;
   installSoftDenchiRuntime: () => Promise<{ ok: boolean; message: string; status: SoftDenchiStatus }>;
   openSoftDenchiMeter: () => Promise<{ ok: boolean; message: string }>;
+  inspectUnityDemosaic: (workId: string) => Promise<UnityDemosaicStatus>;
+  installDynamicDemosaic: (
+    workId: string
+  ) => Promise<{ ok: boolean; message: string; status: UnityDemosaicStatus }>;
+  toggleDynamicDemosaic: (
+    workId: string,
+    enabled: boolean
+  ) => Promise<{ ok: boolean; message: string; status: UnityDemosaicStatus }>;
+  uninstallDynamicDemosaic: (
+    workId: string
+  ) => Promise<{ ok: boolean; message: string; status: UnityDemosaicStatus }>;
+  openDemosaicTexturesDir: (workId: string) => Promise<{ ok: boolean; message: string }>;
+  scanStaticDemosaic: (workId: string) => Promise<UnityStaticScanResult>;
+  applyStaticDemosaic: (
+    workId: string,
+    targets: Pick<
+      UnityStaticShaderItem,
+      'relPath' | 'isBundle' | 'bundleEntryName' | 'pathId' | 'shaderName'
+    >[]
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    patchedShaders?: number;
+    patchedFiles?: number;
+    crcCleared?: boolean;
+    status: UnityDemosaicStatus;
+  }>;
+  restoreStaticDemosaic: (
+    workId: string
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    restoredFiles?: number;
+    status: UnityDemosaicStatus;
+  }>;
   fetchWorkActivationKey: (workId: string, forceRefresh?: boolean) => Promise<WorkActivationInfo>;
   saveWorkActivationKey: (
     workId: string,
@@ -1058,6 +1282,7 @@ export interface DlsiteClientApi {
   onDownloadProgress: (cb: (event: DownloadProgressEvent) => void) => () => void;
   onLibrarySyncProgress: (cb: (event: LibrarySyncProgressEvent) => void) => () => void;
   onWorkUpdated: (cb: (work: WorkRecord) => void) => () => void;
+  onRunningWorksChanged: (cb: (workIds: string[]) => void) => () => void;
   onOpenStoreWorkById: (cb: (payload: { workId: string; site?: StoreSite }) => void) => () => void;
   onSubtitleState: (cb: (state: SubtitleOverlayState) => void) => () => void;
   onToggleAudioFromSubtitle: (cb: () => void) => () => void;
@@ -1073,4 +1298,8 @@ export interface DlsiteClientApi {
   onMainWindowActivated: (
     cb: (payload: { loggedIn: boolean; switchedAccount?: boolean }) => void
   ) => () => void;
+  onCouponsUpdated: (cb: (items: OwnedCoupon[]) => void) => () => void;
+  onWishlistUpdated: (cb: (data: WishlistData) => void) => () => void;
+  onCartUpdated: (cb: (data: CartPageData) => void) => () => void;
+  onFollowListUpdated: (cb: (data: FollowListData) => void) => () => void;
 }

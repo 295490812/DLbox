@@ -38,6 +38,8 @@ const api: DlsiteClientApi = {
   syncOwnedLibrary: () => ipcRenderer.invoke('dlsite:syncOwned'),
   hydrateLibraryPlayMeta: () => ipcRenderer.invoke('library:hydratePlayMeta'),
   fetchStoreHome: (site, floor) => ipcRenderer.invoke('store:home', site, floor),
+  fetchStoreLatestReleaseGroups: (site, floor, beforeJstDate, daysCount) =>
+    ipcRenderer.invoke('store:latestReleaseGroups', site, floor, beforeJstDate, daysCount),
   fetchStoreFeed: (site, mode, query, filters) =>
     ipcRenderer.invoke('store:feed', site, mode, query, filters),
   fetchStoreWorkDetail: (site, workId) => ipcRenderer.invoke('store:workDetail', site, workId),
@@ -63,12 +65,14 @@ const api: DlsiteClientApi = {
   fetchCienFeed: (mode, query) => ipcRenderer.invoke('cien:feed', mode, query),
   getUserProfile: () => ipcRenderer.invoke('account:profile'),
   fetchUpgradeNotifications: () => ipcRenderer.invoke('account:upgrades'),
+  fetchOwnedCoupons: (forceRefresh) => ipcRenderer.invoke('account:coupons', forceRefresh),
   fetchWishlist: () => ipcRenderer.invoke('account:wishlist'),
-  fetchWishlistData: (limit) => ipcRenderer.invoke('account:wishlistData', limit),
-  fetchFollowList: () => ipcRenderer.invoke('account:followList'),
+  fetchWishlistData: (limit, forceRefresh) =>
+    ipcRenderer.invoke('account:wishlistData', limit, forceRefresh),
+  fetchFollowList: (forceRefresh) => ipcRenderer.invoke('account:followList', forceRefresh),
   unfollowCreator: (followKey, site) => ipcRenderer.invoke('account:unfollowCreator', followKey, site),
   fetchCart: () => ipcRenderer.invoke('account:cart'),
-  fetchCartData: () => ipcRenderer.invoke('account:cartData'),
+  fetchCartData: (forceRefresh) => ipcRenderer.invoke('account:cartData', forceRefresh),
   setCartItemSelected: (workId, selected, site, actionUrl) =>
     ipcRenderer.invoke('account:setCartSelected', workId, selected, site, actionUrl),
   getCartAndWishlistIds: () => ipcRenderer.invoke('account:cartAndWishlistIds'),
@@ -157,9 +161,21 @@ const api: DlsiteClientApi = {
   setSubtitleIgnoreMouse: (ignore) => ipcRenderer.send('subtitle:setIgnoreMouse', ignore),
   setSubtitleLocked: (locked) => ipcRenderer.send('subtitle:setLocked', locked),
   launchWork: (workId, options) => ipcRenderer.invoke('work:launch', workId, options),
+  stopWork: (workId) => ipcRenderer.invoke('work:stop', workId),
+  getRunningWorkIds: () => ipcRenderer.invoke('work:runningIds'),
   getSoftDenchiStatus: () => ipcRenderer.invoke('softdenchi:status'),
   installSoftDenchiRuntime: () => ipcRenderer.invoke('softdenchi:install'),
   openSoftDenchiMeter: () => ipcRenderer.invoke('softdenchi:openMeter'),
+  inspectUnityDemosaic: (workId) => ipcRenderer.invoke('demosaic:inspect', workId),
+  installDynamicDemosaic: (workId) => ipcRenderer.invoke('demosaic:installDynamic', workId),
+  toggleDynamicDemosaic: (workId, enabled) =>
+    ipcRenderer.invoke('demosaic:toggleDynamic', workId, enabled),
+  uninstallDynamicDemosaic: (workId) => ipcRenderer.invoke('demosaic:uninstallDynamic', workId),
+  openDemosaicTexturesDir: (workId) => ipcRenderer.invoke('demosaic:openTexturesDir', workId),
+  scanStaticDemosaic: (workId) => ipcRenderer.invoke('demosaic:scanStatic', workId),
+  applyStaticDemosaic: (workId, targets) =>
+    ipcRenderer.invoke('demosaic:applyStatic', workId, targets),
+  restoreStaticDemosaic: (workId) => ipcRenderer.invoke('demosaic:restoreStatic', workId),
   fetchWorkActivationKey: (workId, forceRefresh) =>
     ipcRenderer.invoke('work:fetchActivationKey', workId, forceRefresh),
   saveWorkActivationKey: (workId, input) =>
@@ -190,6 +206,12 @@ const api: DlsiteClientApi = {
     const listener = (_e: Electron.IpcRendererEvent, work: WorkRecord) => cb(work);
     ipcRenderer.on('work:updated', listener);
     return () => ipcRenderer.removeListener('work:updated', listener);
+  },
+
+  onRunningWorksChanged: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, workIds: string[]) => cb(workIds);
+    ipcRenderer.on('work:runningChanged', listener);
+    return () => ipcRenderer.removeListener('work:runningChanged', listener);
   },
 
   onOpenStoreWorkById: (cb) => {
@@ -271,6 +293,30 @@ const api: DlsiteClientApi = {
     ) => cb(payload);
     ipcRenderer.on('window:mainActivated', listener);
     return () => ipcRenderer.removeListener('window:mainActivated', listener);
+  },
+  onCouponsUpdated: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, items: import('../shared/types').OwnedCoupon[]) =>
+      cb(items);
+    ipcRenderer.on('account:couponsUpdated', listener);
+    return () => ipcRenderer.removeListener('account:couponsUpdated', listener);
+  },
+  onWishlistUpdated: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, data: import('../shared/types').WishlistData) =>
+      cb(data);
+    ipcRenderer.on('account:wishlistUpdated', listener);
+    return () => ipcRenderer.removeListener('account:wishlistUpdated', listener);
+  },
+  onCartUpdated: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, data: import('../shared/types').CartPageData) =>
+      cb(data);
+    ipcRenderer.on('account:cartUpdated', listener);
+    return () => ipcRenderer.removeListener('account:cartUpdated', listener);
+  },
+  onFollowListUpdated: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, data: import('../shared/types').FollowListData) =>
+      cb(data);
+    ipcRenderer.on('account:followListUpdated', listener);
+    return () => ipcRenderer.removeListener('account:followListUpdated', listener);
   }
 };
 

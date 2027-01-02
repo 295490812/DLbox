@@ -23,6 +23,7 @@ import {
   HardDrive,
   Heart,
   KeyRound,
+  Languages,
   Layers,
   LayoutGrid,
   ListFilter,
@@ -35,22 +36,30 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  Monitor,
+  Moon,
+  Palette,
   Pause,
   Pencil,
   Play,
   PlayCircle,
   Plus,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Save,
   Search,
   Settings as SettingsIcon,
+  Shield,
   ShoppingCart,
   SkipBack,
   SkipForward,
+  Sparkles,
   Square,
   Star,
   Store,
+  Sun,
+  Ticket,
   Trash2,
   User,
   Volume2,
@@ -60,6 +69,7 @@ import {
 import type {
   AppLocale,
   AppSettings,
+  AppTheme,
   AppUpdateCheckResult,
   AppUpdateProgressEvent,
   DownloadHistoryItem,
@@ -70,6 +80,7 @@ import type {
   LocalFolderMatchResult,
   LoginStatus,
   GameScreenshotItem,
+  OwnedCoupon,
   PlaySyncedPlaylist,
   SaveVaultInfo,
   SoftDenchiStatus,
@@ -80,12 +91,14 @@ import type {
   StoreWorkUpdateEntry,
   StoreWorkItem,
   UnownedDlcRecord,
+  UnityDemosaicStatus,
   UpgradeNotification,
   UserProfile,
   WorkRecord,
   WorkType
 } from '../shared/types';
 import CollectionView from './CollectionView';
+import ExcludedTagsSetting from './ExcludedTagsSetting';
 import { useGlobalAudio } from './AudioPlayerContext';
 import { useI18n } from './i18n';
 import LoginGate from './LoginGate';
@@ -93,6 +106,12 @@ import MyPageView from './MyPageView';
 import { PlayMediaBrowser } from './PlayMediaBrowser';
 import { PlaylistPopover } from './PlaylistPopover';
 import StoreView, { getStoreRouteUrl, type StoreRoute } from './StoreView';
+import UnityDemosaicModal from './UnityDemosaicModal';
+import {
+  isWebviewTranslationDirty,
+  restoreWebviewTranslation,
+  translateWebviewPage
+} from './webviewTranslator';
 import { matchesTextWithPinyin, matchesWorkSearchQuery } from './workSearch';
 import leIconUrl from './assets/le-icon.png';
 
@@ -105,7 +124,7 @@ type AppNavEntry =
   | { tab: 'library'; workId?: string }
   | { tab: 'wishlist' }
   | { tab: 'cart' }
-  | { tab: 'mypage' }
+  | { tab: 'mypage'; subView?: 'home' | 'upgrade' | 'coupons' }
   | { tab: 'points'; url: string }
   | { tab: 'settings' };
 
@@ -157,6 +176,9 @@ function isSameNavEntry(a: AppNavEntry, b: AppNavEntry): boolean {
   }
   if (a.tab === 'library' && b.tab === 'library') {
     return (a.workId || '') === (b.workId || '');
+  }
+  if (a.tab === 'mypage' && b.tab === 'mypage') {
+    return (a.subView || 'home') === (b.subView || 'home');
   }
   if (a.tab === 'points' && b.tab === 'points') {
     return a.url === b.url;
@@ -449,6 +471,24 @@ function MainApp() {
   const [works, setWorks] = useState<WorkRecord[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [settingsSection, setSettingsSection] = useState<
+    'appearance' | 'content' | 'storage' | 'tools' | 'network' | 'about'
+  >('appearance');
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [iconTheme, setIconTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const themeDelayTimerRef = useRef<number | null>(null);
   const { setLocale: setI18nLocale } = useI18n();
   const [appVersion, setAppVersion] = useState<string>('');
   const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
@@ -498,6 +538,8 @@ function MainApp() {
     work: WorkRecord;
     forceLocaleEmulator?: boolean;
   } | null>(null);
+  const [unityDemosaicStatus, setUnityDemosaicStatus] = useState<UnityDemosaicStatus | null>(null);
+  const [unityDemosaicModalOpen, setUnityDemosaicModalOpen] = useState(false);
   const [fetchingActivationKey, setFetchingActivationKey] = useState(false);
   const [showSerialPlain, setShowSerialPlain] = useState(false);
   const [editingSerialKey, setEditingSerialKey] = useState(false);
@@ -505,6 +547,8 @@ function MainApp() {
   const gameUpdatesCacheRef = useRef<Map<string, StoreWorkUpdateEntry[]>>(new Map());
   const workDetailCacheRef = useRef<Map<string, StoreWorkDetail>>(new Map());
   const [toast, setToast] = useState<string>('');
+  const [runningWorkIds, setRunningWorkIds] = useState<Set<string>>(() => new Set());
+  const [stoppingWorkId, setStoppingWorkId] = useState<string>('');
   const [syncProgress, setSyncProgress] = useState<LibrarySyncProgressEvent | null>(null);
   const syncProgressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unifiedSyncFlowRef = useRef(false);
@@ -523,7 +567,9 @@ function MainApp() {
   const [cartSyncToken, setCartSyncToken] = useState(0);
   const [storeFlagsSyncToken, setStoreFlagsSyncToken] = useState(0);
   const [upgrades, setUpgrades] = useState<UpgradeNotification[]>([]);
-  const [myPageSubView, setMyPageSubView] = useState<'home' | 'upgrade'>('home');
+  const [myPageSubView, setMyPageSubView] = useState<'home' | 'upgrade' | 'coupons'>('home');
+  const [ownedCoupons, setOwnedCoupons] = useState<OwnedCoupon[]>([]);
+  const [loadingCoupons, setLoadingCoupons] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
   const bellBtnRef = useRef<HTMLButtonElement | null>(null);
   const [bellPos, setBellPos] = useState<{ top: number; right: number }>({ top: 38, right: 200 });
@@ -688,6 +734,21 @@ function MainApp() {
 
   const effectiveR18 = settings ? settings.r18Enabled : cachedR18;
   const effectiveLocale = settings?.locale ?? cachedLocale;
+  const effectiveLocaleRef = useRef<AppLocale>(effectiveLocale);
+  effectiveLocaleRef.current = effectiveLocale;
+
+  const [autoTranslate, setAutoTranslate] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dlsite_auto_translate') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const autoTranslateRef = useRef<boolean>(autoTranslate);
+  autoTranslateRef.current = autoTranslate;
+  const [cienTranslating, setCienTranslating] = useState(false);
+  const cienTranslateRunIdRef = useRef(0);
+  const cienTranslateRunningRef = useRef(false);
 
   const currentNavEntry = navStack.entries[navStack.index] || navStack.entries[0];
   const activeTab: TabKey = currentNavEntry.tab;
@@ -718,6 +779,8 @@ function MainApp() {
       }
     } else if (entry.tab === 'library' && entry.workId) {
       setSelectedWorkId(entry.workId);
+    } else if (entry.tab === 'mypage') {
+      setMyPageSubView(entry.subView || 'home');
     } else if (entry.tab === 'points') {
       setPointsUrl(entry.url);
       setPointsUrlDisplay(entry.url);
@@ -883,12 +946,17 @@ function MainApp() {
           .then(setUpgrades)
           .catch(() => {});
         window.dlsiteApi
-          .fetchWishlistData()
+          .fetchOwnedCoupons(false)
+          .then(setOwnedCoupons)
+          .catch(() => {});
+        window.dlsiteApi
+          .fetchWishlistData(0, false)
           .then((data) => {
             const count = (data?.items || []).filter((it) => !it.isOwned && it.discountRate > 0).length;
             setWishlistSaleCount(count);
           })
           .catch(() => {});
+        window.dlsiteApi.fetchCartData(false).catch(() => {});
         if (list.length > 0) {
           window.dlsiteApi.hydrateLibraryPlayMeta().catch(() => {});
         }
@@ -901,6 +969,10 @@ function MainApp() {
             setUserProfile(profile);
             setLoginStatus((prev) => (prev.loggedIn ? prev : { ...prev, loggedIn: true }));
             if (!login.loggedIn) {
+              window.dlsiteApi
+                .fetchOwnedCoupons()
+                .then(setOwnedCoupons)
+                .catch(() => {});
               window.dlsiteApi
                 .fetchWishlistData()
                 .then((data) => {
@@ -954,21 +1026,28 @@ function MainApp() {
         if (switchedAccount) {
           setStoreReloadToken((t) => t + 1);
         }
+        // Immediately hydrate coupons, wishlist sale badge & cart from SWR disk cache (0ms)
+        // while refreshing silently in background, without blocking on getLoginStatus().
+        void window.dlsiteApi
+          .fetchOwnedCoupons(false)
+          .then(setOwnedCoupons)
+          .catch(() => {});
+        void window.dlsiteApi
+          .fetchWishlistData(0, false)
+          .then((data) => {
+            const count = (data?.items || []).filter(
+              (it) => !it.isOwned && it.discountRate > 0
+            ).length;
+            setWishlistSaleCount(count);
+          })
+          .catch(() => {});
+        void window.dlsiteApi.fetchCartData(false).catch(() => {});
         void window.dlsiteApi
           .getLoginStatus()
           .then((status) => {
             setLoginStatus(status);
             if (status.loggedIn) {
               window.dlsiteApi.fetchUpgradeNotifications().then(setUpgrades).catch(() => {});
-              window.dlsiteApi
-                .fetchWishlistData()
-                .then((data) => {
-                  const count = (data?.items || []).filter(
-                    (it) => !it.isOwned && it.discountRate > 0
-                  ).length;
-                  setWishlistSaleCount(count);
-                })
-                .catch(() => {});
               window.dlsiteApi.hydrateLibraryPlayMeta().catch(() => {});
             }
           })
@@ -987,6 +1066,13 @@ function MainApp() {
 
     const offAppUpdateProgress = window.dlsiteApi.onAppUpdateProgress((ev) => {
       setAppUpdateProgress(ev);
+    });
+    const offCouponsUpdated = window.dlsiteApi.onCouponsUpdated((items) => {
+      setOwnedCoupons(items);
+    });
+    const offWishlistUpdated = window.dlsiteApi.onWishlistUpdated((data) => {
+      const count = (data?.items || []).filter((it) => !it.isOwned && it.discountRate > 0).length;
+      setWishlistSaleCount(count);
     });
 
     const offProgress = window.dlsiteApi.onDownloadProgress((ev) => {
@@ -1048,6 +1134,15 @@ function MainApp() {
       });
     });
 
+    window.dlsiteApi
+      .getRunningWorkIds()
+      .then((ids) => setRunningWorkIds(new Set(ids.map((x) => x.toUpperCase()))))
+      .catch(() => {});
+
+    const offRunningWorks = window.dlsiteApi.onRunningWorksChanged((ids) => {
+      setRunningWorkIds(new Set(ids.map((x) => x.toUpperCase())));
+    });
+
     const offAppToast = window.dlsiteApi.onAppToast((message) => {
       if (message) showToast(message);
     });
@@ -1082,9 +1177,12 @@ function MainApp() {
     return () => {
       offMainActivated();
       offAppUpdateProgress();
+      offCouponsUpdated();
+      offWishlistUpdated();
       offProgress();
       offSyncProgress();
       offWork();
+      offRunningWorks();
       offAppToast();
       offOpenStoreWork();
       if (syncProgressTimerRef.current) {
@@ -1107,9 +1205,9 @@ function MainApp() {
     }
   }, [activeTab, mountedCollections.wishlist, mountedCollections.cart]);
 
-  const refreshWishlistSaleCountBg = () => {
+  const refreshWishlistSaleCountBg = (forceRefresh = false) => {
     window.dlsiteApi
-      .fetchWishlistData()
+      .fetchWishlistData(0, forceRefresh)
       .then((data) => {
         const count = (data?.items || []).filter((it) => !it.isOwned && it.discountRate > 0).length;
         setWishlistSaleCount(count);
@@ -1118,14 +1216,12 @@ function MainApp() {
   };
 
   const handleStoreWishlistMutated = () => {
-    setWishlistSyncToken((t) => t + 1);
-    if (!mountedCollections.wishlist) {
-      refreshWishlistSaleCountBg();
-    }
+    // Main process updates wishlist cache in place & broadcasts account:wishlistUpdated immediately.
+    // Avoid firing an immediate full HTML re-scrape which can hit DLsite's 1-2s propagation lag.
   };
 
   const handleStoreCartMutated = () => {
-    setCartSyncToken((t) => t + 1);
+    // Main process updates cart cache in place & broadcasts account:cartUpdated immediately.
   };
 
   const fetchedFileSizeIdsRef = useRef<Set<string>>(new Set());
@@ -1418,12 +1514,20 @@ function parseWorkTimeMs(raw?: string): number {
 }
 
 /**
- * Steam-style unified activity timestamp: takes the latest of lastPlayedAt and purchasedAt
- * so newly purchased works (even if not downloaded yet) appear together with recently played works,
- * without bulk-imported installedAt timestamps polluting the "Recent" group.
+ * Steam-style unified activity timestamp:
+ * - Active downloads/extractions always pin right to the top immediately.
+ * - Otherwise takes the latest of lastPlayedAt, installedAt, and purchasedAt
+ *   (local library scans preserve real folder mtimes so old local folders never pollute Recent).
  */
 function getWorkActivityTimestamp(w: WorkRecord): number {
-  const best = Math.max(parseWorkTimeMs(w.lastPlayedAt), parseWorkTimeMs(w.purchasedAt));
+  if (w.status === 'downloading' || w.status === 'extracting') {
+    return Date.now() + 86_400_000;
+  }
+  const best = Math.max(
+    parseWorkTimeMs(w.lastPlayedAt),
+    parseWorkTimeMs(w.installedAt),
+    parseWorkTimeMs(w.purchasedAt)
+  );
   if (best > 0) return best;
   return parseWorkTimeMs(w.createdAt);
 }
@@ -1543,7 +1647,12 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     if (sortByRecent) {
       return [...list].sort(compareWorksByActivity);
     }
-    return [...list].sort(compareWorksByInitial);
+    return [...list].sort((a, b) => {
+      const aBusy = a.status === 'downloading' || a.status === 'extracting' ? 1 : 0;
+      const bBusy = b.status === 'downloading' || b.status === 'extracting' ? 1 : 0;
+      if (aBusy !== bBusy) return bBusy - aBusy;
+      return compareWorksByInitial(a, b);
+    });
   }, [works, selectedTypes, onlyInstalled, searchQuery, libSelectedGenres, sortByRecent, dlcParentById]);
 
   useEffect(() => {
@@ -2107,6 +2216,58 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     }
   };
 
+  const refreshOwnedCoupons = async (forceRefresh = false) => {
+    setLoadingCoupons(true);
+    try {
+      const list = await window.dlsiteApi.fetchOwnedCoupons(forceRefresh);
+      setOwnedCoupons(list);
+    } finally {
+      setLoadingCoupons(false);
+    }
+  };
+
+  const openCouponsPage = () => {
+    if (!loginStatus.loggedIn) {
+      void window.dlsiteApi.logout();
+      return;
+    }
+    setBellOpen(false);
+    pushNav({ tab: 'mypage', subView: 'coupons' });
+    void refreshOwnedCoupons(false);
+  };
+
+  const openCouponTargetUrl = async (url: string) => {
+    const clean = (url || '').trim();
+    if (!clean) return;
+    const workMatch = clean.match(/\/work\/=\/product_id\/([RVB]J\d{6,9})/i);
+    if (workMatch?.[1]) {
+      const workId = workMatch[1].toUpperCase();
+      const targetSite: StoreSite = /\/home\//i.test(clean) ? 'home' : storeSiteRef.current;
+      showToast(`正在打开作品 ${workId}...`);
+      const fetched = await window.dlsiteApi
+        .fetchSingleStoreWork(targetSite, workId)
+        .catch(() => null);
+      if (fetched) {
+        navigateStore({ kind: 'work', work: fetched });
+        return;
+      }
+    }
+    const circleMatch = clean.match(/\/circle\/profile\/=\/maker_id\/(RG\d{4,10})/i);
+    if (circleMatch?.[1]) {
+      navigateStore({
+        kind: 'circle',
+        makerId: circleMatch[1].toUpperCase(),
+        circleName: circleMatch[1].toUpperCase()
+      });
+      return;
+    }
+    if (/dlsite\.com\/[^/]+\/campaign\//i.test(clean)) {
+      navigateStore({ kind: 'campaign', campaignUrl: clean });
+      return;
+    }
+    openAccountWebUrl(clean);
+  };
+
   const handleScanUnownedDlcs = async (silentStart = false) => {
     if (scanningUnownedDlcs) return;
     setScanningUnownedDlcs(true);
@@ -2355,6 +2516,27 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     setSerialKeyDraft('');
   }, [selectedWorkId, gameManageOpen]);
 
+  useEffect(() => {
+    setUnityDemosaicModalOpen(false);
+    const work = works.find((w) => w.workId === selectedWorkId);
+    if (!work || work.status !== 'installed' || work.workType !== 'game') {
+      setUnityDemosaicStatus(null);
+      return;
+    }
+    let cancelled = false;
+    window.dlsiteApi
+      .inspectUnityDemosaic(work.workId)
+      .then((st) => {
+        if (!cancelled) setUnityDemosaicStatus(st);
+      })
+      .catch(() => {
+        if (!cancelled) setUnityDemosaicStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedWorkId, works]);
+
   const executeLaunch = async (
     work: WorkRecord,
     opts?: { forceLocaleEmulator?: boolean; skipSoftDenchiCheck?: boolean }
@@ -2400,6 +2582,20 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
       work,
       typeof forceLocaleEmulator === 'boolean' ? { forceLocaleEmulator } : undefined
     );
+  };
+
+  const handleStopWork = async (work: WorkRecord) => {
+    const id = work.workId.toUpperCase();
+    if (stoppingWorkId === id) return;
+    setStoppingWorkId(id);
+    try {
+      const res = await window.dlsiteApi.stopWork(work.workId);
+      showToast(res.message);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '停止游戏失败');
+    } finally {
+      setStoppingWorkId('');
+    }
   };
 
   const handleImportScreenshots = async (work: WorkRecord) => {
@@ -2586,7 +2782,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     await refreshLibrary();
   };
 
-  const handleSaveSettings = async (patch: Partial<AppSettings>) => {
+  const handleSaveSettings = async (patch: Partial<AppSettings>, silent = false) => {
     const updated = await window.dlsiteApi.saveSettings(patch);
     setSettings(updated);
     setCachedR18(updated.r18Enabled);
@@ -2595,10 +2791,342 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     try {
       window.localStorage.setItem('dlsite_last_r18_enabled', String(updated.r18Enabled));
       window.localStorage.setItem('dlsite_last_locale', updated.locale);
+      if (updated.theme) {
+        window.localStorage.setItem('dlbox_theme_pref', updated.theme);
+      }
     } catch {
       // Ignore storage errors
     }
-    showToast('设置已保存并生效');
+    if (!silent) {
+      showToast('设置已保存并生效');
+    }
+  };
+
+  const themeTransitionTimerRef = useRef<number | null>(null);
+  const themeTransitionGuardRef = useRef<number | null>(null);
+  const themeTransitionSeqRef = useRef(0);
+  const isThemeTransitioningRef = useRef(false);
+  const targetThemePrefRef = useRef<AppTheme | null>(null);
+  const pendingThemeSwitchRef = useRef<{
+    pref: AppTheme;
+    origin?: { x: number; y: number };
+    persist?: boolean;
+    toastText?: string;
+  } | null>(null);
+  const themeSaveSeqRef = useRef(0);
+
+  const resolveAppTheme = (pref: AppTheme): 'light' | 'dark' =>
+    pref === 'dark'
+      ? 'dark'
+      : pref === 'system' &&
+          window.matchMedia &&
+          window.matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+
+  const persistThemeSetting = (nextPref: AppTheme) => {
+    const saveSeq = ++themeSaveSeqRef.current;
+    setSettings((prev) => (prev ? { ...prev, theme: nextPref } : prev));
+    try {
+      window.localStorage.setItem('dlbox_theme_pref', nextPref);
+    } catch {
+      // ignore
+    }
+    void window.dlsiteApi
+      .saveSettings({ theme: nextPref })
+      .then((updated) => {
+        if (themeSaveSeqRef.current !== saveSeq) return;
+        setSettings(updated);
+        try {
+          if (updated.theme) {
+            window.localStorage.setItem('dlbox_theme_pref', updated.theme);
+          }
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+  };
+
+  const applyThemeWithTransition = (
+    nextPref: AppTheme,
+    origin?: { x: number; y: number },
+    options?: { persist?: boolean; toastText?: string }
+  ) => {
+    // If a View Transition is currently running, queue the newest intent instead of aborting mid-flight (prevents white flash)
+    if (isThemeTransitioningRef.current) {
+      pendingThemeSwitchRef.current = {
+        pref: nextPref,
+        origin,
+        persist: options?.persist,
+        toastText: options?.toastText
+      };
+      targetThemePrefRef.current = nextPref;
+      setIconTheme(resolveAppTheme(nextPref));
+      return;
+    }
+
+    targetThemePrefRef.current = nextPref;
+    const nextResolved = resolveAppTheme(nextPref);
+    const prevResolved = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+
+    const commitDomOnly = () => {
+      document.documentElement.dataset.theme = nextResolved;
+      try {
+        window.localStorage.setItem('dlbox_theme_pref', nextPref);
+      } catch {
+        // ignore
+      }
+    };
+
+    const commitStateAndPersist = () => {
+      setResolvedTheme(nextResolved);
+      setIconTheme(nextResolved);
+      if (options?.persist) {
+        persistThemeSetting(nextPref);
+      }
+      if (options?.toastText) {
+        showToast(options.toastText);
+      }
+    };
+
+    if (nextResolved === prevResolved) {
+      commitDomOnly();
+      commitStateAndPersist();
+      return;
+    }
+
+    const drainQueuedSwitch = () => {
+      if (!pendingThemeSwitchRef.current) return;
+      window.requestAnimationFrame(() => {
+        const queued = pendingThemeSwitchRef.current;
+        pendingThemeSwitchRef.current = null;
+        if (queued) {
+          applyThemeWithTransition(queued.pref, queued.origin, {
+            persist: queued.persist,
+            toastText: queued.toastText
+          });
+        }
+      });
+    };
+
+    const runFallbackCssTransition = () => {
+      if (themeTransitionTimerRef.current) {
+        window.clearTimeout(themeTransitionTimerRef.current);
+      }
+      isThemeTransitioningRef.current = true;
+      document.documentElement.classList.add('theme-transitioning');
+      commitDomOnly();
+      commitStateAndPersist();
+      themeTransitionTimerRef.current = window.setTimeout(() => {
+        document.documentElement.classList.remove('theme-transitioning');
+        themeTransitionTimerRef.current = null;
+        isThemeTransitioningRef.current = false;
+        drainQueuedSwitch();
+      }, 620);
+    };
+
+    const prefersReducedMotion =
+      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const startViewTransition = (
+      document as Document & {
+        startViewTransition?: (cb: () => void) => {
+          ready: Promise<void>;
+          finished: Promise<void>;
+        };
+      }
+    ).startViewTransition;
+
+    if (!prefersReducedMotion && typeof startViewTransition === 'function') {
+      const seq = ++themeTransitionSeqRef.current;
+      isThemeTransitioningRef.current = true;
+      const rootEl = document.documentElement;
+      const goingDark = nextResolved === 'dark';
+
+      const finishCleanup = () => {
+        if (themeTransitionSeqRef.current !== seq) return;
+        if (themeTransitionGuardRef.current) {
+          window.clearTimeout(themeTransitionGuardRef.current);
+          themeTransitionGuardRef.current = null;
+        }
+        delete rootEl.dataset.themeTransition;
+        isThemeTransitioningRef.current = false;
+        drainQueuedSwitch();
+      };
+
+      try {
+        let clipFrames: [string, string] | null = null;
+        if (origin) {
+          const endRadius = Math.ceil(
+            Math.hypot(
+              Math.max(origin.x, window.innerWidth - origin.x),
+              Math.max(origin.y, window.innerHeight - origin.y)
+            )
+          );
+          rootEl.style.setProperty('--vt-x', `${origin.x}px`);
+          rootEl.style.setProperty('--vt-y', `${origin.y}px`);
+          rootEl.style.setProperty('--vt-r', `${endRadius}px`);
+          rootEl.dataset.themeTransition = goingDark ? 'to-dark' : 'to-light';
+          clipFrames = [
+            `circle(0px at ${origin.x}px ${origin.y}px)`,
+            `circle(${endRadius}px at ${origin.x}px ${origin.y}px)`
+          ];
+        } else {
+          rootEl.dataset.themeTransition = 'fade';
+        }
+
+        // Only flip data-theme inside startViewTransition's callback (after Chromium captures the old snapshot!)
+        // React setSettings / persistence is deferred until snapshots are captured so useEffect can never race ahead.
+        const transition = startViewTransition.call(document, () => {
+          commitDomOnly();
+        });
+
+        // Safety watchdog in case Chromium suspends a transition indefinitely
+        if (themeTransitionGuardRef.current) {
+          window.clearTimeout(themeTransitionGuardRef.current);
+        }
+        themeTransitionGuardRef.current = window.setTimeout(finishCleanup, 1800);
+
+        void transition.ready
+          .then(() => {
+            if (themeTransitionSeqRef.current !== seq) return;
+            if (clipFrames) {
+              rootEl.animate(
+                {
+                  clipPath: goingDark ? clipFrames : [clipFrames[1], clipFrames[0]]
+                },
+                {
+                  duration: 760,
+                  easing: goingDark
+                    ? 'cubic-bezier(0.22, 1, 0.36, 1)'
+                    : 'cubic-bezier(0.4, 0, 0.2, 1)',
+                  fill: 'both',
+                  pseudoElement: goingDark
+                    ? '::view-transition-new(root)'
+                    : '::view-transition-old(root)'
+                }
+              );
+            } else {
+              rootEl.animate(
+                { opacity: [0, 1] },
+                {
+                  duration: 520,
+                  easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                  fill: 'both',
+                  pseudoElement: '::view-transition-new(root)'
+                }
+              );
+            }
+            commitStateAndPersist();
+          })
+          .catch(() => {
+            if (themeTransitionSeqRef.current === seq) {
+              commitDomOnly();
+              commitStateAndPersist();
+            }
+          });
+
+        void transition.finished.then(finishCleanup, finishCleanup);
+        return;
+      } catch {
+        if (themeTransitionSeqRef.current === seq) {
+          if (themeTransitionGuardRef.current) {
+            window.clearTimeout(themeTransitionGuardRef.current);
+            themeTransitionGuardRef.current = null;
+          }
+          delete rootEl.dataset.themeTransition;
+          isThemeTransitioningRef.current = false;
+        }
+      }
+    }
+
+    runFallbackCssTransition();
+  };
+
+  // Sync theme preference (light / dark / system) to documentElement & localStorage
+  useEffect(() => {
+    const pref: AppTheme =
+      settings?.theme ||
+      ((() => {
+        try {
+          const s = window.localStorage.getItem('dlbox_theme_pref');
+          if (s === 'dark' || s === 'light' || s === 'system') return s;
+        } catch {
+          // ignore
+        }
+        return 'light';
+      })() as AppTheme);
+
+    // Never touch DOM data-theme while an active or queued theme switch/View Transition is in flight
+    if (
+      !isThemeTransitioningRef.current &&
+      !themeDelayTimerRef.current &&
+      !pendingThemeSwitchRef.current
+    ) {
+      const next = resolveAppTheme(pref);
+      if (document.documentElement.dataset.theme !== next) {
+        document.documentElement.dataset.theme = next;
+      }
+      setResolvedTheme(next);
+      setIconTheme(next);
+      targetThemePrefRef.current = pref;
+      try {
+        window.localStorage.setItem('dlbox_theme_pref', pref);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (pref === 'system' && window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const onChange = () => applyThemeWithTransition('system');
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+  }, [settings?.theme]);
+
+  const handleToggleQuickTheme = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const origin = {
+      x: Math.round(rect.left + rect.width / 2),
+      y: Math.round(rect.top + rect.height / 2)
+    };
+
+    const baseResolved: 'light' | 'dark' =
+      themeDelayTimerRef.current || isThemeTransitioningRef.current
+        ? iconTheme
+        : document.documentElement.dataset.theme === 'dark'
+          ? 'dark'
+          : 'light';
+    const nextTheme: AppTheme = baseResolved === 'dark' ? 'light' : 'dark';
+
+    // Trigger the bouncy web.dev SVG sun<->moon morph immediately
+    setIconTheme(nextTheme);
+    targetThemePrefRef.current = nextTheme;
+
+    // If user clicks again during the 140ms icon-spring lead-in, cancel cleanly when reverting
+    if (themeDelayTimerRef.current) {
+      window.clearTimeout(themeDelayTimerRef.current);
+      themeDelayTimerRef.current = null;
+      const domActual: 'light' | 'dark' =
+        document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      if (nextTheme === domActual) {
+        return;
+      }
+    }
+
+    // If a View Transition is currently playing, queue smoothly instead of aborting mid-animation
+    if (isThemeTransitioningRef.current) {
+      pendingThemeSwitchRef.current = { pref: nextTheme, origin, persist: true };
+      return;
+    }
+
+    themeDelayTimerRef.current = window.setTimeout(() => {
+      themeDelayTimerRef.current = null;
+      applyThemeWithTransition(nextTheme, origin, { persist: true });
+    }, 140);
   };
 
   const hasAppUpdateAvailable = Boolean(
@@ -2728,14 +3256,93 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     setStoreReloadToken((t) => t + 1);
   }, [webviewKey]);
 
+  const runCienTranslate = useCallback(async (force = false) => {
+    const el = cienWebviewRef.current;
+    if (!el || !autoTranslateRef.current || effectiveLocaleRef.current === 'ja-jp') return;
+    if (cienTranslateRunningRef.current) return;
+
+    if (!force) {
+      const dirty = await isWebviewTranslationDirty(el);
+      if (!dirty) return;
+    }
+
+    const myRunId = ++cienTranslateRunIdRef.current;
+    cienTranslateRunningRef.current = true;
+    setCienTranslating(true);
+    try {
+      await translateWebviewPage(
+        el,
+        effectiveLocaleRef.current,
+        () =>
+          !autoTranslateRef.current ||
+          effectiveLocaleRef.current === 'ja-jp' ||
+          cienTranslateRunIdRef.current !== myRunId
+      );
+    } finally {
+      cienTranslateRunningRef.current = false;
+      if (cienTranslateRunIdRef.current === myRunId) {
+        setCienTranslating(false);
+      }
+    }
+  }, []);
+
+  const toggleAutoTranslate = () => {
+    setAutoTranslate((prev) => {
+      const next = !prev;
+      autoTranslateRef.current = next;
+      try {
+        window.localStorage.setItem('dlsite_auto_translate', next ? '1' : '0');
+      } catch {
+        // Ignore
+      }
+      showToast(
+        next ? '已开启内置谷歌翻译（作用于商店与 Ci-en）' : '已关闭内置谷歌翻译'
+      );
+      if (!next) {
+        cienTranslateRunIdRef.current += 1;
+        setCienTranslating(false);
+        void restoreWebviewTranslation(cienWebviewRef.current);
+      } else {
+        void runCienTranslate(true);
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!autoTranslate || effectiveLocale === 'ja-jp') {
+      cienTranslateRunIdRef.current += 1;
+      setCienTranslating(false);
+      void restoreWebviewTranslation(cienWebviewRef.current);
+      return;
+    }
+
+    if (activeTab === 'cien') {
+      void runCienTranslate(true);
+      const timer = window.setInterval(() => {
+        void runCienTranslate(false);
+      }, 1200);
+      return () => window.clearInterval(timer);
+    }
+  }, [autoTranslate, effectiveLocale, activeTab, runCienTranslate]);
+
   useEffect(() => {
     const el = cienWebviewRef.current;
+    let cienTranslateTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleCienTranslate = () => {
+      if (!autoTranslateRef.current || effectiveLocaleRef.current === 'ja-jp') return;
+      if (cienTranslateTimer) clearTimeout(cienTranslateTimer);
+      cienTranslateTimer = setTimeout(() => {
+        void runCienTranslate(true);
+      }, 320);
+    };
     const syncCien = () => {
       try {
         const current = el?.getURL ? el.getURL() || cienHomeUrl : cienHomeUrl;
         setCienUrlDisplay(current);
         if (isProgrammaticCienNavRef.current) {
           isProgrammaticCienNavRef.current = false;
+          scheduleCienTranslate();
           return;
         }
         if (activeTabRef.current === 'cien' && /^https?:\/\//i.test(current)) {
@@ -2749,6 +3356,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             };
           });
         }
+        scheduleCienTranslate();
       } catch {
         // Not ready
       }
@@ -2761,11 +3369,13 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           if (el.getURL?.() !== target) {
             isProgrammaticCienNavRef.current = true;
             el.loadURL(target);
+            return;
           }
         } catch {
           // Ignore
         }
       }
+      scheduleCienTranslate();
     };
     if (el) {
       el.addEventListener('dom-ready', onCienDomReady);
@@ -2803,6 +3413,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
     }
 
     return () => {
+      if (cienTranslateTimer) clearTimeout(cienTranslateTimer);
       if (el) {
         el.removeEventListener('dom-ready', onCienDomReady);
         el.removeEventListener('did-navigate', syncCien);
@@ -2816,7 +3427,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
         pEl.removeEventListener('did-finish-load', syncPoints);
       }
     };
-  }, [webviewKey, cienHomeUrl, pointsUrl]);
+  }, [webviewKey, cienHomeUrl, pointsUrl, runCienTranslate]);
 
   const openAccountWebUrl = (url = 'https://www.ptpt-dianshu.com/') => {
     pushNav({ tab: 'points', url });
@@ -2930,6 +3541,58 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               <SettingsIcon size={12} /> 设置
               {hasAppUpdateAvailable && <span className="app-update-dot" aria-label="有新版本" />}
             </button>
+            <button
+              className={`steam-menu-item steam-translate-btn ${autoTranslate ? 'active-translate' : ''}`}
+              onClick={toggleAutoTranslate}
+              title={`内置谷歌翻译：${autoTranslate ? '已开启' : '已关闭'}（点击切换）`}
+            >
+              {cienTranslating ? <Loader2 size={12} className="spin" /> : <Languages size={12} />}
+              翻译
+            </button>
+            <button
+              type="button"
+              className={`steam-menu-item steam-theme-btn ${iconTheme === 'dark' ? 'is-dark' : ''}`}
+              onClick={handleToggleQuickTheme}
+              title={iconTheme === 'dark' ? '黑夜模式（点击切换浅色模式）' : '浅色模式（点击切换黑夜模式）'}
+              aria-label={iconTheme === 'dark' ? '切换浅色模式' : '切换黑夜模式'}
+              aria-live="polite"
+            >
+              <svg
+                className="sun-and-moon"
+                aria-hidden="true"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+              >
+                <mask className="moon" id="dlbox-moon-mask">
+                  <rect x="0" y="0" width="100%" height="100%" fill="white" />
+                  <circle cx="24" cy="10" r="6" fill="black" />
+                </mask>
+                <circle
+                  className="sun"
+                  cx="12"
+                  cy="12"
+                  r="6"
+                  mask="url(#dlbox-moon-mask)"
+                  fill="currentColor"
+                />
+                <g
+                  className="sun-beams"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                >
+                  <line x1="12" y1="1" x2="12" y2="3" />
+                  <line x1="12" y1="21" x2="12" y2="23" />
+                  <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                  <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                  <line x1="1" y1="12" x2="3" y2="12" />
+                  <line x1="21" y1="12" x2="23" y2="12" />
+                  <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                  <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+                </g>
+              </svg>
+            </button>
           </div>
 
           <div className="steam-top-right no-drag">
@@ -2973,14 +3636,13 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
 
             {/* User Avatar & Name (click -> MyPage if logged in, otherwise return to Login) */}
             <button
-              className={`user-profile-chip clickable ${activeTab === 'mypage' ? 'active' : ''}`}
+              className={`user-profile-chip clickable ${activeTab === 'mypage' && myPageSubView !== 'coupons' ? 'active' : ''}`}
               onClick={() => {
                 if (!loginStatus.loggedIn) {
                   void window.dlsiteApi.logout();
                   return;
                 }
-                setMyPageSubView('home');
-                setActiveTab('mypage');
+                pushNav({ tab: 'mypage', subView: 'home' });
               }}
               title={loginStatus.loggedIn ? `进入 ${userProfile.displayName} 的个人主页` : '点击返回登录界面'}
             >
@@ -2999,6 +3661,18 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               >
                 {userProfile.displayName}
               </span>
+            </button>
+
+            {/* Coupons Quick Access Button */}
+            <button
+              className={`steam-coupon-btn ${activeTab === 'mypage' && myPageSubView === 'coupons' ? 'active' : ''}`}
+              onClick={openCouponsPage}
+              title="优惠券管理"
+            >
+              <Ticket size={14} />
+              {ownedCoupons.length > 0 && (
+                <span className="coupon-top-badge">{ownedCoupons.length}</span>
+              )}
             </button>
 
             <div className="win-controls steam-win-controls">
@@ -3100,8 +3774,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             <button
               className={`steam-tab ${activeTab === 'mypage' ? 'active' : ''}`}
               onClick={() => {
-                setMyPageSubView('home');
-                setActiveTab('mypage');
+                pushNav({ tab: 'mypage', subView: 'home' });
               }}
             >
               主页
@@ -3248,6 +3921,8 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             site={storeSite}
             locale={effectiveLocale}
             r18Enabled={effectiveR18}
+            autoTranslate={autoTranslate}
+            excludedTags={settings?.excludedTags || []}
             route={currentStoreRoute}
             reloadToken={storeReloadToken}
             flagsSyncToken={storeFlagsSyncToken}
@@ -3286,24 +3961,30 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
           <MyPageView
             profile={userProfile}
             subView={myPageSubView}
-            onChangeSubView={setMyPageSubView}
+            onChangeSubView={(next) => pushNav({ tab: 'mypage', subView: next })}
             upgrades={upgrades}
             loadingUpgrades={loadingUpgrades}
             onRefreshUpgrades={() => void refreshUpgrades()}
+            coupons={ownedCoupons}
+            loadingCoupons={loadingCoupons}
+            onRefreshCoupons={() => void refreshOwnedCoupons(true)}
             onOpenLibrary={() => setActiveTab('library')}
             onOpenLibraryWork={(id) => setActiveTab('library', id)}
             onOpenWishlist={() => {
               setWishlistSubTab('works');
               setActiveTab('wishlist');
             }}
+            onOpenCart={() => setActiveTab('cart')}
             onOpenFollowList={() => {
               setWishlistSubTab('follow');
               setActiveTab('wishlist');
             }}
             onOpenUpgrades={() => {
-              setMyPageSubView('upgrade');
+              pushNav({ tab: 'mypage', subView: 'upgrade' });
               void refreshUpgrades();
             }}
+            onOpenCoupons={openCouponsPage}
+            onOpenCouponTargetUrl={(url) => void openCouponTargetUrl(url)}
             onOpenPointsPage={(url) => openAccountWebUrl(url)}
             onRefreshProfile={() => {
               window.dlsiteApi
@@ -3726,292 +4407,264 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               </div>
 
               <div className="work-list">
-                {filteredWorks.length === 0 && !(groupByCollections && collections.length > 0) ? (
-                  <div className="empty-state" style={{ padding: 20 }}>
-                    <div style={{ fontSize: 13 }}>没有符合条件的作品</div>
-                    <div style={{ fontSize: 12 }}>
-                      可切换上方筛选类型，或在主页同步已购 / 导入本地作品
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    {!sortByRecent && groupByCollections && collections.length > 0 && (
-                      <>
-                        {(() => {
-                          const filteredById = new Map(
-                            filteredWorks.map((w) => [w.workId.toUpperCase(), w] as const)
-                          );
-                          return collections.map((col) => {
-                            const list = col.workIds
-                              .map((id) => filteredById.get(id.toUpperCase()))
-                              .filter((w): w is WorkRecord => Boolean(w))
-                              .sort(sortByRecent ? compareWorksByActivity : compareWorksByInitial);
-                          const collapsed = Boolean(collapsedCollections[col.id]);
-                          const isCloud = col.source === 'dlsite_play';
-                          const isActiveCol =
-                            libraryViewMode === 'collections' &&
-                            overviewSelected?.kind === 'collection' &&
-                            overviewSelected.id === col.id;
-                          const canDropHere = Boolean(
-                            dragWork && dragWork.sourceCollectionId !== col.id
-                          );
-                          const isDropOver =
-                            canDropHere &&
-                            dropZone?.kind === 'collection' &&
-                            dropZone.id === col.id;
-                          return (
-                            <div
-                              key={col.id}
-                              className={`lib-group is-collection-group ${canDropHere ? 'is-drop-ready' : ''} ${isDropOver ? 'is-drop-over' : ''}`}
-                              onDragOver={(e) => {
-                                if (!canDropHere) return;
-                                e.preventDefault();
-                                e.dataTransfer.dropEffect = dragWork?.sourceCollectionId ? 'move' : 'copy';
-                                if (dropZone?.kind !== 'collection' || dropZone.id !== col.id) {
-                                  setDropZone({ kind: 'collection', id: col.id });
-                                }
-                              }}
-                              onDragLeave={(e) => {
-                                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                                  setDropZone((prev) =>
-                                    prev?.kind === 'collection' && prev.id === col.id ? null : prev
-                                  );
-                                }
-                              }}
-                              onDrop={(e) => {
-                                if (!canDropHere) return;
-                                e.preventDefault();
-                                handleDropWorkIntoCollection(col.id);
-                              }}
-                            >
-                              <div
-                                className={`lib-group-header lib-group-collection ${isCloud ? 'is-cloud' : ''} ${isActiveCol ? 'is-active-col' : ''}`}
-                                onClick={() => {
-                                  setLibraryViewMode('collections');
-                                  setOverviewSelected({ kind: 'collection', id: col.id });
-                                }}
-                              >
-                                <button
-                                  type="button"
-                                  className="lib-group-collapse-btn"
-                                  title={collapsed ? '展开列表' : '收起列表'}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setCollapsedCollections((prev) => ({
-                                      ...prev,
-                                      [col.id]: !prev[col.id]
-                                    }));
+                {(() => {
+                  const renderSidebarWorkItem = (
+                    w: WorkRecord,
+                    itemKey: string,
+                    sourceCollectionId: string | null
+                  ) => {
+                    const isInstalled = w.status === 'installed';
+                    const isTransferring =
+                      w.status === 'downloading' || w.status === 'extracting';
+                    const isRunning = runningWorkIds.has(w.workId.toUpperCase());
+                    const isSelected =
+                      libraryViewMode === 'detail' && selectedWorkId === w.workId;
+                    const stateClass = isRunning
+                      ? 'is-installed is-running'
+                      : isTransferring
+                        ? 'is-downloading'
+                        : isInstalled
+                          ? 'is-installed'
+                          : 'is-uninstalled';
+                    return (
+                      <div
+                        key={itemKey}
+                        draggable
+                        onDragStart={(e) => startWorkDrag(e, w, sourceCollectionId)}
+                        onDragEnd={clearDragState}
+                        className={`work-item ${stateClass} ${isSelected ? 'active' : ''}`}
+                        onClick={() => {
+                          setSelectedWorkId(w.workId);
+                          setLibraryViewMode('detail');
+                        }}
+                        onContextMenu={(e) => openWorkContextMenu(e, w)}
+                      >
+                        {w.coverUrl ? (
+                          <img
+                            className="work-item-thumb"
+                            src={w.coverUrl}
+                            alt={w.title}
+                            draggable={false}
+                          />
+                        ) : (
+                          <div className="work-item-thumb" />
+                        )}
+                        <div className="work-item-info">
+                          <div className={`work-item-title ${!isInstalled && !isTransferring ? 'muted' : ''}`}>
+                            {w.title}
+                          </div>
+                          <div className="work-item-meta">
+                            {isRunning ? (
+                              <span className="work-item-state-tag running">
+                                <span className="dot-running" /> 运行中
+                              </span>
+                            ) : isTransferring ? (
+                              <span className="work-item-state-tag downloading">
+                                {w.status === 'extracting' ? '解压中' : '下载中'}
+                              </span>
+                            ) : isInstalled ? (
+                              <span className="dot-installed" title="已安装" />
+                            ) : null}
+                            {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
+                            <span>{w.workId}</span>
+                            <span>· {WORK_TYPE_LABELS[w.workType]}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  };
+
+                  if (filteredWorks.length === 0 && !(groupByCollections && collections.length > 0)) {
+                    return (
+                      <div className="empty-state" style={{ padding: 20 }}>
+                        <div style={{ fontSize: 13 }}>没有符合条件的作品</div>
+                        <div style={{ fontSize: 12 }}>
+                          可切换上方筛选类型，或在主页同步已购 / 导入本地作品
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <>
+                      {!sortByRecent && groupByCollections && collections.length > 0 && (
+                        <>
+                          {(() => {
+                            const filteredById = new Map(
+                              filteredWorks.map((w) => [w.workId.toUpperCase(), w] as const)
+                            );
+                            return collections.map((col) => {
+                              const list = col.workIds
+                                .map((id) => filteredById.get(id.toUpperCase()))
+                                .filter((w): w is WorkRecord => Boolean(w))
+                                .sort(sortByRecent ? compareWorksByActivity : compareWorksByInitial);
+                              const totalInLib = col.workIds.reduce(
+                                (acc, id) => acc + (worksById.has(id.toUpperCase()) ? 1 : 0),
+                                0
+                              );
+                              const hasFilteredOut = totalInLib > list.length;
+                              const countLabel = hasFilteredOut
+                                ? `(${list.length}/${totalInLib})`
+                                : `(${totalInLib})`;
+                              const countTitle = hasFilteredOut
+                                ? `当前筛选下匹配 ${list.length} 部，该收藏夹共 ${totalInLib} 部作品（点击名称查看全部）`
+                                : `共 ${totalInLib} 部作品`;
+                              const collapsed = Boolean(collapsedCollections[col.id]);
+                              const isCloud = col.source === 'dlsite_play';
+                              const isActiveCol =
+                                libraryViewMode === 'collections' &&
+                                overviewSelected?.kind === 'collection' &&
+                                overviewSelected.id === col.id;
+                              const canDropHere = Boolean(
+                                dragWork && dragWork.sourceCollectionId !== col.id
+                              );
+                              const isDropOver =
+                                canDropHere &&
+                                dropZone?.kind === 'collection' &&
+                                dropZone.id === col.id;
+                              return (
+                                <div
+                                  key={col.id}
+                                  className={`lib-group is-collection-group ${canDropHere ? 'is-drop-ready' : ''} ${isDropOver ? 'is-drop-over' : ''}`}
+                                  onDragOver={(e) => {
+                                    if (!canDropHere) return;
+                                    e.preventDefault();
+                                    e.dataTransfer.dropEffect = dragWork?.sourceCollectionId ? 'move' : 'copy';
+                                    if (dropZone?.kind !== 'collection' || dropZone.id !== col.id) {
+                                      setDropZone({ kind: 'collection', id: col.id });
+                                    }
+                                  }}
+                                  onDragLeave={(e) => {
+                                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                                      setDropZone((prev) =>
+                                        prev?.kind === 'collection' && prev.id === col.id ? null : prev
+                                      );
+                                    }
+                                  }}
+                                  onDrop={(e) => {
+                                    if (!canDropHere) return;
+                                    e.preventDefault();
+                                    handleDropWorkIntoCollection(col.id);
                                   }}
                                 >
-                                  {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                                </button>
-                                {isCloud ? (
-                                  <Cloud size={12} color="#0284c7" />
-                                ) : (
-                                  <Star size={12} color="#d48806" fill="#d48806" />
-                                )}
-                                <span className="lib-group-name">{col.name}</span>
-                                <span className="lib-group-count">({list.length})</span>
-                              </div>
-                              {!collapsed &&
-                                list.map((w) => (
                                   <div
-                                    key={`${col.id}-${w.workId}`}
-                                    draggable
-                                    onDragStart={(e) => startWorkDrag(e, w, col.id)}
-                                    onDragEnd={clearDragState}
-                                    className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
+                                    className={`lib-group-header lib-group-collection ${isCloud ? 'is-cloud' : ''} ${isActiveCol ? 'is-active-col' : ''}`}
+                                    title={countTitle}
                                     onClick={() => {
-                                      setSelectedWorkId(w.workId);
-                                      setLibraryViewMode('detail');
+                                      setLibraryViewMode('collections');
+                                      setOverviewSelected({ kind: 'collection', id: col.id });
                                     }}
-                                    onContextMenu={(e) => openWorkContextMenu(e, w)}
                                   >
-                                    {w.coverUrl ? (
-                                      <img className="work-item-thumb" src={w.coverUrl} alt={w.title} draggable={false} />
+                                    <button
+                                      type="button"
+                                      className="lib-group-collapse-btn"
+                                      title={collapsed ? '展开列表' : '收起列表'}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setCollapsedCollections((prev) => ({
+                                          ...prev,
+                                          [col.id]: !prev[col.id]
+                                        }));
+                                      }}
+                                    >
+                                      {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                    </button>
+                                    {isCloud ? (
+                                      <Cloud size={12} color="#0284c7" />
                                     ) : (
-                                      <div className="work-item-thumb" />
+                                      <Star size={12} color="#d48806" fill="#d48806" />
                                     )}
-                                    <div className="work-item-info">
-                                      <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
-                                        {w.title}
-                                      </div>
-                                      <div className="work-item-meta">
-                                        {w.status === 'installed' && <span className="dot-installed" />}
-                                        {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
-                                        <span>{w.workId}</span>
-                                        <span>· {WORK_TYPE_LABELS[w.workType]}</span>
-                                      </div>
-                                    </div>
+                                    <span className="lib-group-name">{col.name}</span>
+                                    <span className="lib-group-count">{countLabel}</span>
                                   </div>
-                                ))}
-                            </div>
-                          );
-                        });
-                        })()}
-                      </>
-                    )}
-
-                    {sortByRecent
-                      ? recentTimeGroups.map((grp, grpIdx) => {
-                          const defaultExpanded = grp.key === 'recent' || grpIdx === 0;
-                          const isExpanded =
-                            grp.key in expandedRecentGroups
-                              ? Boolean(expandedRecentGroups[grp.key])
-                              : defaultExpanded;
-                          const countLabel =
-                            grp.installedCount > 0 && grp.installedCount < grp.items.length
-                              ? `(${grp.installedCount}/${grp.items.length})`
-                              : `(${grp.items.length})`;
-                          return (
-                            <div key={grp.key} className="lib-group lib-recent-time-group">
-                              <button
-                                type="button"
-                                className="lib-group-header lib-recent-group-header"
-                                onClick={() =>
-                                  setExpandedRecentGroups((prev) => ({
-                                    ...prev,
-                                    [grp.key]: !isExpanded
-                                  }))
-                                }
-                              >
-                                <span className="lib-recent-pm-sign">{isExpanded ? '−' : '+'}</span>
-                                <span className="lib-group-name">{grp.label}</span>
-                                <span className="lib-group-count">{countLabel}</span>
-                              </button>
-                              {isExpanded &&
-                                grp.items.map((w) => (
-                                  <div
-                                    key={w.workId}
-                                    draggable
-                                    onDragStart={(e) => startWorkDrag(e, w, null)}
-                                    onDragEnd={clearDragState}
-                                    className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
-                                    onClick={() => {
-                                      setSelectedWorkId(w.workId);
-                                      setLibraryViewMode('detail');
-                                    }}
-                                    onContextMenu={(e) => openWorkContextMenu(e, w)}
-                                  >
-                                    {w.coverUrl ? (
-                                      <img
-                                        className="work-item-thumb"
-                                        src={w.coverUrl}
-                                        alt={w.title}
-                                        draggable={false}
-                                      />
-                                    ) : (
-                                      <div className="work-item-thumb" />
-                                    )}
-                                    <div className="work-item-info">
-                                      <div
-                                        className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}
+                                  {!collapsed &&
+                                    (list.length > 0 ? (
+                                      list.map((w) =>
+                                        renderSidebarWorkItem(w, `${col.id}-${w.workId}`, col.id)
+                                      )
+                                    ) : hasFilteredOut ? (
+                                      <button
+                                        type="button"
+                                        className="lib-col-filtered-hint"
+                                        onClick={() => {
+                                          setLibraryViewMode('collections');
+                                          setOverviewSelected({ kind: 'collection', id: col.id });
+                                        }}
                                       >
-                                        {w.title}
-                                      </div>
-                                      <div className="work-item-meta">
-                                        {w.status === 'installed' && <span className="dot-installed" />}
-                                        {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
-                                        <span>{w.workId}</span>
-                                        <span>· {WORK_TYPE_LABELS[w.workType]}</span>
-                                      </div>
-                                    </div>
-                                  </div>
-                                ))}
-                            </div>
-                          );
-                        })
-                      : groupByCategory
-                        ? (
-                            [
-                              { key: 'dlsite' as LibraryCategory, label: 'DLsite 库存' },
-                              { key: 'trial_cien' as LibraryCategory, label: '体验版 / Ci-en 支援者版' },
-                              { key: 'local' as LibraryCategory, label: '本地导入作品' }
-                            ]
-                          ).map((grp) => {
-                            const list = groupedFilteredWorks[grp.key];
-                            const collapsed = collapsedGroups[grp.key];
+                                        当前筛选下无匹配项，点击查看全部 {totalInLib} 部
+                                      </button>
+                                    ) : null)}
+                                </div>
+                              );
+                            });
+                          })()}
+                        </>
+                      )}
+
+                      {sortByRecent
+                        ? recentTimeGroups.map((grp, grpIdx) => {
+                            const defaultExpanded = grp.key === 'recent' || grpIdx === 0;
+                            const isExpanded =
+                              grp.key in expandedRecentGroups
+                                ? Boolean(expandedRecentGroups[grp.key])
+                                : defaultExpanded;
+                            const countLabel =
+                              grp.installedCount > 0 && grp.installedCount < grp.items.length
+                                ? `(${grp.installedCount}/${grp.items.length})`
+                                : `(${grp.items.length})`;
                             return (
-                              <div key={grp.key} className="lib-group">
+                              <div key={grp.key} className="lib-group lib-recent-time-group">
                                 <button
                                   type="button"
-                                  className="lib-group-header"
+                                  className="lib-group-header lib-recent-group-header"
                                   onClick={() =>
-                                    setCollapsedGroups((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                                    setExpandedRecentGroups((prev) => ({
+                                      ...prev,
+                                      [grp.key]: !isExpanded
+                                    }))
                                   }
                                 >
-                                  {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                  <span className="lib-recent-pm-sign">{isExpanded ? '−' : '+'}</span>
                                   <span className="lib-group-name">{grp.label}</span>
-                                  <span className="lib-group-count">({list.length})</span>
+                                  <span className="lib-group-count">{countLabel}</span>
                                 </button>
-                                {!collapsed &&
-                                  list.map((w) => (
-                                    <div
-                                      key={w.workId}
-                                      draggable
-                                      onDragStart={(e) => startWorkDrag(e, w, null)}
-                                      onDragEnd={clearDragState}
-                                      className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
-                                      onClick={() => {
-                                        setSelectedWorkId(w.workId);
-                                        setLibraryViewMode('detail');
-                                      }}
-                                      onContextMenu={(e) => openWorkContextMenu(e, w)}
-                                    >
-                                      {w.coverUrl ? (
-                                        <img className="work-item-thumb" src={w.coverUrl} alt={w.title} draggable={false} />
-                                      ) : (
-                                        <div className="work-item-thumb" />
-                                      )}
-                                      <div className="work-item-info">
-                                        <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
-                                          {w.title}
-                                        </div>
-                                        <div className="work-item-meta">
-                                          {w.status === 'installed' && <span className="dot-installed" />}
-                                          {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
-                                          <span>{w.workId}</span>
-                                          <span>· {WORK_TYPE_LABELS[w.workType]}</span>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  ))}
+                                {isExpanded &&
+                                  grp.items.map((w) => renderSidebarWorkItem(w, w.workId, null))}
                               </div>
                             );
                           })
-                        : filteredWorks.map((w) => (
-                            <div
-                              key={w.workId}
-                              draggable
-                              onDragStart={(e) => startWorkDrag(e, w, null)}
-                              onDragEnd={clearDragState}
-                              className={`work-item ${libraryViewMode === 'detail' && selectedWorkId === w.workId ? 'active' : ''}`}
-                              onClick={() => {
-                                setSelectedWorkId(w.workId);
-                                setLibraryViewMode('detail');
-                              }}
-                              onContextMenu={(e) => openWorkContextMenu(e, w)}
-                            >
-                              {w.coverUrl ? (
-                                <img className="work-item-thumb" src={w.coverUrl} alt={w.title} draggable={false} />
-                              ) : (
-                                <div className="work-item-thumb" />
-                              )}
-                              <div className="work-item-info">
-                                <div className={`work-item-title ${w.status !== 'installed' ? 'muted' : ''}`}>
-                                  {w.title}
+                        : groupByCategory
+                          ? (
+                              [
+                                { key: 'dlsite' as LibraryCategory, label: 'DLsite 库存' },
+                                { key: 'trial_cien' as LibraryCategory, label: '体验版 / Ci-en 支援者版' },
+                                { key: 'local' as LibraryCategory, label: '本地导入作品' }
+                              ]
+                            ).map((grp) => {
+                              const list = groupedFilteredWorks[grp.key];
+                              const collapsed = collapsedGroups[grp.key];
+                              return (
+                                <div key={grp.key} className="lib-group">
+                                  <button
+                                    type="button"
+                                    className="lib-group-header"
+                                    onClick={() =>
+                                      setCollapsedGroups((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                                    }
+                                  >
+                                    {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                                    <span className="lib-group-name">{grp.label}</span>
+                                    <span className="lib-group-count">({list.length})</span>
+                                  </button>
+                                  {!collapsed &&
+                                    list.map((w) => renderSidebarWorkItem(w, w.workId, null))}
                                 </div>
-                                <div className="work-item-meta">
-                                  {w.status === 'installed' && <span className="dot-installed" />}
-                                  {w.hasUpdate && <span className="dot-update" title="有可用更新" />}
-                                  <span>{w.workId}</span>
-                                  <span>· {WORK_TYPE_LABELS[w.workType]}</span>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                  </>
-                )}
+                              );
+                            })
+                          : filteredWorks.map((w) => renderSidebarWorkItem(w, w.workId, null))}
+                    </>
+                  );
+                })()}
               </div>
             </aside>
 
@@ -4158,9 +4811,15 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                 ) : (
                                   <div className="lib-shelf-cover lib-shelf-cover-empty">{w.workId}</div>
                                 )}
-                                {w.status === 'installed' && (
+                                {runningWorkIds.has(w.workId.toUpperCase()) ? (
+                                  <span className="lib-shelf-pill running">运行中</span>
+                                ) : w.status === 'downloading' ? (
+                                  <span className="lib-shelf-pill running">下载中</span>
+                                ) : w.status === 'extracting' ? (
+                                  <span className="lib-shelf-pill running">解压中</span>
+                                ) : w.status === 'installed' ? (
                                   <span className="lib-shelf-pill installed">已安装</span>
-                                )}
+                                ) : null}
                                 {w.hasUpdate && (
                                   <span className="lib-shelf-pill update">有更新</span>
                                 )}
@@ -5187,14 +5846,31 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                     : '下载并安装到本体'}
                                 </button>
                               )}
-                              {selectedDlcParent.status === 'installed' && (
-                                <button
-                                  className="btn btn-play"
-                                  onClick={() => handleLaunch(selectedDlcParent)}
-                                >
-                                  <Play size={16} /> 启动本体游戏
-                                </button>
-                              )}
+                              {selectedDlcParent.status === 'installed' &&
+                                (runningWorkIds.has(selectedDlcParent.workId.toUpperCase()) ? (
+                                  <button
+                                    className="btn btn-stop"
+                                    disabled={stoppingWorkId === selectedDlcParent.workId.toUpperCase()}
+                                    onClick={() => void handleStopWork(selectedDlcParent)}
+                                  >
+                                    {stoppingWorkId === selectedDlcParent.workId.toUpperCase() ? (
+                                      <>
+                                        <Loader2 size={15} className="spin" /> 正在停止...
+                                      </>
+                                    ) : (
+                                      <>
+                                        <X size={17} strokeWidth={2.6} /> 停止本体
+                                      </>
+                                    )}
+                                  </button>
+                                ) : (
+                                  <button
+                                    className="btn btn-play"
+                                    onClick={() => handleLaunch(selectedDlcParent)}
+                                  >
+                                    <Play size={16} /> 启动本体游戏
+                                  </button>
+                                ))}
                               <button
                                 className="btn btn-secondary"
                                 onClick={() => setSelectedWorkId(selectedDlcParent.workId)}
@@ -5203,13 +5879,31 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                               </button>
                             </>
                           ) : selectedWork.status === 'installed' ? (
-                            <button
-                              className="btn btn-play"
-                              onClick={() => handleLaunch(selectedWork)}
-                            >
-                              <Play size={16} />{' '}
-                              {selectedWork.workType === 'game' ? '开始游戏' : '打开目录'}
-                            </button>
+                            runningWorkIds.has(selectedWork.workId.toUpperCase()) ? (
+                              <button
+                                className="btn btn-stop"
+                                disabled={stoppingWorkId === selectedWork.workId.toUpperCase()}
+                                onClick={() => void handleStopWork(selectedWork)}
+                              >
+                                {stoppingWorkId === selectedWork.workId.toUpperCase() ? (
+                                  <>
+                                    <Loader2 size={15} className="spin" /> 正在停止...
+                                  </>
+                                ) : (
+                                  <>
+                                    <X size={17} strokeWidth={2.6} /> 停止
+                                  </>
+                                )}
+                              </button>
+                            ) : (
+                              <button
+                                className="btn btn-play"
+                                onClick={() => handleLaunch(selectedWork)}
+                              >
+                                <Play size={16} />{' '}
+                                {selectedWork.workType === 'game' ? '开始游戏' : '打开目录'}
+                              </button>
+                            )
                           ) : selectedWork.status === 'downloading' ||
                             selectedWork.status === 'extracting' ? (
                             renderProgressActionButton(selectedWork)
@@ -5265,6 +5959,28 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                         </div>
 
                         <div className="action-strip-right">
+                          {selectedWork.workType === 'game' &&
+                            selectedWork.status === 'installed' &&
+                            !selectedDlcParent &&
+                            unityDemosaicStatus?.isUnity && (
+                              <button
+                                type="button"
+                                className={`btn btn-secondary action-right-btn action-demosaic-btn ${
+                                  unityDemosaicStatus.dynamicEnabled ||
+                                  unityDemosaicStatus.staticPatched
+                                    ? 'active'
+                                    : ''
+                                }`}
+                                onClick={() => setUnityDemosaicModalOpen(true)}
+                              >
+                                <Sparkles size={13} /> 去码
+                                {(unityDemosaicStatus.dynamicEnabled ||
+                                  unityDemosaicStatus.staticPatched) && (
+                                  <span className="demosaic-active-dot" />
+                                )}
+                              </button>
+                            )}
+
                           {selectedWork.workType === 'game' && !selectedDlcParent && (
                             <button
                               type="button"
@@ -5448,6 +6164,25 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                                         <Plus size={13} /> 添加其他版本目录
                                       </button>
                                     )}
+                                    {!isMedia &&
+                                      selectedWork.status === 'installed' &&
+                                      unityDemosaicStatus?.isUnity && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-secondary btn-sm"
+                                          onClick={() => {
+                                            setGameManageOpen(false);
+                                            setUnityDemosaicModalOpen(true);
+                                          }}
+                                        >
+                                          <Sparkles size={13} /> Unity 去马赛克
+                                          {unityDemosaicStatus.dynamicEnabled
+                                            ? '（动态已启用）'
+                                            : unityDemosaicStatus.staticPatched
+                                              ? '（静态已修补）'
+                                              : ''}
+                                        </button>
+                                      )}
                                     {!isMedia && selectedWork.status === 'installed' && (
                                       <button
                                         type="button"
@@ -6191,7 +6926,6 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               onWishlistSaleCountChange={setWishlistSaleCount}
               onWishlistMutated={() => setStoreFlagsSyncToken((t) => t + 1)}
               onCartMutated={() => {
-                setCartSyncToken((t) => t + 1);
                 setStoreFlagsSyncToken((t) => t + 1);
               }}
             />
@@ -6218,11 +6952,11 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
               }}
               onNotify={showToast}
               onCartMutated={() => {
-                setWishlistSyncToken((t) => t + 1);
                 setStoreFlagsSyncToken((t) => t + 1);
               }}
               onCheckoutComplete={() => {
                 window.dlsiteApi.getUserProfile().then(setUserProfile).catch(() => {});
+                window.dlsiteApi.fetchOwnedCoupons(true).then(setOwnedCoupons).catch(() => {});
                 window.dlsiteApi
                   .syncOwnedLibrary()
                   .then(() => refreshLibrary())
@@ -6231,336 +6965,659 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                 setCartSyncToken((t) => t + 1);
                 setStoreFlagsSyncToken((t) => t + 1);
                 if (!mountedCollections.wishlist) {
-                  refreshWishlistSaleCountBg();
+                  refreshWishlistSaleCountBg(true);
                 }
               }}
             />
           </section>
         )}
 
-        {/* SETTINGS TAB */}
-        {activeTab === 'settings' && settings && (
-          <section className="page-container">
-            <div className="card">
-              <h3 className="card-title">
-                <Store size={16} /> 内容分级与语言地区
-              </h3>
-              <label className="toggle-label">
-                <input
-                  type="checkbox"
-                  checked={settings.r18Enabled}
-                  onChange={(e) => handleSaveSettings({ r18Enabled: e.target.checked })}
-                />
-                <span>显示 R18 / 成人同人内容（同时作用于商店与 Ci-en）</span>
-              </label>
+        {/* SETTINGS TAB — Organized 2-Column Preferences Layout */}
+        {activeTab === 'settings' && settings && (() => {
+          const currentThemePref: AppTheme = settings.theme || 'light';
+          const excludedCount = (settings.excludedTags || []).length;
+          const navItems: Array<{
+            key: 'appearance' | 'content' | 'storage' | 'tools' | 'network' | 'about';
+            label: string;
+            icon: React.ReactNode;
+            badge?: string;
+            dot?: boolean;
+          }> = [
+            {
+              key: 'appearance',
+              label: '外观与显示',
+              icon: <Palette size={15} />,
+              badge: resolvedTheme === 'dark' ? '黑夜' : '浅色'
+            },
+            {
+              key: 'content',
+              label: '内容与过滤',
+              icon: <Shield size={15} />,
+              badge: excludedCount > 0 ? `${excludedCount}` : undefined
+            },
+            {
+              key: 'storage',
+              label: '目录与存储',
+              icon: <HardDrive size={15} />
+            },
+            {
+              key: 'tools',
+              label: '运行与工具',
+              icon: <Gamepad2 size={15} />
+            },
+            {
+              key: 'network',
+              label: '网络与代理',
+              icon: <Globe size={15} />,
+              badge: settings.proxyEnabled ? '已启用' : undefined
+            },
+            {
+              key: 'about',
+              label: '关于与更新',
+              icon: <RefreshCw size={15} />,
+              dot: hasAppUpdateAvailable
+            }
+          ];
 
-              <div className="form-group">
-                <span className="form-label">语言与地区</span>
-                <select
-                  className="text-input"
-                  value={settings.locale}
-                  onChange={(e) => handleSaveSettings({ locale: e.target.value as AppLocale })}
-                >
-                  <option value="zh-cn">简体中文 (中国大陆)</option>
-                  <option value="zh-tw">繁體中文 (台灣 / 香港)</option>
-                  <option value="ja-jp">日本語 (日本)</option>
-                  <option value="en-us">English (Global)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="card">
-              <h3 className="card-title">
-                <Globe size={16} /> 网络与本地代理
-              </h3>
-              <label className="toggle-label">
-                <input
-                  type="checkbox"
-                  checked={settings.proxyEnabled}
-                  onChange={(e) => handleSaveSettings({ proxyEnabled: e.target.checked })}
-                />
-                <span>启用自定义本地代理（关闭时自动跟随系统代理 / 全局梯子）</span>
-              </label>
-              <div className="form-group">
-                <span className="form-label">代理地址（默认 127.0.0.1:7890）</span>
-                <div className="input-row">
-                  <input
-                    className="text-input"
-                    value={settings.proxyUrl}
-                    onChange={(e) => setSettings({ ...settings, proxyUrl: e.target.value })}
-                  />
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => handleSaveSettings({ proxyUrl: settings.proxyUrl })}
-                  >
-                    保存
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    onClick={async () => {
-                      const res = await window.dlsiteApi.testProxyConnection();
-                      showToast(res.message);
-                    }}
-                  >
-                    测试连接
-                  </button>
+          return (
+            <section className="settings-shell">
+              <aside className="settings-sidebar">
+                <div className="settings-sidebar-head">
+                  <div className="settings-sidebar-title">偏好设置</div>
+                  <div className="settings-sidebar-sub">DLbox v{appVersion || '0.4.1'}</div>
                 </div>
-              </div>
-            </div>
-
-            <div className="card">
-              <h3 className="card-title">
-                <HardDrive size={16} /> 目录与独立存档位置
-              </h3>
-              <div className="form-group">
-                <span className="form-label">游戏统一安装目录</span>
-                <div className="input-row">
-                  <input className="text-input" value={settings.gamesDir} readOnly />
-                  <button
-                    className="btn btn-secondary"
-                    onClick={async () => {
-                      const dir = await window.dlsiteApi.pickFolder('选择游戏安装目录');
-                      if (dir) handleSaveSettings({ gamesDir: dir });
-                    }}
-                  >
-                    浏览
-                  </button>
-                  <button
-                    className="btn btn-secondary"
-                    onClick={async () => {
-                      const res = await window.dlsiteApi.scanLocalLibrary(settings.gamesDir);
-                      await refreshLibrary();
-                      showToast(res.message);
-                    }}
-                  >
-                    扫描入库
-                  </button>
-                </div>
-              </div>
-
-              <div className="form-group">
-                <span className="form-label">独立存档总仓库（删除游戏默认保留此处存档）</span>
-                <div className="input-row">
-                  <input className="text-input" value={settings.savesDir} readOnly />
-                  <button
-                    className="btn btn-secondary"
-                    onClick={async () => {
-                      const dir = await window.dlsiteApi.pickFolder('选择独立存档仓库目录');
-                      if (dir) handleSaveSettings({ savesDir: dir });
-                    }}
-                  >
-                    浏览
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="card">
-              <h3 className="card-title">
-                <Gamepad2 size={16} /> 转区与解压工具
-              </h3>
-              <div className="form-group">
-                <span className="form-label">Locale Emulator 路径（可选，留空则使用内置 LEProc.exe）</span>
-                <div className="input-row">
-                  <input
-                    className="text-input"
-                    placeholder="留空默认使用软件内置 Locale Emulator 2.5.0.1"
-                    value={settings.localeEmulatorPath}
-                    onChange={(e) => setSettings({ ...settings, localeEmulatorPath: e.target.value })}
-                  />
-                  <button
-                    className="btn btn-secondary"
-                    onClick={async () => {
-                      const f = await window.dlsiteApi.pickFile('选择 LEProc.exe', [
-                        { name: 'Locale Emulator', extensions: ['exe'] }
-                      ]);
-                      if (f) handleSaveSettings({ localeEmulatorPath: f });
-                    }}
-                  >
-                    选择 LEProc.exe
-                  </button>
-                </div>
-              </div>
-
-              <div className="form-group">
-                <span className="form-label">7-Zip 路径（可选，留空则使用内置 7za）</span>
-                <div className="input-row">
-                  <input
-                    className="text-input"
-                    placeholder="留空默认使用内置解压程序"
-                    value={settings.sevenZipPath}
-                    onChange={(e) => setSettings({ ...settings, sevenZipPath: e.target.value })}
-                  />
-                  <button
-                    className="btn btn-secondary"
-                    onClick={async () => {
-                      const f = await window.dlsiteApi.pickFile('选择 7z.exe', [
-                        { name: '7-Zip', extensions: ['exe'] }
-                      ]);
-                      if (f) handleSaveSettings({ sevenZipPath: f });
-                    }}
-                  >
-                    选择 7z.exe
-                  </button>
-                </div>
-              </div>
-
-              <div className="form-group">
-                <span className="form-label">ソフト電池 (SoftDenchi) 运行库</span>
-                <div className="input-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                  <span
-                    className={`sd-status-pill ${softDenchiStatus?.installed ? 'installed' : ''}`}
-                  >
-                    {softDenchiStatus?.installed
-                      ? softDenchiStatus.version
-                        ? `已安装 (v${softDenchiStatus.version})`
-                        : '已安装'
-                      : '未安装'}
-                  </span>
-                  {!softDenchiStatus?.installed ? (
+                <nav className="settings-nav">
+                  {navItems.map((item) => (
                     <button
+                      key={item.key}
                       type="button"
-                      className="btn btn-primary"
-                      disabled={installingSoftDenchi}
-                      onClick={() => void handleInstallSoftDenchi()}
+                      className={`settings-nav-item ${settingsSection === item.key ? 'active' : ''}`}
+                      onClick={() => setSettingsSection(item.key)}
                     >
-                      <Download size={14} className={installingSoftDenchi ? 'spin' : ''} />{' '}
-                      {installingSoftDenchi
-                        ? '正在安装...'
-                        : softDenchiStatus?.bundledAvailable
-                          ? '一键安装（内置）'
-                          : '一键下载并安装'}
+                      <span className="settings-nav-icon">{item.icon}</span>
+                      <span className="settings-nav-label">{item.label}</span>
+                      {item.badge && <span className="settings-nav-badge">{item.badge}</span>}
+                      {item.dot && <span className="settings-nav-dot" aria-label="有新版本" />}
                     </button>
-                  ) : (
+                  ))}
+                </nav>
+              </aside>
+
+              <div className="settings-content">
+                <div className="settings-panel-inner">
+                  {settingsSection === 'appearance' && (
                     <>
-                      {softDenchiStatus.meterPath && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={async () => {
-                            const res = await window.dlsiteApi.openSoftDenchiMeter();
-                            showToast(res.message);
-                          }}
-                        >
-                          <BatteryCharging size={14} /> 打开电池表
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={async () => {
-                          await refreshSoftDenchiStatus();
-                          showToast('已刷新运行库状态');
+                      <div className="settings-panel-header">
+                        <h2>外观与显示</h2>
+                        <p>切换界面明暗风格与 DLsite 显示语言地区</p>
+                      </div>
+
+                      <div className="card settings-card">
+                        <div className="settings-card-head">
+                          <h3 className="card-title">
+                            <Palette size={16} /> 主题风格
+                          </h3>
+                          <span className="settings-card-hint">顶栏左侧也支持一键快速切换白天 / 黑夜</span>
+                        </div>
+                        <div className="theme-picker-grid">
+                          {(
+                            [
+                              {
+                                value: 'light',
+                                title: '浅色模式',
+                                desc: '清爽明亮的日间配色',
+                                icon: <Sun size={15} />,
+                                previewClass: 'preview-light'
+                              },
+                              {
+                                value: 'dark',
+                                title: '黑夜模式',
+                                desc: '柔和护眼的深海石墨暗色',
+                                icon: <Moon size={15} />,
+                                previewClass: 'preview-dark'
+                              },
+                              {
+                                value: 'system',
+                                title: '跟随系统',
+                                desc: '自动同步 Windows 明暗模式',
+                                icon: <Monitor size={15} />,
+                                previewClass: 'preview-system'
+                              }
+                            ] as const
+                          ).map((opt) => {
+                            const active = currentThemePref === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                className={`theme-picker-card ${active ? 'active' : ''}`}
+                                onClick={(e) => {
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const origin = {
+                                    x: Math.round(e.clientX || rect.left + rect.width / 2),
+                                    y: Math.round(e.clientY || rect.top + rect.height / 2)
+                                  };
+                                  applyThemeWithTransition(opt.value, origin, {
+                                    persist: true,
+                                    toastText: `已切换为${opt.title}`
+                                  });
+                                }}
+                              >
+                                <div className={`theme-preview-box ${opt.previewClass}`}>
+                                  <div className="theme-preview-top" />
+                                  <div className="theme-preview-body">
+                                    <div className="theme-preview-side" />
+                                    <div className="theme-preview-main">
+                                      <span className="theme-preview-bar" />
+                                      <div className="theme-preview-cards">
+                                        <span />
+                                        <span />
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="theme-picker-meta">
+                                  <div className="theme-picker-title">
+                                    {opt.icon}
+                                    <span>{opt.title}</span>
+                                  </div>
+                                  <div className="theme-picker-desc">{opt.desc}</div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="card settings-card">
+                        <div className="settings-card-head">
+                          <h3 className="card-title">
+                            <Languages size={16} /> 语言与地区
+                          </h3>
+                        </div>
+                        <div className="settings-row">
+                          <div className="settings-row-info">
+                            <div className="settings-row-title">界面与商店显示语言</div>
+                            <div className="settings-row-desc">
+                              影响商店界面语言、分类标签以及价格币种（简体中文下自动展示人民币价）
+                            </div>
+                          </div>
+                          <select
+                            className="text-input settings-select-sm"
+                            value={settings.locale}
+                            onChange={(e) => handleSaveSettings({ locale: e.target.value as AppLocale })}
+                          >
+                            <option value="zh-cn">简体中文 (中国大陆 · RMB)</option>
+                            <option value="zh-tw">繁體中文 (台灣 / 香港)</option>
+                            <option value="ja-jp">日本語 (日本 · JPY)</option>
+                            <option value="en-us">English (Global)</option>
+                          </select>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {settingsSection === 'content' && (
+                    <>
+                      <div className="settings-panel-header">
+                        <h2>内容与过滤</h2>
+                        <p>管理 R18 分区显示与全局自动隐藏的排除标签</p>
+                      </div>
+
+                      <div className="card settings-card">
+                        <div className="settings-row">
+                          <div className="settings-row-info">
+                            <div className="settings-row-title">
+                              <Store size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
+                              显示 R18 / 成人同人内容
+                            </div>
+                            <div className="settings-row-desc">
+                              同时作用于商店分区楼层与 Ci-en 创作者页面；关闭后自动切换至全年龄专区
+                            </div>
+                          </div>
+                          <label className="settings-switch">
+                            <input
+                              type="checkbox"
+                              checked={settings.r18Enabled}
+                              onChange={(e) => handleSaveSettings({ r18Enabled: e.target.checked })}
+                            />
+                            <span className="settings-switch-track" />
+                          </label>
+                        </div>
+                      </div>
+
+                      <ExcludedTagsSetting
+                        excludedTags={settings.excludedTags || []}
+                        r18Enabled={settings.r18Enabled}
+                        locale={settings.locale}
+                        onChange={async (next) => {
+                          setSettings((prev) => (prev ? { ...prev, excludedTags: next } : prev));
+                          await handleSaveSettings({ excludedTags: next }, true);
+                          setStoreReloadToken((t) => t + 1);
                         }}
-                      >
-                        <RefreshCw size={14} /> 重新检测
-                      </button>
+                        onNotify={showToast}
+                      />
+                    </>
+                  )}
+
+                  {settingsSection === 'storage' && (
+                    <>
+                      <div className="settings-panel-header">
+                        <h2>目录与存储</h2>
+                        <p>配置作品下载安装路径以及独立存档备份仓库</p>
+                      </div>
+
+                      <div className="card settings-card">
+                        <h3 className="card-title">
+                          <HardDrive size={16} /> 作品与存档路径
+                        </h3>
+
+                        <div className="settings-field-block">
+                          <div className="settings-row-title">游戏统一安装目录</div>
+                          <div className="settings-row-desc">
+                            从 DLsite 下载解压的作品默认安装到此处，也支持扫描该目录自动入库
+                          </div>
+                          <div className="input-row">
+                            <input className="text-input" value={settings.gamesDir} readOnly />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={async () => {
+                                const dir = await window.dlsiteApi.pickFolder('选择游戏安装目录');
+                                if (dir) handleSaveSettings({ gamesDir: dir });
+                              }}
+                            >
+                              浏览
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => void window.dlsiteApi.openPath(settings.gamesDir)}
+                              title="在资源管理器中打开"
+                            >
+                              <FolderOpen size={14} /> 打开
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              onClick={async () => {
+                                const res = await window.dlsiteApi.scanLocalLibrary(settings.gamesDir);
+                                await refreshLibrary();
+                                showToast(res.message);
+                              }}
+                            >
+                              扫描入库
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="settings-divider" />
+
+                        <div className="settings-field-block">
+                          <div className="settings-row-title">独立存档总仓库</div>
+                          <div className="settings-row-desc">
+                            每次游戏退出会自动将存档备份到此仓库，卸载或重装游戏时默认保留存档不丢失
+                          </div>
+                          <div className="input-row">
+                            <input className="text-input" value={settings.savesDir} readOnly />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={async () => {
+                                const dir = await window.dlsiteApi.pickFolder('选择独立存档仓库目录');
+                                if (dir) handleSaveSettings({ savesDir: dir });
+                              }}
+                            >
+                              浏览
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => void window.dlsiteApi.openPath(settings.savesDir)}
+                              title="在资源管理器中打开"
+                            >
+                              <FolderOpen size={14} /> 打开
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {settingsSection === 'tools' && (
+                    <>
+                      <div className="settings-panel-header">
+                        <h2>运行与工具</h2>
+                        <p>管理转区启动工具、压缩包解压程序与ソフト電池运行库</p>
+                      </div>
+
+                      <div className="card settings-card">
+                        <h3 className="card-title">
+                          <Gamepad2 size={16} /> 转区与解压工具
+                        </h3>
+
+                        <div className="settings-field-block">
+                          <div className="settings-row-title">Locale Emulator 路径（可选）</div>
+                          <div className="settings-row-desc">
+                            留空默认使用软件内置的 Locale Emulator 2.5.0.1（LEProc.exe）
+                          </div>
+                          <div className="input-row">
+                            <input
+                              className="text-input"
+                              placeholder="留空默认使用内置 LEProc.exe"
+                              value={settings.localeEmulatorPath}
+                              onChange={(e) =>
+                                setSettings({ ...settings, localeEmulatorPath: e.target.value })
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={async () => {
+                                const f = await window.dlsiteApi.pickFile('选择 LEProc.exe', [
+                                  { name: 'Locale Emulator', extensions: ['exe'] }
+                                ]);
+                                if (f) handleSaveSettings({ localeEmulatorPath: f });
+                              }}
+                            >
+                              选择文件
+                            </button>
+                            {settings.localeEmulatorPath && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                title="清空并恢复使用内置版本"
+                                onClick={() => handleSaveSettings({ localeEmulatorPath: '' })}
+                              >
+                                <RotateCcw size={13} /> 恢复内置
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="settings-divider" />
+
+                        <div className="settings-field-block">
+                          <div className="settings-row-title">7-Zip 路径（可选）</div>
+                          <div className="settings-row-desc">
+                            留空默认使用软件内置的 7za 解压程序，支持 zip / rar / 7z 与分卷压缩包
+                          </div>
+                          <div className="input-row">
+                            <input
+                              className="text-input"
+                              placeholder="留空默认使用内置解压程序"
+                              value={settings.sevenZipPath}
+                              onChange={(e) =>
+                                setSettings({ ...settings, sevenZipPath: e.target.value })
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={async () => {
+                                const f = await window.dlsiteApi.pickFile('选择 7z.exe', [
+                                  { name: '7-Zip', extensions: ['exe'] }
+                                ]);
+                                if (f) handleSaveSettings({ sevenZipPath: f });
+                              }}
+                            >
+                              选择文件
+                            </button>
+                            {settings.sevenZipPath && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                title="清空并恢复使用内置版本"
+                                onClick={() => handleSaveSettings({ sevenZipPath: '' })}
+                              >
+                                <RotateCcw size={13} /> 恢复内置
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="card settings-card">
+                        <h3 className="card-title">
+                          <BatteryCharging size={16} /> ソフト電池 (SoftDenchi) 运行库
+                        </h3>
+                        <div className="settings-row">
+                          <div className="settings-row-info">
+                            <div className="settings-row-title">运行库安装状态</div>
+                            <div className="settings-row-desc">
+                              部分美少女游戏（VJ 系列）依赖 SoftDenchi 运行库完成正版认证启动
+                            </div>
+                          </div>
+                          <div className="settings-inline-actions">
+                            <span
+                              className={`sd-status-pill ${softDenchiStatus?.installed ? 'installed' : ''}`}
+                            >
+                              {softDenchiStatus?.installed
+                                ? softDenchiStatus.version
+                                  ? `已安装 (v${softDenchiStatus.version})`
+                                  : '已安装'
+                                : '未安装'}
+                            </span>
+                            {!softDenchiStatus?.installed ? (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={installingSoftDenchi}
+                                onClick={() => void handleInstallSoftDenchi()}
+                              >
+                                <Download size={14} className={installingSoftDenchi ? 'spin' : ''} />{' '}
+                                {installingSoftDenchi
+                                  ? '正在安装...'
+                                  : softDenchiStatus?.bundledAvailable
+                                    ? '一键安装（内置）'
+                                    : '一键下载并安装'}
+                              </button>
+                            ) : (
+                              <>
+                                {softDenchiStatus.meterPath && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    onClick={async () => {
+                                      const res = await window.dlsiteApi.openSoftDenchiMeter();
+                                      showToast(res.message);
+                                    }}
+                                  >
+                                    <BatteryCharging size={14} /> 打开电池表
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  onClick={async () => {
+                                    await refreshSoftDenchiStatus();
+                                    showToast('已刷新运行库状态');
+                                  }}
+                                >
+                                  <RefreshCw size={14} /> 重新检测
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {settingsSection === 'network' && (
+                    <>
+                      <div className="settings-panel-header">
+                        <h2>网络与代理</h2>
+                        <p>配置连接 DLsite、Ci-en 及下载服务所使用的网络代理</p>
+                      </div>
+
+                      <div className="card settings-card">
+                        <div className="settings-row">
+                          <div className="settings-row-info">
+                            <div className="settings-row-title">
+                              <Globe size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
+                              启用自定义本地代理
+                            </div>
+                            <div className="settings-row-desc">
+                              关闭时自动跟随 Windows 系统代理 / 全局代理，开启后强制走下方指定地址
+                            </div>
+                          </div>
+                          <label className="settings-switch">
+                            <input
+                              type="checkbox"
+                              checked={settings.proxyEnabled}
+                              onChange={(e) => handleSaveSettings({ proxyEnabled: e.target.checked })}
+                            />
+                            <span className="settings-switch-track" />
+                          </label>
+                        </div>
+
+                        <div className="settings-divider" />
+
+                        <div className="settings-field-block">
+                          <div className="settings-row-title">代理服务器地址</div>
+                          <div className="settings-row-desc">
+                            支持 HTTP / SOCKS5 格式，例如 http://127.0.0.1:7890
+                          </div>
+                          <div className="input-row">
+                            <input
+                              className="text-input"
+                              placeholder="http://127.0.0.1:7890"
+                              value={settings.proxyUrl}
+                              onChange={(e) =>
+                                setSettings({ ...settings, proxyUrl: e.target.value })
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => handleSaveSettings({ proxyUrl: settings.proxyUrl })}
+                            >
+                              保存
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              onClick={async () => {
+                                const res = await window.dlsiteApi.testProxyConnection();
+                                showToast(res.message);
+                              }}
+                            >
+                              测试连接
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {settingsSection === 'about' && (
+                    <>
+                      <div className="settings-panel-header">
+                        <h2>关于与更新</h2>
+                        <p>查看当前客户端版本、获取最新功能与问题修复</p>
+                      </div>
+
+                      <div className="card settings-card">
+                        <div className="settings-about-hero">
+                          <div className="settings-about-brand">
+                            <div className="settings-about-logo">DL</div>
+                            <div>
+                              <div className="settings-about-name">
+                                DLbox
+                                <span className="settings-about-ver">v{appVersion || '0.4.1'}</span>
+                              </div>
+                              <div className="settings-row-desc">
+                                原生 DLsite 商店浏览、下载管理、媒体播放与独立存档桌面客户端
+                              </div>
+                            </div>
+                          </div>
+                          <div className="settings-inline-actions">
+                            <button
+                              type="button"
+                              className="btn btn-primary app-update-check-btn"
+                              disabled={checkingAppUpdate}
+                              onClick={() => void handleCheckAppUpdate()}
+                            >
+                              <RefreshCw
+                                size={14}
+                                className={checkingAppUpdate || isAppUpdating ? 'spin' : ''}
+                              />{' '}
+                              {isAppUpdating
+                                ? '正在更新中...'
+                                : checkingAppUpdate
+                                  ? '正在检测更新...'
+                                  : '检测更新'}
+                              {hasAppUpdateAvailable && !isAppUpdating && (
+                                <span className="app-update-btn-dot" aria-label="有新版本" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() =>
+                                void window.dlsiteApi.openExternal(
+                                  'https://github.com/295490812/DLbox'
+                                )
+                              }
+                            >
+                              <ExternalLink size={14} /> GitHub 仓库
+                            </button>
+                          </div>
+                        </div>
+
+                        {appUpdateResult && (
+                          <div
+                            className={`settings-update-banner ${
+                              appUpdateResult.hasUpdate
+                                ? 'has-update'
+                                : appUpdateResult.ok
+                                  ? 'up-to-date'
+                                  : 'is-error'
+                            }`}
+                          >
+                            <span>
+                              {appUpdateResult.ok && appUpdateResult.hasUpdate
+                                ? `检测到新版本 v${appUpdateResult.latestVersion}（当前 v${appUpdateResult.currentVersion}）`
+                                : appUpdateResult.ok
+                                  ? `当前已是最新版本 (v${appUpdateResult.currentVersion})`
+                                  : `检测更新失败${appUpdateResult.error ? ` (${appUpdateResult.error})` : ''}`}
+                            </span>
+                            <div className="settings-inline-actions">
+                              {appUpdateResult.ok && appUpdateResult.hasUpdate && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => {
+                                    if (!isAppUpdating) setAppUpdateProgress(null);
+                                    setUpdateModalOpen(true);
+                                  }}
+                                >
+                                  <Download size={13} /> {isAppUpdating ? '查看进度' : '立即更新'}
+                                </button>
+                              )}
+                              {(appUpdateResult.hasUpdate || !appUpdateResult.ok) && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() =>
+                                    void window.dlsiteApi.openExternal(appUpdateResult.releaseUrl)
+                                  }
+                                >
+                                  <ExternalLink size={13} /> 前往 GitHub 下载
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     </>
                   )}
                 </div>
               </div>
-            </div>
-
-            <div className="card">
-              <h3 className="card-title">
-                <RefreshCw size={16} /> 关于与更新
-              </h3>
-              <div className="form-group">
-                <span className="form-label">当前版本</span>
-                <div className="input-row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                  <span
-                    style={{
-                      fontWeight: 600,
-                      fontSize: 14,
-                      padding: '6px 12px',
-                      borderRadius: 6,
-                      background: 'var(--bg-subtle, rgba(148,163,184,0.12))'
-                    }}
-                  >
-                    DLbox v{appVersion || '0.2.0'}
-                  </span>
-                  <button
-                    className="btn btn-primary app-update-check-btn"
-                    disabled={checkingAppUpdate}
-                    onClick={() => void handleCheckAppUpdate()}
-                  >
-                    <RefreshCw size={14} className={checkingAppUpdate || isAppUpdating ? 'spin' : ''} />{' '}
-                    {isAppUpdating
-                      ? '正在更新中...'
-                      : checkingAppUpdate
-                        ? '正在检测更新...'
-                        : '检测更新'}
-                    {hasAppUpdateAvailable && !isAppUpdating && (
-                      <span className="app-update-btn-dot" aria-label="有新版本" />
-                    )}
-                  </button>
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() =>
-                      void window.dlsiteApi.openExternal('https://github.com/295490812/DLbox')
-                    }
-                  >
-                    <ExternalLink size={14} /> 前往 GitHub 仓库
-                  </button>
-                </div>
-              </div>
-
-              {appUpdateResult && (
-                <div
-                  style={{
-                    marginTop: 10,
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    fontSize: 13,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    background: appUpdateResult.hasUpdate
-                      ? 'rgba(56, 189, 248, 0.14)'
-                      : appUpdateResult.ok
-                        ? 'rgba(34, 197, 94, 0.12)'
-                        : 'rgba(239, 68, 68, 0.12)',
-                    border: appUpdateResult.hasUpdate
-                      ? '1px solid rgba(56, 189, 248, 0.35)'
-                      : appUpdateResult.ok
-                        ? '1px solid rgba(34, 197, 94, 0.3)'
-                        : '1px solid rgba(239, 68, 68, 0.3)'
-                  }}
-                >
-                  <span>
-                    {appUpdateResult.ok && appUpdateResult.hasUpdate
-                      ? `检测到新版本 v${appUpdateResult.latestVersion}（当前 v${appUpdateResult.currentVersion}）`
-                      : appUpdateResult.ok
-                        ? `当前已是最新版本 (v${appUpdateResult.currentVersion})`
-                        : `检测更新失败${appUpdateResult.error ? ` (${appUpdateResult.error})` : ''}`}
-                  </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    {appUpdateResult.ok && appUpdateResult.hasUpdate && (
-                      <button
-                        className="btn btn-primary btn-sm"
-                        onClick={() => {
-                          if (!isAppUpdating) setAppUpdateProgress(null);
-                          setUpdateModalOpen(true);
-                        }}
-                      >
-                        <Download size={13} /> {isAppUpdating ? '查看进度' : '立即更新'}
-                      </button>
-                    )}
-                    {(appUpdateResult.hasUpdate || !appUpdateResult.ok) && (
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => void window.dlsiteApi.openExternal(appUpdateResult.releaseUrl)}
-                      >
-                        <ExternalLink size={13} /> 前往 GitHub 下载
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-        )}
+            </section>
+          );
+        })()}
       </main>
 
       {/* Steam-style Footer Bar (Library only) */}
@@ -7279,8 +8336,7 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
                   onClick={(e) => {
                     e.stopPropagation();
                     setBellOpen(false);
-                    setMyPageSubView('upgrade');
-                    setActiveTab('mypage');
+                    pushNav({ tab: 'mypage', subView: 'upgrade' });
                     void refreshUpgrades();
                   }}
                   title="查看版本更新信息"
@@ -7562,6 +8618,17 @@ function compareWorksByInitial(a: WorkRecord, b: WorkRecord): number {
             </div>
           </div>
         </div>
+      )}
+
+      {unityDemosaicModalOpen && selectedWork && unityDemosaicStatus?.isUnity && (
+        <UnityDemosaicModal
+          workId={selectedWork.workId}
+          workTitle={selectedWork.title}
+          status={unityDemosaicStatus}
+          onStatusChange={setUnityDemosaicStatus}
+          onNotify={showToast}
+          onClose={() => setUnityDemosaicModalOpen(false)}
+        />
       )}
 
       {toast && <div className="toast">{toast}</div>}
